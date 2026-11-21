@@ -1,8 +1,11 @@
 // Machine updates: the orchestrator's state machine over fake pools, remote, clock and store — the
 // happy path's order, deferred-busy at the drain cap, busy at the final check, a failed install,
 // a host that never returns, a pool paused before the run, a restart mid-install, cancel through
-// step 3 only, and a no-pool server (happy and failed verify). Plus the hold pool command, which
-// only the orchestrator builds. Nothing here runs a program or reaches a host.
+// step 3 only, and a no-pool server (happy and failed verify). The holds: released on every
+// ending (only while the pause is still the run's own), sized to the run, never taken while the
+// host's own busy work runs, and lifted after a restart when no run owns them. The failed-unit
+// diff against the units failed before the update. Plus the hold pool command, which only the
+// orchestrator builds. Nothing here runs a program or reaches a host.
 
 import { TEST_POOL_PATHS } from "./fixture-settings.ts";
 import { assert, assertEquals, assertFalse, assertStringIncludes } from "@std/assert";
@@ -25,7 +28,14 @@ import {
   type UpdatesMachine,
   withCheck,
 } from "../lib/updates/model.ts";
-import { type RunRequest, UpdateOrchestrator } from "../lib/updates/orchestrator.ts";
+import {
+  holdSeconds,
+  mergeFailedUnits,
+  newFailedUnits,
+  type RunRequest,
+  UpdateOrchestrator,
+  workBudgetMs,
+} from "../lib/updates/orchestrator.ts";
 
 const T0 = Date.parse("2026-11-22T08:40:00Z");
 const MIN = 60_000;
@@ -256,7 +266,8 @@ async function runToEnd(h: ReturnType<typeof harness>, req: Partial<RunRequest> 
 
 const steps = (r: RunRecord) => r.steps.map((s) => s.step);
 const verbs = (h: ReturnType<typeof harness>) => h.host.calls.map(([, v]) => v);
-const HOLD = (pool: string, s = 30 * 60 + 7200) => [
+/** The default run's hold: drain cap 30 + install 60 + boot wait 15 + verify 15 + margin 15 min. */
+const HOLD = (pool: string, s = 135 * 60) => [
   pool,
   "--for",
   "hold",
@@ -295,11 +306,13 @@ Deno.test("orchestrator: the happy path, in order", async () => {
   assertEquals(verbs(h), [
     "boot-id",
     "verify",
+    "busy", // the host's own busy work, before any hold
     // drain: one busy check per poll (every plugin runs; the job ends after two polls)
     "busy",
     "busy",
     "busy",
     "busy", // final check
+    "verify", // the failed units again, just before the install
     "install-security",
     "result",
     "busy", // step 3 again before the reboot
@@ -338,7 +351,7 @@ Deno.test("orchestrator: a job still running at the drain cap ends deferred-busy
 
 Deno.test("orchestrator: busy at the final check installs nothing", async () => {
   const h = harness();
-  scriptedBusy(h.host, [0, 10]); // free while draining, busy at step 3
+  scriptedBusy(h.host, [0, 0, 10]); // free before the hold and while draining, busy at step 3
   const r = await runToEnd(h);
   assertEquals(r.outcome, "aborted");
   assertEquals(steps(r), ["preflight", "hold", "drain", "final-check"]);
@@ -365,26 +378,26 @@ Deno.test("orchestrator: a failed install never reboots, still verifies, and res
   ]);
   assertEquals(r.steps.find((s) => s.step === "install")!.code, 100);
   assertEquals(h.pools.commands.slice(2), [["--resume", "lx-a"], ["--resume", "lx-b"]]);
-  // A failed install whose verify fails keeps the holds.
+  // A failed install whose verify fails still resumes the pools.
   const k = harness();
   k.host.installState = "failed";
   k.host.verifyAfter = { ...VERIFY_OK, failedUnits: ["docker.service"] };
   const rk = await runToEnd(k);
   assertEquals(rk.outcome, "verify-failed");
-  assertFalse(k.pools.commands.some((c) => c[0] === "--resume"));
+  assertEquals(k.pools.commands.slice(2), [["--resume", "lx-a"], ["--resume", "lx-b"]]);
+  assertEquals(rk.keptHolds, []);
 });
 
-Deno.test("orchestrator: a host that never returns keeps its hold (renewed), no second reboot", async () => {
+Deno.test("orchestrator: a host that never returns: pools resumed, a bad alert, no second reboot", async () => {
   const h = harness();
   h.host.comesBack = false;
   const r = await runToEnd(h);
   assertEquals(r.outcome, "host-down");
-  assertEquals(steps(r).slice(-2), ["reboot", "wait-boot"]);
+  assertEquals(steps(r).slice(-3), ["reboot", "wait-boot", "resume"]);
   assertEquals(verbs(h).filter((v) => v === "reboot").length, 1);
-  assertFalse(h.pools.commands.some((c) => c[0] === "--resume"));
-  assertEquals(h.pools.commands.slice(2), [HOLD("lx-a", 86400), HOLD("lx-b", 86400)]);
-  assertEquals(r.keptHolds, ["lx-a", "lx-b"]);
-  assertEquals(h.store.audit[0].keptHolds, ["lx-a", "lx-b"]);
+  assertEquals(h.pools.commands.slice(2), [["--resume", "lx-a"], ["--resume", "lx-b"]]);
+  assertEquals(r.keptHolds, []);
+  assertEquals(h.store.audit[0].keptHolds, []);
   assert(h.events.some((e) => e.kind === "alert" && e.text.includes("didn't come back")));
   assert(h.clock.t - T0 >= 15 * MIN);
 });
@@ -447,6 +460,7 @@ Deno.test("orchestrator: a Fleet restart mid-install re-attaches and never insta
 
   // A restart before the install: nothing was installed, this run's holds are resumed.
   const e = harness();
+  e.pools.pause["lx-a"] = { reason: `fleet-update:${RUN_ID}`, until: T0 + 150 * MIN };
   e.store.run = {
     v: 1,
     id: RUN_ID,
@@ -671,4 +685,356 @@ Deno.test("orchestrator: a server's restart run reboots without holding anything
   assertEquals(r.outcome, "succeeded");
   assertEquals(steps(r), ["preflight", "final-check", "reboot", "wait-boot", "verify"]);
   assertEquals(h.pools.commands, []);
+});
+
+// ---- the holds: released on every ending, sized to the run, lifted after a restart ----
+
+/** Every own pool resumed, and nothing left paused, at the end of a run. */
+function assertReleased(h: ReturnType<typeof harness>, r: RunRecord, label: string) {
+  const resumes = h.pools.commands.filter((c) => c[0] === "--resume").map((c) => c[1]);
+  assertEquals(resumes, ["lx-a", "lx-b"], `${label}: both holds resumed`);
+  assertEquals(h.pools.pause, { "lx-a": null, "lx-b": null }, `${label}: nothing left paused`);
+  assertEquals(r.keptHolds, [], `${label}: no kept holds`);
+  assertEquals(h.store.audit.at(-1)?.keptHolds, [], `${label}: none in the audit`);
+  assertEquals(h.store.run, null, `${label}: the lock is released`);
+}
+
+Deno.test("holds: every way a run ends releases its holds", async () => {
+  type Case = {
+    label: string;
+    outcome: string;
+    setup: (h: ReturnType<typeof harness>) => void;
+    req?: Partial<RunRequest>;
+  };
+  const cases: Case[] = [
+    { label: "success", outcome: "succeeded", setup: () => {} },
+    {
+      label: "deferred at the drain cap",
+      outcome: "deferred-busy",
+      setup: (h) => (h.pools.jobs["lx-a"] = 1),
+    },
+    {
+      label: "busy at the final check",
+      outcome: "aborted",
+      setup: (h) => scriptedBusy(h.host, [0, 0, 10]),
+    },
+    {
+      label: "cancelled while draining",
+      outcome: "cancelled",
+      setup: (h) => {
+        h.pools.jobs["lx-a"] = 1;
+        h.clock.onSleep = () => {
+          const cur = h.orch.current();
+          if (cur?.step === "drain") h.orch.cancel(cur.id);
+        };
+      },
+    },
+    {
+      label: "the install failed",
+      outcome: "install-failed",
+      setup: (h) => (h.host.installState = "failed"),
+    },
+    {
+      label: "the install timed out",
+      outcome: "install-failed",
+      setup: (h) => (h.host.installPolls = 10_000),
+    },
+    {
+      label: "verify failed",
+      outcome: "verify-failed",
+      setup: (h) => (h.host.verifyAfter = { ...VERIFY_OK, failedUnits: ["nginx.service"] }),
+    },
+    {
+      label: "verify failed after a failed install",
+      outcome: "verify-failed",
+      setup: (h) => {
+        h.host.installState = "failed";
+        h.host.verifyAfter = { ...VERIFY_OK, docker: "inactive" };
+      },
+    },
+    {
+      label: "slots not ready",
+      outcome: "verify-failed",
+      setup: (h) => (h.pools.readyOk = false),
+    },
+    { label: "host down", outcome: "host-down", setup: (h) => (h.host.comesBack = false) },
+    {
+      label: "reboot pending",
+      outcome: "reboot-pending",
+      setup: () => {},
+      req: { reboot: "never" },
+    },
+    {
+      label: "a port threw mid-install",
+      outcome: "verify-failed",
+      setup: (h) => {
+        const orig = h.host.run.bind(h.host);
+        h.host.run = (m, verb) => {
+          if (verb === "result") return Promise.reject(new Error("ssh exploded"));
+          return orig(m, verb);
+        };
+      },
+    },
+    {
+      label: "a port threw while draining",
+      outcome: "aborted",
+      setup: (h) => {
+        const orig = h.host.run.bind(h.host);
+        let n = 0;
+        h.host.run = (m, verb) => {
+          if (verb === "busy" && ++n === 2) return Promise.reject(new Error("ssh exploded"));
+          return orig(m, verb);
+        };
+      },
+    },
+  ];
+  for (const c of cases) {
+    const h = harness();
+    c.setup(h);
+    const r = await runToEnd(h, c.req);
+    assertEquals(r.outcome, c.outcome, c.label);
+    assertReleased(h, r, c.label);
+  }
+});
+
+Deno.test("holds: a failed verify is an alert, not a held pool", async () => {
+  const h = harness();
+  h.host.verifyAfter = { ...VERIFY_OK, failedUnits: ["nginx.service"] };
+  const r = await runToEnd(h);
+  assertEquals(r.outcome, "verify-failed");
+  assertEquals(steps(r).slice(-2), ["verify", "resume"]);
+  const alert = h.events.find((e) => e.kind === "alert");
+  assert(alert && alert.kind === "alert");
+  assertStringIncludes(alert.text, "host-a failed verify");
+  assertStringIncludes(alert.text, "new failed units: nginx.service");
+  assertStringIncludes(alert.text, "pools are resumed");
+  assertEquals(h.events.at(-1)?.kind, "done");
+  assertReleased(h, r, "verify failed");
+});
+
+Deno.test("holds: only the run's own pause is lifted, never one put in its place", async () => {
+  const h = harness();
+  h.host.verifyAfter = { ...VERIFY_OK, failedUnits: ["nginx.service"] };
+  h.host.installPolls = 2;
+  h.clock.onSleep = () => {
+    // During the install someone resumes lx-a and pauses it for a base swap.
+    if (h.orch.current()?.step === "install") {
+      h.pools.pause["lx-a"] = { reason: "manual base swap", until: null };
+    }
+  };
+  const r = await runToEnd(h);
+  assertEquals(r.outcome, "verify-failed");
+  assertEquals(h.pools.pause["lx-a"], { reason: "manual base swap", until: null });
+  assertEquals(h.pools.pause["lx-b"], null);
+  const resumes = h.pools.commands.filter((c) => c[0] === "--resume").map((c) => c[1]);
+  assertEquals(resumes, ["lx-b"], "lx-a's pause isn't this run's any more");
+  assertEquals(r.keptHolds, []);
+  // A hold that expired (or was resumed by hand) is simply gone: nothing to run.
+  const g = harness();
+  g.clock.onSleep = () => {
+    if (g.orch.current()?.step === "drain") g.pools.pause["lx-b"] = null;
+  };
+  g.pools.jobs["lx-a"] = 1;
+  const rg = await runToEnd(g, { windowEnd: T0 + MIN });
+  assertEquals(rg.outcome, "deferred-busy");
+  assertEquals(g.pools.commands.filter((c) => c[0] === "--resume").map((c) => c[1]), ["lx-a"]);
+});
+
+Deno.test("holds: a resume that fails is kept, alerted with the command, and the machine shows it", async () => {
+  const h = harness();
+  const orig = h.pools.run.bind(h.pools);
+  h.pools.run = (c) => {
+    if (c.args[0] === "--resume" && c.args[1] === "lx-b") {
+      h.pools.commands.push([...c.args]);
+      return Promise.resolve({ code: 1, output: "" });
+    }
+    return orig(c);
+  };
+  const r = await runToEnd(h);
+  assertEquals(r.outcome, "resume-failed");
+  assertEquals(r.keptHolds, ["lx-b"]);
+  assertEquals(h.store.audit[0].keptHolds, ["lx-b"]);
+  assert(
+    h.events.some((e) =>
+      e.kind === "alert" && e.text.includes(`${TEST_POOL_PATHS.pausePool} --resume lx-b`)
+    ),
+  );
+});
+
+Deno.test("holds: sized to the run, not a fixed length", () => {
+  const m = CONFIG.machines.find((x) => x.id === "host-a")!;
+  const install = { action: "install" as const, reboot: "if-needed" as const };
+  // install 60 + boot wait 15 + verify 15
+  assertEquals(workBudgetMs(install, m, "final-check"), 90 * MIN);
+  // an install that may not restart: no boot wait
+  assertEquals(workBudgetMs({ ...install, reboot: "never" }, m, "final-check"), 75 * MIN);
+  // a restart run installs nothing
+  assertEquals(
+    workBudgetMs({ action: "restart", reboot: "if-needed" }, m, "final-check"),
+    30 * MIN,
+  );
+  // from the reboot on: the boot wait and verify only
+  assertEquals(workBudgetMs(install, m, "reboot"), 30 * MIN);
+  // a Windows host waits longer for its boot
+  assertEquals(workBudgetMs(install, { ...m, os: "windows" }, "reboot"), 60 * MIN);
+  // the hold: the drain left + the work + a 15 min margin
+  assertEquals(holdSeconds(install, m, T0, T0 + 30 * MIN), 135 * 60);
+  assertEquals(holdSeconds({ ...install, reboot: "never" }, m, T0, T0 + 90 * MIN), 180 * 60);
+  assertEquals(holdSeconds(install, m, T0 + 40 * MIN, T0 + 30 * MIN), 105 * 60, "no drain left");
+});
+
+Deno.test("holds: the hold taken is the run's own length (auto-install, never restarts)", async () => {
+  const h = harness();
+  const r = await runToEnd(h, { origin: { kind: "auto" }, reboot: "never" });
+  assertEquals(r.outcome, "reboot-pending");
+  // drain cap 30 + install 60 + verify 15 + margin 15
+  assertEquals(h.pools.commands.slice(0, 2), [HOLD("lx-a", 120 * 60), HOLD("lx-b", 120 * 60)]);
+  // A window that ends sooner shortens the drain part.
+  const w = harness();
+  await runToEnd(w, { reboot: "never", windowEnd: T0 + 10 * MIN });
+  assertEquals(w.pools.commands[0], HOLD("lx-a", 100 * 60));
+});
+
+Deno.test("holds: the host's own busy work is waited for before anything is held", async () => {
+  // Busy (a flake hunt) the whole drain cap: deferred with no pool ever paused.
+  const h = harness();
+  scriptedBusy(h.host, Array(1000).fill(10));
+  const r = await runToEnd(h);
+  assertEquals(r.outcome, "deferred-busy");
+  assertEquals(steps(r), ["preflight", "hold"]);
+  assertStringIncludes(r.steps.at(-1)!.detail, "no pool held");
+  assertStringIncludes(r.steps.at(-1)!.detail, "backup running");
+  assertEquals(h.pools.commands, [], "no pool was held while the host was busy");
+  assertEquals(h.clock.t - T0, 30 * MIN);
+  // Busy for two polls, then free: held after it, for the drain left (30 s less).
+  const k = harness();
+  scriptedBusy(k.host, [10, 10]);
+  const rk = await runToEnd(k);
+  assertEquals(rk.outcome, "succeeded");
+  assertEquals(k.pools.commands[0], HOLD("lx-a", 135 * 60 - 30));
+  // Pool jobs alone never delay the hold (they need it to drain).
+  const j = harness();
+  j.pools.jobs["lx-a"] = 1;
+  j.clock.onSleep = () => (j.pools.jobs["lx-a"] = 0);
+  await runToEnd(j);
+  assertEquals(j.pools.commands[0], HOLD("lx-a"));
+});
+
+Deno.test("holds: after a restart, Fleet holds no run owns are lifted; others are left alone", async () => {
+  const h = harness();
+  h.pools.pause = {
+    "lx-a": { reason: "fleet-update:host-a-dead-0001", until: T0 + 100 * MIN },
+    "lx-b": { reason: "manual base swap", until: null },
+  };
+  const r = await h.orch.reconcileHolds();
+  assertEquals(r.resumed, [{ pool: "lx-a", machine: "host-a", runId: "host-a-dead-0001" }]);
+  assertEquals(r.failed, []);
+  assertEquals(h.pools.commands, [["--resume", "lx-a"]]);
+  assertEquals(h.pools.pause["lx-b"], { reason: "manual base swap", until: null });
+
+  // The run update-run.json holds (being picked up) keeps its holds.
+  const k = harness();
+  k.store.run = { id: "host-a-live-0002", machine: "host-a" } as RunRecord;
+  k.pools.pause = {
+    "lx-a": { reason: "fleet-update:host-a-live-0002", until: T0 + 100 * MIN },
+    "lx-b": { reason: "fleet-update:host-a-dead-0001", until: T0 + 100 * MIN },
+  };
+  const rk = await k.orch.reconcileHolds();
+  assertEquals(rk.resumed.map((x) => x.pool), ["lx-b"]);
+  assertEquals(k.pools.commands, [["--resume", "lx-b"]]);
+
+  // A text that only looks like a hold, or no pause at all: nothing runs.
+  const n = harness();
+  n.pools.pause = {
+    "lx-a": { reason: "paused by me: fleet-update:x y", until: null },
+    "lx-b": null,
+  };
+  assertEquals(await n.orch.reconcileHolds(), { resumed: [], failed: [] });
+  assertEquals(n.pools.commands, []);
+
+  // A resume that fails is reported.
+  const f = harness();
+  f.pools.pause["lx-a"] = { reason: "fleet-update:host-a-dead-0001", until: null };
+  f.pools.run = () => Promise.resolve({ code: 1, output: "" });
+  const rf = await f.orch.reconcileHolds();
+  assertEquals(rf.failed.map((x) => x.pool), ["lx-a"]);
+});
+
+// ---- "new failed units" are new ----
+
+/** Verify answers these documents in turn (the last one repeats). */
+function scriptedVerify(host: FakeHost, docs: (typeof VERIFY_OK)[]) {
+  const orig = host.run.bind(host);
+  host.run = (m, verb) => {
+    if (verb !== "verify") return orig(m, verb);
+    host.calls.push([m.id, verb]);
+    const doc = docs.length > 1 ? docs.shift()! : docs[0];
+    return Promise.resolve({
+      code: 0,
+      stdout: JSON.stringify(doc),
+      unreachable: false,
+      timedOut: false,
+    });
+  };
+}
+
+Deno.test("failed units: only units failed after the update and not before it are new", () => {
+  assertEquals(newFailedUnits([], ["a.service"]), ["a.service"]);
+  assertEquals(newFailedUnits(["certbot.service"], ["certbot.service"]), []);
+  assertEquals(
+    newFailedUnits(["certbot.service"], ["certbot.service", "nginx.service", "nginx.service"]),
+    ["nginx.service"],
+  );
+  assertEquals(newFailedUnits(["gone.service"], []), [], "a unit that recovered isn't new");
+  assertEquals(mergeFailedUnits(["a", "b"], ["b", "c"]), ["a", "b", "c"]);
+});
+
+Deno.test("failed units: a unit that failed during the drain (a daily timer) isn't the update's", async () => {
+  // Preflight: nothing failed. The final check: certbot failed meanwhile. After: still failed.
+  const certbot = { ...VERIFY_OK, failedUnits: ["certbot.service"] };
+  const h = harness();
+  h.host.rebootRequired = false;
+  scriptedVerify(h.host, [VERIFY_OK, certbot, certbot]);
+  const r = await runToEnd(h, { reboot: "never" });
+  assertEquals(r.outcome, "succeeded");
+  assertEquals(r.steps.find((s) => s.step === "verify")?.detail, "verified");
+  assertEquals(r.baseline?.failedUnits, ["certbot.service"]);
+  assertReleased(h, r, "certbot during the drain");
+
+  // Failing before the run already: the same.
+  const b = harness();
+  b.host.rebootRequired = false;
+  scriptedVerify(b.host, [certbot, certbot, certbot]);
+  assertEquals((await runToEnd(b, { reboot: "never" })).outcome, "succeeded");
+
+  // A unit failing only after the install is new, and it alone is named.
+  const n = harness();
+  n.host.rebootRequired = false;
+  const after = { ...VERIFY_OK, failedUnits: ["certbot.service", "nginx.service"] };
+  scriptedVerify(n.host, [certbot, certbot, after]);
+  const rn = await runToEnd(n, { reboot: "never" });
+  assertEquals(rn.outcome, "verify-failed");
+  assertEquals(
+    rn.steps.find((s) => s.step === "verify")?.detail,
+    "new failed units: nginx.service",
+  );
+  assertReleased(n, rn, "a new failed unit");
+
+  // A verify before the install that fails its hooks still contributes its failed units.
+  const x = harness();
+  x.host.rebootRequired = false;
+  const orig = x.host.run.bind(x.host);
+  let calls = 0;
+  x.host.run = (m, verb) => {
+    if (verb !== "verify") return orig(m, verb);
+    x.host.calls.push([m.id, verb]);
+    const doc = ++calls === 1 ? VERIFY_OK : certbot;
+    return Promise.resolve({
+      code: calls === 2 ? 1 : 0,
+      stdout: JSON.stringify(doc),
+      unreachable: false,
+      timedOut: false,
+    });
+  };
+  assertEquals((await runToEnd(x, { reboot: "never" })).outcome, "succeeded");
 });

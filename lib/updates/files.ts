@@ -4,8 +4,8 @@
 // writes these files itself, but each holds text a host printed, so every field is re-checked and
 // clamped here: a garbled or planted file yields nothing, never a throw.
 //
-// Also the audit's held pools: a run that ended with its pools kept (host down, verify failed)
-// leaves them in `keptHolds`; until a later run of the same machine ends without kept holds (or the
+// Also the audit's held pools: a run whose release of its pools failed leaves them in
+// `keptHolds`; until a later run of the same machine ends without kept holds (or the
 // pause is gone), they are the machine's `heldPools`, which makes its severity bad.
 
 import {
@@ -266,6 +266,34 @@ export function heldPoolsFromAudit(
     if (pools.length) out[machine] = pools;
   }
   return out;
+}
+
+/**
+ * Each machine's newest run, when it failed verify: the verify step's findings (or the outcome's
+ * name when the step logged none). A later run that verified (or any other outcome) clears it.
+ */
+export function verifyFailuresFromAudit(entries: readonly AuditEntry[]): Record<string, string> {
+  const last = new Map<string, AuditEntry>();
+  for (const e of entries) {
+    const prev = last.get(e.machine);
+    if (!prev || e.endedAt >= prev.endedAt) last.set(e.machine, e);
+  }
+  const out: Record<string, string> = {};
+  for (const [machine, e] of last) {
+    if (e.outcome !== "verify-failed") continue;
+    const step = [...e.steps].reverse().find((s) => s.step === "verify" && !s.ok);
+    out[machine] = clampText(step?.detail ?? "", MAX_REASON_LEN) || "verify failed";
+  }
+  return out;
+}
+
+/** A status with its `verifyFailed` from the audit (see {@linkcode verifyFailuresFromAudit}). */
+export function withVerifyFailure(
+  s: MachineStatus,
+  failures: Readonly<Record<string, string>>,
+): MachineStatus {
+  const v = failures[s.machine] ?? null;
+  return (s.verifyFailed ?? null) === v ? s : { ...s, verifyFailed: v };
 }
 
 /** A status with its `heldPools` from the audit (see {@linkcode heldPoolsFromAudit}). */

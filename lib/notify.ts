@@ -265,8 +265,8 @@ const OUTCOME_TEXT: Record<string, string> = {
   "deferred-busy": "still busy at the drain cap: nothing installed, tried again later",
   "install-failed": "the install failed",
   "reboot-pending": "installed; a restart is pending (next restart window, or Restart now)",
-  "host-down": "it didn't come back after the restart; its pools stay held",
-  "verify-failed": "it failed verify; its pools stay held",
+  "host-down": "it didn't come back after the restart; its pools were resumed",
+  "verify-failed": "it failed verify; its pools were resumed, have a look at the host",
   "resume-failed": "done, but a pool couldn't be resumed",
 };
 

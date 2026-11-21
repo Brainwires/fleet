@@ -510,11 +510,30 @@ function startUpdates(host: DesktopExtensionHost, s: FleetService): () => void {
       ticking = false;
     }
   };
-  // A run Fleet was in the middle of when it stopped: picked up where it was (its holds expire by
-  // themselves meanwhile; an install is polled, never started twice).
+  // A run Fleet was in the middle of when it stopped: picked up where it was (an install is
+  // polled, never started twice; a run before its install ends and releases its holds). Then any
+  // other Fleet hold (a run that died between its hold and its release) is lifted: no pool waits
+  // out a hold's expiry for an update that isn't running.
   if (updatesEngine()) {
-    void engine.reattach().then((picked) => {
-      if (picked) changed();
+    void engine.reattach().then(async (picked) => {
+      const r = await engine!.reconcileHolds();
+      for (const h of r.resumed) {
+        logUpdate(
+          h.machine,
+          "warn",
+          `resumed ${h.pool}: held by run ${h.runId}, which isn't running`,
+        );
+      }
+      for (const h of r.failed) {
+        logUpdate(
+          h.machine,
+          "bad",
+          `couldn't resume ${h.pool} (held by run ${h.runId}, which isn't running); run: ${
+            pools()?.pausePool ?? "pause-pool.sh"
+          } --resume ${h.pool}`,
+        );
+      }
+      if (picked || r.resumed.length || r.failed.length) changed();
     }).catch((err) => console.error("fleet: updates reattach:", errName(err)));
   }
   void refresh();

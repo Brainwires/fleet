@@ -311,6 +311,17 @@ Deno.test("engine: reattach with no run file picks nothing up", async () => {
   assertEquals(await engineSetup(() => null).engine.collectTick(), null);
 });
 
+Deno.test("engine: after a restart, stale Fleet holds are lifted through the orchestrator", async () => {
+  const t = engineSetup();
+  // No hold anywhere: nothing to lift, nothing run.
+  assertEquals(await t.engine.reconcileHolds(), { resumed: [], failed: [] });
+  // Not set up: nothing either.
+  assertEquals(await engineSetup(() => null).engine.reconcileHolds(), {
+    resumed: [],
+    failed: [],
+  });
+});
+
 // ---- the panel: a kept hold the user resumed stops counting ----
 
 Deno.test("backend: a kept hold counts only while its pause is in force", async () => {

@@ -33,6 +33,18 @@ file below: it never uses your account, your keys or your `sudo`.
   them back ("deferred due to phasing"). Fleet counts them as pending (`apt list --upgradable` lists
   them) and its `install-all` installs them (`-o APT::Get::Always-Include-Phased-Updates=true`), so
   a machine is never left "out of date" on packages it would not install.
+- **Holds are released however a run ends.** A run waits for its host's own busy work (`busy.d`, its
+  guests) before it holds anything, then holds the pools only for as long as the rest of the run can
+  take: the drain left, the install's cap, the boot wait when the run may restart, verify and a
+  15-minute margin. Success, a deferred or cancelled run, a failed install, a failed verify, a host
+  that doesn't come back: every ending resumes the pools the run paused, and only while their pause
+  is still the run's own (`fleet-update:<run id>`), so a pause you put in its place is never lifted.
+  A failed verify is an alert, a notice and a "Verify failed" on the machine, not a held pool. The
+  hold's expiry only matters when Fleet itself dies mid-run, and the next Fleet to start lifts every
+  Fleet hold no run in flight owns.
+- **"New failed units" are new.** The failed units are read at the preflight and again just before
+  the install; verify reports only units failed after the update that were in neither list, so a
+  service whose timer fails every day isn't blamed on the update.
 - **A server** (`"kind": "server"`, no pools) has no hold or drain; an optional
   `"description": "mail server"` names what it runs in the outage warning Update now and Restart now
   show.
@@ -195,8 +207,8 @@ name, as root, each with a time cap (busy 120 s, verify 900 s). A hook runs only
 folder are owned by root and writable by root alone, its name is letters, digits, `.`, `_` and `-`,
 and it is not a symlink; anything else is skipped. A busy hook exits 10 for busy (its first output
 line is the reason), 0 for free; anything else counts as "can't tell", which is not free. A verify
-hook exits 0 when the host is healthy; anything else fails the run's verify, which keeps the pools
-held and alerts you.
+hook exits 0 when the host is healthy; anything else fails the run's verify, which alerts you (the
+pools resume all the same).
 
 Install a hook from `host/linux/` with
 `sudo install -o root -g root -m 0755 <file> /etc/fleet-update/<busy.d|verify.d>/`.

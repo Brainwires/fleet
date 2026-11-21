@@ -204,6 +204,11 @@ export interface MachineStatus {
   readonly firstSeen: { readonly security: number | null; readonly reboot: number | null };
   /** Pools a failed run left held (its outcome kept them); `[]` when none. */
   readonly heldPools: readonly string[];
+  /**
+   * The newest run's failed verify, what it found (from the audit; never stored in the file).
+   * The pools are resumed all the same: this is the notice that the host wants a look.
+   */
+  readonly verifyFailed?: string | null;
 }
 
 /** An empty status for a machine never checked. */
@@ -270,7 +275,8 @@ export type SeverityCause =
   | "security-old"
   | "reboot-old"
   | "no-check"
-  | "held-after-failure";
+  | "held-after-failure"
+  | "verify-failed";
 
 /** A machine's severity, with every cause that applies (the level is the worst). */
 export interface Severity {
@@ -289,6 +295,7 @@ const CAUSE_LEVEL: Record<SeverityCause, Level> = {
   "reboot-old": "bad",
   "no-check": "bad",
   "held-after-failure": "bad",
+  "verify-failed": "warn",
 };
 
 /** The worse of two levels. */
@@ -302,7 +309,7 @@ const DAY = 24 * HOUR;
  * - ok: nothing pending, checked within `staleHours`;
  * - info: only non-security updates pending;
  * - warn: a security update pending; a reboot required; the last check or the index older than
- *   `staleHours`;
+ *   `staleHours`; the newest run failed verify;
  * - bad: a security update pending longer than `securityDays`; a reboot pending longer than
  *   `rebootDays`; no successful check for `noCheckHours` (or ever); a failed run's pools held.
  */
@@ -327,6 +334,7 @@ export function severity(
     if (h.indexAt !== null && now - h.indexAt >= t.staleHours * HOUR) causes.push("index-stale");
   }
   if (s.heldPools.length > 0) causes.push("held-after-failure");
+  if (s.verifyFailed) causes.push("verify-failed");
   const level = causes.reduce<Level>((l, c) => worse(l, CAUSE_LEVEL[c]), "ok");
   return { level, causes };
 }
@@ -430,13 +438,13 @@ export type RunOutcome =
   | "cancelled"
   /** Still busy at the drain cap or the window's end; nothing installed; holds resumed. */
   | "deferred-busy"
-  /** The install failed or timed out; no reboot; verified; holds resumed only if verify passed. */
+  /** The install failed or timed out; no reboot; verified; the pools resumed. */
   | "install-failed"
   /** Installed; a reboot is required but the policy (or a busy check) kept it from happening. */
   | "reboot-pending"
-  /** The host didn't come back after the reboot; holds kept and renewed. */
+  /** The host didn't come back after the reboot; the pools resumed, a bad alert. */
   | "host-down"
-  /** Verify failed; holds kept and renewed; the user resumes. */
+  /** Verify failed; the pools resumed, an alert (the machine shows "Verify failed"). */
   | "verify-failed"
   /** Everything passed but a pool couldn't be resumed (the alert names the command). */
   | "resume-failed";
@@ -497,7 +505,7 @@ export interface RunRecord {
   readonly holds: readonly RunHold[];
   /** The boot id before the run. */
   readonly bootId: string | null;
-  /** The host's verify document before the run (the baseline for "no new failed unit"). */
+  /** The failed units before the run (preflight + just before the install) and the rest of verify. */
   readonly baseline: VerifyDoc | null;
   /** When the install was asked for (ms): `result` documents older than this are someone else's. */
   readonly installAt: number | null;
@@ -508,7 +516,7 @@ export interface RunRecord {
   readonly rebooted: boolean;
   readonly steps: readonly StepLog[];
   readonly outcome: RunOutcome | null;
-  /** Pools left held at the end (host down, verify failed). */
+  /** Pools still held at the end: the ones whose release failed (each alerted with its command). */
   readonly keptHolds: readonly string[];
 }
 

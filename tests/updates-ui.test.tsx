@@ -22,6 +22,7 @@ import {
   parseAudit,
   parseStatusFile,
   statusFile,
+  verifyFailuresFromAudit,
 } from "../lib/updates/files.ts";
 import {
   buildUpdatesView,
@@ -198,6 +199,58 @@ Deno.test("updates view: the audit's kept holds become the machine's heldPools (
   assertEquals(heldPoolsFromAudit([failed, audit({ id: "z", endedAt: NOW })]), {});
   assertEquals(heldPoolsFromAudit([failed], () => false), {});
   assertEquals(heldPoolsFromAudit([failed]), { "runner-1": ["lx-a"] });
+});
+
+Deno.test("updates view: a failed verify is a notice on the machine (warn), with no pool held", () => {
+  const failed = audit({
+    id: "runner-1-y-0003",
+    outcome: "verify-failed",
+    endedAt: NOW - H,
+    steps: [{
+      step: "verify",
+      startedAt: NOW - H - 1000,
+      endedAt: NOW - H,
+      ok: false,
+      detail: "new failed units: nginx.service",
+    }],
+  });
+  const v = view({ audit: [audit(), failed] });
+  const m = v.machines.find((x) => x.id === "runner-1")!;
+  assertEquals(m.status.verifyFailed, "new failed units: nginx.service");
+  assertEquals(m.status.heldPools, [], "the pools were resumed");
+  assert(m.causes.includes("verify-failed"));
+  assert(m.level === "warn" || m.level === "bad");
+  assertStringIncludes(m.chip.text, "Verify failed");
+  // A later run that verified clears it; another machine's failure is its own.
+  assertEquals(verifyFailuresFromAudit([failed, audit({ id: "z", endedAt: NOW })]), {});
+  assertEquals(verifyFailuresFromAudit([failed]), {
+    "runner-1": "new failed units: nginx.service",
+  });
+  assertEquals(verifyFailuresFromAudit([audit({ outcome: "verify-failed", steps: [] })]), {
+    "runner-1": "verify failed",
+  });
+});
+
+Deno.test("updates panel: a failed verify shows on the machine, with its findings", async () => {
+  const failed = audit({
+    id: "runner-1-y-0004",
+    outcome: "verify-failed",
+    endedAt: NOW - H,
+    steps: [{
+      step: "verify",
+      startedAt: NOW - H - 1000,
+      endedAt: NOW - H,
+      ok: false,
+      detail: "new failed units: nginx.service",
+    }],
+  });
+  const screen = await render(
+    <UpdatesPanel view={view({ audit: [failed] })} api={fakeApi()} selected="runner-1" />,
+  );
+  await settle();
+  const t = text(screen.container);
+  assertStringIncludes(t, "The last update failed verify: new failed units: nginx.service");
+  assertStringIncludes(t, "Its pools were resumed");
 });
 
 Deno.test("updates files: parsed back, hostile text clamped, garbage ignored", () => {

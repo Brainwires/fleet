@@ -220,6 +220,14 @@ function Machine(
       {m.status.error
         ? <p class="m-error" role="alert">Last check failed: {m.status.error}</p>
         : null}
+      {m.status.verifyFailed
+        ? (
+          <p class="m-error" role="alert">
+            The last update failed verify:{" "}
+            {m.status.verifyFailed}. Its pools were resumed; have a look at the host.
+          </p>
+        )
+        : null}
       {m.status.heldPools.length
         ? (
           <p class="m-error" role="alert">

@@ -3,7 +3,12 @@
 // no DOM): the backend builds it, the page renders it, the tray takes one line of it.
 
 import { canInstall } from "./config.ts";
-import { heldPoolsFromAudit, withHeldPools } from "./files.ts";
+import {
+  heldPoolsFromAudit,
+  verifyFailuresFromAudit,
+  withHeldPools,
+  withVerifyFailure,
+} from "./files.ts";
 import {
   type AuditEntry,
   CANCELLABLE_STEPS,
@@ -111,6 +116,7 @@ export function chipText(
     }
     if (parts.length === 0) parts.push("Up to date");
   }
+  if (s.verifyFailed) parts.push("Verify failed");
   if (s.heldPools.length) parts.push(`Pools held: ${s.heldPools.join(", ")}`);
   const checked = s.checkedAt === null
     ? "never checked"
@@ -160,8 +166,12 @@ export function buildUpdatesView(i: ViewInput): UpdatesView {
   };
   if (!cfg) return empty;
   const held = heldPoolsFromAudit(i.audit, i.stillHeld);
+  const failures = verifyFailuresFromAudit(i.audit);
   const machines = cfg.machines.map((m): UpdatesMachineView => {
-    const status = withHeldPools(i.statuses[m.id] ?? emptyStatus(m.id), held);
+    const status = withVerifyFailure(
+      withHeldPools(i.statuses[m.id] ?? emptyStatus(m.id), held),
+      failures,
+    );
     const sev = severity(status, i.now, cfg.thresholds);
     return {
       id: m.id,

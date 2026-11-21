@@ -27,7 +27,7 @@ import {
   withCheck,
   withCheckError,
 } from "./model.ts";
-import { type OrchestratorDeps, UpdateOrchestrator } from "./orchestrator.ts";
+import { type OrchestratorDeps, type ReconcileResult, UpdateOrchestrator } from "./orchestrator.ts";
 
 /** A collector run's cap (one host at a time). */
 export const COLLECT_TIMEOUT_MS = 120_000;
@@ -65,6 +65,11 @@ export interface Engine extends UpdatesEngine {
    * and its end arrive as run events like any run's).
    */
   reattach(): Promise<boolean>;
+  /**
+   * After a Fleet restart (once `reattach` has picked up any run): lift the Fleet holds
+   * (`fleet-update:<runId>`) no run in flight owns. Other pauses are never touched.
+   */
+  reconcileHolds(): Promise<ReconcileResult>;
   /** Check the next machine whose last check is older than COLLECT_EVERY_MS (at most one). */
   collectTick(): Promise<MachineStatus | null>;
 }
@@ -196,6 +201,9 @@ export function createUpdatesEngine(d: EngineDeps): Engine {
       // Resolves only when the run ends (the orchestrator adopts the run's own promise).
       void orchestrator()?.reattach().catch(() => {});
       return true;
+    },
+    async reconcileHolds() {
+      return await orchestrator()?.reconcileHolds() ?? { resumed: [], failed: [] };
     },
     async collectTick() {
       const cfg = d.config();
