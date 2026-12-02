@@ -8,6 +8,8 @@ All notable changes to Fleet are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-02
+
 ### Fixed
 
 - **The Claude Code plugin starts when installed from GitHub or the release archive.** Claude Code
