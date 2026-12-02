@@ -22,6 +22,11 @@ All notable changes to Fleet are documented here. The format is based on
   `release_wanted`, `draining`) and a per-pool `draining`, additive to v1, with the host drain and
   resume endpoints, the helper's exit codes and their fixtures.
 
+### Fixed
+
+- The `fleet` and `ci` MCP servers report the release's version in `initialize`; the release script
+  now sets it.
+
 ## [0.1.1] - 2026-12-02
 
 ### Fixed

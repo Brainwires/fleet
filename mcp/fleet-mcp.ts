@@ -104,7 +104,7 @@ import {
 } from "./queries.ts";
 
 /** The server's version (the app's). */
-export const SERVER_VERSION = "0.1.0";
+export const SERVER_VERSION = "0.1.1";
 /** fleet_wait re-reads the files this often when its folders can't be watched. */
 export const WAIT_POLL_MS = 2_000;
 /** …and this often while they are (a safety net: the watch wakes it on every write). */
