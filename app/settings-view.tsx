@@ -14,6 +14,8 @@ import {
   type FleetSettings,
   type OwnerSetting,
   type SettingsResult,
+  validPath,
+  validServiceUrl,
 } from "../lib/settings.ts";
 import type { RepoChoice, TokenInfo } from "../lib/discover.ts";
 import type { AuthState } from "../lib/model.ts";
@@ -144,16 +146,22 @@ function TextField(
     placeholder?: string;
     multiline?: boolean;
     mono?: boolean;
+    /** The input's type: `url` for an address (the browser's own URL keyboard and check). */
+    type?: "text" | "url";
+    /** What's wrong with the value now (shown under it; the field is marked invalid). */
+    error?: string | null;
   },
 ) {
   const hint = props.hint ? `${props.id}-hint` : undefined;
+  const err = props.error ? `${props.id}-err` : undefined;
   const common = {
     id: props.id,
     value: props.value,
     placeholder: props.placeholder,
     spellcheck: false,
     autocomplete: "off",
-    "aria-describedby": hint,
+    "aria-describedby": [hint, err].filter(Boolean).join(" ") || undefined,
+    "aria-invalid": props.error ? "true" : undefined,
     class: props.mono ? "mono" : undefined,
   };
   const onInput = (e: { target: EventTarget | null }) =>
@@ -163,8 +171,9 @@ function TextField(
       <label for={props.id}>{props.label}</label>
       {props.multiline
         ? <textarea rows={3} {...common} onInput={onInput} />
-        : <input type="text" {...common} onInput={onInput} />}
+        : <input type={props.type ?? "text"} {...common} onInput={onInput} />}
       {props.hint ? <p class="set-hint" id={hint}>{props.hint}</p> : null}
+      {props.error ? <p class="set-hint set-field-error" id={err}>{props.error}</p> : null}
     </div>
   );
 }
@@ -626,6 +635,79 @@ function StartSection(props: { draft: Draft; set: SetDraft; focus?: boolean }) {
   );
 }
 
+/** What's wrong with the runners API's address and token file in a draft (`null`: nothing). */
+export function runnersApiErrors(
+  r: { readonly url: string; readonly tokenFile: string } | null | undefined,
+): { url: string | null; tokenFile: string | null } {
+  const url = r?.url ?? "";
+  const tokenFile = r?.tokenFile ?? "";
+  return {
+    url: url
+      ? validServiceUrl(url)
+        ? null
+        : "An http(s) origin without a path, like http://127.0.0.1:3800."
+      : tokenFile
+      ? "Needed with a token file."
+      : null,
+    tokenFile: tokenFile
+      ? validPath(tokenFile) ? null : "An absolute or ~/ path to the file."
+      : url
+      ? "Needed with an address."
+      : null,
+  };
+}
+
+/** The runners API (`integrations.runners`): its address and the file its admin token is in. */
+function RunnersApiFields(
+  props: { draft: Draft; set: SetDraft; docs: (e: { preventDefault(): void }) => void },
+) {
+  const r = props.draft.integrations.runners ?? null;
+  const errors = runnersApiErrors(r);
+  const setR = (patch: { url?: string; tokenFile?: string }) =>
+    props.set((d) => {
+      const next = { url: "", tokenFile: "", ...(d.integrations.runners ?? {}), ...patch };
+      return {
+        ...d,
+        integrations: { ...d.integrations, runners: next.url || next.tokenFile ? next : null },
+      };
+    });
+  return (
+    <fieldset class="set-group">
+      <legend>Runners API</legend>
+      <p class="set-hint">
+        A runners service Fleet drives over HTTP: pool pause and resume, routing rules, runner
+        settings, pool state and launcher logs. When set, it replaces the runner scheduler's helpers
+        and files (contract:{" "}
+        <a href={`${DOCS_URL}/contracts/runners-api.md`} onClick={props.docs}>
+          docs/contracts/runners-api.md
+        </a>).
+      </p>
+      <div class="set-grid">
+        <TextField
+          id="set-runners-url"
+          label="Address"
+          type="url"
+          value={r?.url ?? ""}
+          placeholder="http://127.0.0.1:3800"
+          mono
+          error={errors.url}
+          onInput={(v) => setR({ url: v.trim() })}
+        />
+        <TextField
+          id="set-runners-token"
+          label="Token file"
+          value={r?.tokenFile ?? ""}
+          placeholder="~/.config/runners/admin.token"
+          hint="The file holding the service's admin token; Fleet reads it for each request and never copies it."
+          mono
+          error={errors.tokenFile}
+          onInput={(v) => setR({ tokenFile: v.trim() })}
+        />
+      </div>
+    </fieldset>
+  );
+}
+
 function IntegrationsSection(
   props: { draft: Draft; set: SetDraft; focus?: boolean; machine: MachineInfo; api: SettingsApi },
 ) {
@@ -773,6 +855,7 @@ function IntegrationsSection(
           />
         </div>
       </fieldset>
+      <RunnersApiFields draft={draft} set={set} docs={docs("contracts/runners-api.md")} />
       {sched || draft.runnerHosts.length
         ? (
           <fieldset class="set-group">

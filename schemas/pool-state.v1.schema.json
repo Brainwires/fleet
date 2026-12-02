@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Brainwires/fleet/schemas/pool-state.v1.schema.json",
+  "$comment": "Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0. Normative text: docs/contracts/runners-api.md (GET /api/v1/state).",
+  "title": "Pool state, v1",
+  "description": "Why each pool does or does not start its queued jobs, as the runner scheduler (or the dispatcher) decided it on its last tick. Served by GET /api/v1/state; the legacy transport is the scheduler's pool-state.json. Unknown fields are allowed and ignored (additive changes keep v1).",
+  "type": "object",
+  "required": ["checked_at", "pools"],
+  "properties": {
+    "checked_at": {
+      "description": "Epoch seconds of the tick. Older than 5 minutes: the scheduler is not ticking and the reasons are not shown as current.",
+      "type": "number",
+      "minimum": 0
+    },
+    "queue_known": {
+      "description": "False while GitHub's queue can't be read (nothing launches then). Absent: true.",
+      "type": "boolean"
+    },
+    "queue_unknown_since": {
+      "description": "Epoch seconds the queue became unknown.",
+      "type": ["number", "null"],
+      "minimum": 0
+    },
+    "pools": {
+      "description": "Per pool (the scheduler's pool name).",
+      "type": "object",
+      "propertyNames": { "pattern": "^[\\w.+-]{1,100}$" },
+      "additionalProperties": { "$ref": "#/$defs/pool" }
+    }
+  },
+  "$defs": {
+    "epochOrNull": { "type": ["number", "null"], "minimum": 0 },
+    "countOrNull": { "type": ["integer", "null"], "minimum": 0 },
+    "pool": {
+      "type": "object",
+      "required": ["state", "code", "reason"],
+      "properties": {
+        "label": { "description": "The runs-on label the pool serves.", "type": "string" },
+        "host": { "description": "The machine it runs on.", "type": ["string", "null"] },
+        "state": {
+          "description": "healthy: it can start the next job; degraded: every slot busy; blocked: a free slot, a gate holds the launch; down; paused.",
+          "enum": ["healthy", "degraded", "blocked", "down", "paused"]
+        },
+        "code": {
+          "description": "A stable reason code (ram, disk, vm-limit, shared-budget, capacity, host-unreachable, paused, ...); empty when healthy.",
+          "type": "string",
+          "maxLength": 60
+        },
+        "reason": {
+          "description": "Plain words with the numbers; empty when healthy.",
+          "type": "string"
+        },
+        "detail": { "type": ["string", "null"] },
+        "state_since": { "$ref": "#/$defs/epochOrNull" },
+        "reason_since": { "$ref": "#/$defs/epochOrNull" },
+        "slots": { "$ref": "#/$defs/countOrNull" },
+        "busy": { "$ref": "#/$defs/countOrNull" },
+        "free": { "$ref": "#/$defs/countOrNull" },
+        "queued": {
+          "description": "Vetted queued jobs on the pool's label.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "unvetted": { "$ref": "#/$defs/countOrNull" },
+        "blocked_jobs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["repo", "run_id", "job_id"],
+            "properties": {
+              "repo": { "type": "string", "pattern": "^[\\w.-]{1,100}/[\\w.-]{1,100}$" },
+              "run_id": { "type": "integer", "minimum": 1 },
+              "job_id": { "type": "integer", "minimum": 1 },
+              "name": { "type": "string" },
+              "queued_at": { "description": "ISO 8601.", "type": ["string", "null"] },
+              "waiting_s": { "type": ["number", "null"], "minimum": 0 }
+            }
+          }
+        },
+        "slot_states": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["slot", "phase"],
+            "properties": {
+              "slot": { "type": "integer", "minimum": 0 },
+              "phase": { "type": "string", "maxLength": 40 },
+              "since": { "$ref": "#/$defs/epochOrNull" },
+              "job": {
+                "description": "repo=owner/name run=N job=N, or null.",
+                "type": ["string", "null"],
+                "maxLength": 400
+              }
+            }
+          }
+        },
+        "route": {
+          "description": "The dispatcher's routing decision for the label.",
+          "type": ["string", "null"]
+        },
+        "route_why": { "type": ["string", "null"] },
+        "wait_s": { "type": ["number", "null"], "minimum": 0 }
+      }
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "received_at": "2026-11-18T10:00:00.000Z",
+  "delivery": "11111111-2222-3333-4444-555555555555",
+  "event": "workflow_job",
+  "payload": {
+    "action": "queued",
+    "repository": {
+      "full_name": "example/app"
+    },
+    "workflow_job": {
+      "id": 2001,
+      "run_id": 101,
+      "name": "test (linux)",
+      "status": "queued",
+      "labels": [
+        "self-hosted",
+        "example-linux-amd64"
+      ],
+      "runner_name": null,
+      "created_at": "2026-11-18T10:00:00Z",
+      "started_at": null,
+      "workflow_name": "CI",
+      "head_branch": "main",
+      "head_sha": "0123456789abcdef0123456789abcdef01234567",
+      "html_url": "https://github.com/example/app/actions/runs/101/job/2001"
+    }
+  }
+}

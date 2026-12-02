@@ -1,0 +1,10 @@
+{
+  "checked_at": 1795000000,
+  "pools": {
+    "linux-amd64": {
+      "state": "sleepy",
+      "code": "",
+      "reason": ""
+    }
+  }
+}

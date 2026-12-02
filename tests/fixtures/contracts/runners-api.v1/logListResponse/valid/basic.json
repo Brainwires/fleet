@@ -1,0 +1,22 @@
+{
+  "logs": [
+    {
+      "file": "linux-amd64-1-1795000000.log",
+      "modifiedAt": 1795000600000,
+      "size": 20480,
+      "rc": 0,
+      "durationMs": 540000,
+      "diskBeforeGb": 80,
+      "diskAfterGb": 79.5,
+      "jobName": "test (linux)",
+      "jobResult": "Succeeded",
+      "jobId": 2000,
+      "runId": 100,
+      "repo": "example/app",
+      "runner": "example-linux-amd64-1-1795000000"
+    },
+    {
+      "file": "linux-amd64-2-1794990000.log"
+    }
+  ]
+}

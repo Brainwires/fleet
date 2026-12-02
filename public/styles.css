@@ -1642,6 +1642,9 @@ code {
 .set-warn {
   color: var(--warn);
 }
+.set-field-error {
+  color: var(--bad);
+}
 .set-errors {
   margin: 12px 0 0;
   padding: 10px 14px;

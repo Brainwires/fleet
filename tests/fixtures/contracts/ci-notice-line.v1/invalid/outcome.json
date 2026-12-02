@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "kind": "notice",
+  "at": 1795000000000,
+  "watch_id": "w-1",
+  "owner": "agent-7",
+  "repo": "example/app",
+  "run_id": 1234,
+  "outcome": "maybe",
+  "conclusion": null,
+  "failed_jobs": []
+}

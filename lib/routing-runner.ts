@@ -23,6 +23,7 @@ import {
   validGeneration,
   validRoutingId,
 } from "./routing.ts";
+import { API_PREFIX, type ApiRequest, limitQuery, parseArgv, stdinBody } from "./runners-api.ts";
 
 /** What the routing rules need. */
 export interface RoutingDeps {
@@ -263,4 +264,64 @@ export async function runRoutingRevert(deps: RoutingDeps, raw: unknown): Promise
   const why = firstMessage(out);
   await logIt(deps, false, `routing revert refused: ${routingExitText(out.code)}`);
   return { ok: false, message: `${routingExitText(out.code)}${why ? `: ${why}` : ""}` };
+}
+
+// ---- the runners API transport ----
+
+/** A draft on stdin as JSON (`undefined` when there is none or it isn't JSON). */
+function draftJson(text: string): unknown {
+  if (!text.trim()) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The runners API request (docs/contracts/runners-api.md) for a routing helper argv and stdin, as
+ * this file builds them, or `null` when the API has none. Fleet's caller token line on stdin is
+ * dropped (the API's bearer token authenticates); `--actor` becomes the actor header.
+ */
+export function routingApiRequest(args: readonly string[], input?: string): ApiRequest | null {
+  const a = parseArgv(args);
+  if (!a) return null;
+  const actor = a.values.get("--actor")?.[0];
+  const generation = a.values.get("--generation")?.[0];
+  const p = `${API_PREFIX}/routing`;
+  switch (a.verb) {
+    case "--schema":
+      return { method: "GET", path: `${p}/schema` };
+    case "--show":
+      return { method: "GET", path: p };
+    case "--history":
+      return { method: "GET", path: `${p}/history${limitQuery(a)}` };
+    case "--check":
+    case "--preview": {
+      if (a.switches.has("--live")) {
+        return { method: "POST", path: `${p}/preview`, body: { live: true } };
+      }
+      const rules = draftJson(stdinBody(a, input));
+      return rules === undefined ? null : { method: "POST", path: `${p}/preview`, body: { rules } };
+    }
+    case "--apply": {
+      const rules = draftJson(stdinBody(a, input));
+      if (rules === undefined || !validGeneration(generation)) return null;
+      return {
+        method: "POST",
+        path: `${p}/apply`,
+        body: { generation, rules, ...(a.switches.has("--dry-run") ? { dry_run: true } : {}) },
+        ...(actor ? { actor } : {}),
+      };
+    }
+    case "--revert":
+      if (!validRoutingId(a.operand) || !validGeneration(generation)) return null;
+      return {
+        method: "POST",
+        path: `${p}/revert`,
+        body: { id: a.operand, generation },
+        ...(actor ? { actor } : {}),
+      };
+  }
+  return null;
 }

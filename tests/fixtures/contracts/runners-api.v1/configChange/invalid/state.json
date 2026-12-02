@@ -1,0 +1,17 @@
+{
+  "id": "cfg-20261118-100000-abcd",
+  "time": "2026-11-18T10:00:00Z",
+  "actor": "fleet-jo",
+  "via": "fleet",
+  "changes": [
+    {
+      "key": "SLOTS_LINUX_AMD64",
+      "from": "2",
+      "to": "3"
+    }
+  ],
+  "state": "done",
+  "result": "picked up at the next tick",
+  "revert_of": null,
+  "generation_after": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}

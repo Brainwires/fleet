@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "kind": "audit",
+  "at": 1795000000000,
+  "op": "delete",
+  "ok": true,
+  "owner": "agent-7",
+  "purpose": "",
+  "repo": "example/app",
+  "run_id": 1
+}

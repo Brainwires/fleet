@@ -1,0 +1,34 @@
+{
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "classes": [
+    {
+      "class": "linux",
+      "title": "Linux",
+      "next": "linux-amd64",
+      "github": false,
+      "candidates": [
+        {
+          "target": "linux-amd64",
+          "ok": true,
+          "why": "a free slot"
+        },
+        {
+          "target": "github",
+          "ok": true,
+          "why": ""
+        }
+      ],
+      "note": null
+    },
+    {
+      "class": "windows",
+      "title": "Windows",
+      "next": null,
+      "github": false,
+      "candidates": [],
+      "note": "waits for our pools"
+    }
+  ]
+}

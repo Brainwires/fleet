@@ -1,0 +1,12 @@
+{
+  "file": "linux-amd64-1-1795000000.log",
+  "lines": [
+    "2026-11-18 10:00:00 launcher: starting",
+    "RUNNER_RESULT rc=0"
+  ],
+  "truncated": false,
+  "start": 0,
+  "end": 58,
+  "size": 58,
+  "live": false
+}

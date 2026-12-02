@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "kind": "audit",
+  "at": 1795000000000,
+  "op": "dispatch",
+  "ok": true,
+  "owner": "agent-7",
+  "purpose": "pre-test",
+  "repo": "example/app",
+  "run_id": 1234,
+  "workflow": "ci.yml",
+  "ref": "feature/x",
+  "sha": "0123456789abcdef0123456789abcdef01234567",
+  "inputs": "{}",
+  "url": "https://github.com/example/app/actions/runs/1234"
+}

@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Brainwires/fleet/schemas/ci-notice-line.v1.schema.json",
+  "$comment": "Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0. Normative text: docs/contracts/ci-ledger.md.",
+  "title": "CI ledger notice line, v1",
+  "description": "One line of ci-notices.jsonl: a ci_watch outcome addressed to its owner. Unknown fields are allowed and ignored.",
+  "type": "object",
+  "required": [
+    "v",
+    "kind",
+    "at",
+    "watch_id",
+    "owner",
+    "repo",
+    "run_id",
+    "outcome",
+    "conclusion",
+    "failed_jobs"
+  ],
+  "properties": {
+    "v": { "const": 1 },
+    "kind": { "const": "notice" },
+    "at": { "description": "Epoch ms.", "type": "number", "minimum": 0 },
+    "watch_id": { "type": "string", "minLength": 1, "maxLength": 40 },
+    "owner": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,63}$" },
+    "repo": { "type": "string", "maxLength": 140 },
+    "run_id": { "type": "integer", "minimum": 1 },
+    "outcome": { "enum": ["failure", "completed", "expired"] },
+    "conclusion": { "type": ["string", "null"], "maxLength": 40 },
+    "failed_jobs": {
+      "type": "array",
+      "maxItems": 10,
+      "items": { "type": "string", "maxLength": 120 }
+    },
+    "url": { "type": ["string", "null"], "maxLength": 300 }
+  }
+}

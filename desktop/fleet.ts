@@ -73,12 +73,24 @@ import { expandHome, settings } from "../lib/settings.ts";
 import { agentMachines, MACHINES_EVENT, type MachinesView } from "../lib/machines.ts";
 import { type MachinesStream, startMachinesStream } from "../lib/deno-machines.ts";
 import {
+  routingApiRequest,
   routingCheck,
   type RoutingDeps,
   routingLoad,
   runRoutingApply,
   runRoutingRevert,
 } from "../lib/routing-runner.ts";
+import { configApiRequest } from "../lib/runner-config.ts";
+import {
+  apiRunner,
+  createRunnersClient,
+  fetchLauncherLogs,
+  fetchRunnerLog,
+  poolStartsReader,
+  readRunnersToken,
+  type RunnersClient,
+} from "../lib/runners-api.ts";
+import type { FleetSettings } from "../lib/settings.ts";
 import { watchdogNotifies } from "../lib/notifier.ts";
 import { schedulerTargets, type StateWatch, watchState } from "../lib/state-watch.ts";
 import type { PoolPaths } from "../lib/controls.ts";
@@ -96,6 +108,46 @@ let zoom: ZoomStore | undefined;
 let machines: MachinesStream | undefined;
 /** The pool commands the settings configure here (the runner scheduler integration), or `null`. */
 const pools = (): PoolPaths | null => localPoolPaths(settings().integrations.runnerScheduler);
+
+/** A file's text, or `null` when it can't be read (the runners API's token file). */
+async function readTextOrNull(path: string): Promise<string | null> {
+  try {
+    return await Deno.readTextFile(path);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The runners API client when the settings name a runners service (`integrations.runners`), or
+ * `null`. When there is one it wins over the runner scheduler's helpers and files.
+ */
+function runnersClient(s: FleetSettings = settings()): RunnersClient | null {
+  const i = s.integrations.runners ?? null;
+  if (!i) return null;
+  return createRunnersClient({
+    url: i.url,
+    token: () => readRunnersToken(i, home(), readTextOrNull),
+  });
+}
+
+/**
+ * With the runners API, the stdin token the helpers check is never sent (the API's bearer token
+ * authenticates): the runners only need a non-empty stand-in.
+ */
+const API_CALLER = "runners-api";
+
+/** Who acts, for the helpers' and the runners API's audit: `fleet-<user>`, else `fleet`. */
+function fleetActor(): string {
+  let user = "";
+  try {
+    user = (Deno.env.get("USER") ?? "").replace(/[^A-Za-z0-9._-]/g, "").slice(0, 32);
+  } catch {
+    user = "";
+  }
+  return user ? `fleet-${user}` : "fleet";
+}
+
 /**
  * How this launch runs, from the environment at launch (lib/demo.ts): FLEET_CONTROLS_DRY_RUN=1
  * (test builds: controls show their dialogs and send nothing), FLEET_DEMO=1 (built-in demo data:
@@ -190,7 +242,14 @@ function hostDeps(host: DesktopExtensionHost, dir: string): ServiceDeps {
     // What happened while Fleet was closed: the receiver's spool, read once at startup.
     readSpool: (since) => readSpoolSince(since, spoolDirOf(settings().webhooks, dir)),
     // The runner scheduler integration's local health file, when the settings name one.
-    localHealthFor: (s) => localHealthReader(s.integrations.runnerScheduler),
+    // With the runners API, each pool's start state comes from `GET /api/v1/state` instead.
+    localHealthFor: (s) => {
+      const api = runnersClient(s);
+      return localHealthReader(
+        s.integrations.runnerScheduler,
+        api ? poolStartsReader(api) : undefined,
+      );
+    },
     loadSettings: () => loadSettingsFiles(dir),
     saveSettings: (s) => saveSettings(dir, s),
     // The usage history per pool (the detail screens, fleet_pool_history), and its first-run
@@ -446,30 +505,34 @@ function controlDeps(): ControlDeps {
     poolPaths: pools(),
     uid: Deno.uid() ?? -1,
     runProgram,
+    // The runners API, when configured, takes pool controls instead of the scripts.
+    runners: runnersClient(),
+    actor: fleetActor(),
     dryRun: DRY_RUN,
   };
 }
 
-/** The runner settings' machine access, or `null` when no configuration helper exists here. */
+/**
+ * The runner settings' machine access: the runners API when configured, else the configuration
+ * helper here; `null` when neither.
+ */
 function configDeps(): ConfigDeps | null {
-  const helper = localConfigHelper(settings().integrations.runnerScheduler);
-  if (!helper || !extHost) return null;
+  if (!extHost) return null;
+  const api = runnersClient();
+  const helper = api ? null : localConfigHelper(settings().integrations.runnerScheduler);
+  if (!api && !helper) return null;
   const dir = extHost.appSupportDir;
-  let user = "";
-  try {
-    user = (Deno.env.get("USER") ?? "").replace(/[^A-Za-z0-9._-]/g, "").slice(0, 32);
-  } catch {
-    user = "";
-  }
   return {
-    run: (args, input) => runProgramJson(helper, args, input),
-    token: () => ensureConfigToken(dir),
+    run: api
+      ? apiRunner(api, configApiRequest)
+      : (args, input) => runProgramJson(helper!, args, input),
+    token: () => api ? API_CALLER : ensureConfigToken(dir),
     confirm: async (o) => {
       if (!extHost) throw new DesktopCapError("unavailable", "no desktop host");
       return await extHost.confirm(o);
     },
     log: (e) => svc().logAction(e),
-    actor: user ? `fleet-${user}` : "fleet",
+    actor: fleetActor(),
     dryRun: DRY_RUN,
   };
 }
@@ -477,26 +540,27 @@ function configDeps(): ConfigDeps | null {
 const NO_CONFIG = "Runner settings need the scheduler's configuration helper on this machine.";
 const NO_ROUTING = "Routing rules need the scheduler's routing helper on this machine.";
 
-/** The routing rules' machine access, or `null` when no routing helper exists here. */
+/**
+ * The routing rules' machine access: the runners API when configured, else the routing helper
+ * here; `null` when neither.
+ */
 function routingDeps(): RoutingDeps | null {
-  const helper = localRoutingHelper(settings().integrations.runnerScheduler);
-  if (!helper || !extHost) return null;
+  if (!extHost) return null;
+  const api = runnersClient();
+  const helper = api ? null : localRoutingHelper(settings().integrations.runnerScheduler);
+  if (!api && !helper) return null;
   const dir = extHost.appSupportDir;
-  let user = "";
-  try {
-    user = (Deno.env.get("USER") ?? "").replace(/[^A-Za-z0-9._-]/g, "").slice(0, 32);
-  } catch {
-    user = "";
-  }
   return {
-    run: (args, input) => runProgramJson(helper, args, input),
-    token: () => ensureConfigToken(dir),
+    run: api
+      ? apiRunner(api, routingApiRequest)
+      : (args, input) => runProgramJson(helper!, args, input),
+    token: () => api ? API_CALLER : ensureConfigToken(dir),
     confirm: async (o) => {
       if (!extHost) throw new DesktopCapError("unavailable", "no desktop host");
       return await extHost.confirm(o);
     },
     log: (e) => svc().logAction(e),
-    actor: user ? `fleet-${user}` : "fleet",
+    actor: fleetActor(),
     dryRun: DRY_RUN,
   };
 }
@@ -562,13 +626,18 @@ export default defineDesktopExtension({
     /** What the page may offer: GitHub controls (always; a token is checked on confirm), pools here. */
     capabilities: {
       handler: () => {
-        const p = pools();
+        // The runners API, when configured, offers pause / resume, settings and routing (no
+        // scheduler restart or watchdog pass).
+        const api = settings().integrations.runners ?? null;
+        const p = api ? null : pools();
         return {
-          pools: p !== null,
+          pools: api !== null || p !== null,
           restart: !!p?.launchdLabel,
           watchdog: !!p?.watchdog,
-          config: localConfigHelper(settings().integrations.runnerScheduler) !== null,
-          routing: localRoutingHelper(settings().integrations.runnerScheduler) !== null,
+          config: api !== null ||
+            localConfigHelper(settings().integrations.runnerScheduler) !== null,
+          routing: api !== null ||
+            localRoutingHelper(settings().integrations.runnerScheduler) !== null,
           machines: MODE.demo || (settings().integrations.machines ?? null) !== null,
           // Demo mode's first screen (FLEET_DEMO_SCREEN), for the screenshots.
           ...(MODE.demo && MODE.screen !== "main" ? { screen: MODE.screen } : {}),
@@ -689,8 +758,12 @@ export default defineDesktopExtension({
     runnerLogList: {
       timeoutMs: 30_000,
       handler: async (raw: unknown) => {
-        const dir = logsDir();
         const pool = poolArg(raw);
+        const api = runnersClient();
+        if (api && pool) {
+          return { configured: true, logs: (await fetchLauncherLogs(api, pool)) ?? [] };
+        }
+        const dir = logsDir();
         if (!dir || !pool) return { configured: false, logs: [] };
         return { configured: true, logs: await listLauncherLogs(dir, pool) };
       },
@@ -714,6 +787,14 @@ export default defineDesktopExtension({
         const dir = logsDir();
         const r = obj(raw);
         const file = typeof r.file === "string" ? r.file : "";
+        const api = runnersClient();
+        if (api) {
+          const v = await fetchRunnerLog(api, poolArg(raw), file, {
+            after: optNum(r.after),
+            before: optNum(r.before),
+          });
+          return v ?? { error: "That log isn't one of this pool's launcher logs." };
+        }
         const view = dir
           ? await runnerLogView(dir, poolArg(raw), file, {
             after: optNum(r.after),

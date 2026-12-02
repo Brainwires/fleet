@@ -1,0 +1,16 @@
+{
+  "received_at": "2026-11-18T10:00:01.250Z",
+  "delivery": "d2",
+  "event": "workflow_run",
+  "payload": {
+    "action": "completed",
+    "repository": {
+      "full_name": "example/app"
+    },
+    "workflow_run": {
+      "id": 101,
+      "status": "completed",
+      "conclusion": "success"
+    }
+  }
+}

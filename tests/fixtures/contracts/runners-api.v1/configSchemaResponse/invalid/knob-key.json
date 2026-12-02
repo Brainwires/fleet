@@ -1,0 +1,17 @@
+{
+  "ok": true,
+  "knobs": [
+    {
+      "key": "slots",
+      "title": "Slots",
+      "scope": "pool",
+      "pool": "linux-amd64",
+      "type": "int",
+      "min": 1,
+      "max": 4,
+      "unit": "slots",
+      "needsIdle": false,
+      "help": ""
+    }
+  ]
+}

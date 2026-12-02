@@ -1,0 +1,6 @@
+{
+  "ok": true,
+  "message": "pool linux-amd64 paused for 120 s",
+  "seconds": 120,
+  "expires_at": 1795000120
+}

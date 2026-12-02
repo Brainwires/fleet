@@ -1,0 +1,6 @@
+{
+  "ok": true,
+  "dry_run": true,
+  "changed": true,
+  "summary": "linux: order linux-amd64, github"
+}

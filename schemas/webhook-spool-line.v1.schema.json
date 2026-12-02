@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Brainwires/fleet/schemas/webhook-spool-line.v1.schema.json",
+  "$comment": "Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0. Normative text: docs/contracts/webhook-spool.md.",
+  "title": "Webhook spool line, v1",
+  "description": "One line of <spool>/events.jsonl: a GitHub workflow_job or workflow_run delivery whose signature the receiver verified. Unknown fields are allowed and ignored.",
+  "type": "object",
+  "required": ["received_at", "delivery", "event", "payload"],
+  "properties": {
+    "received_at": {
+      "description": "ISO 8601 with milliseconds and Z.",
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,3})?Z$"
+    },
+    "delivery": {
+      "description": "GitHub's X-GitHub-Delivery id.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100
+    },
+    "event": { "enum": ["workflow_job", "workflow_run"] },
+    "payload": {
+      "description": "The delivery's JSON body, as GitHub sent it.",
+      "type": "object"
+    }
+  }
+}

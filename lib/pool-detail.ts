@@ -137,7 +137,9 @@ export function poolDetail(input: {
     images,
     jobs,
     events: poolEvents(input.events, pool, new Set(store.jobs([pool], 200).map((j) => j.id))),
-    runnerLogs: pool !== GITHUB_POOL && !!settings().integrations.runnerScheduler?.logsDir,
+    runnerLogs: pool !== GITHUB_POOL &&
+      (!!settings().integrations.runners ||
+        !!settings().integrations.runnerScheduler?.logsDir),
     backfilledAt: store.backfilledAt,
   };
 }

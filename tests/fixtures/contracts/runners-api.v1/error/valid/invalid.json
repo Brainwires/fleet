@@ -1,0 +1,14 @@
+{
+  "error": {
+    "code": "invalid",
+    "message": "not valid",
+    "details": {
+      "errors": [
+        {
+          "message": "SLOTS_LINUX_AMD64: 1 to 4"
+        }
+      ],
+      "warnings": []
+    }
+  }
+}

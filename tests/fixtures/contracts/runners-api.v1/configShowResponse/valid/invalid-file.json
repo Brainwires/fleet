@@ -1,0 +1,12 @@
+{
+  "ok": false,
+  "generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "values": null,
+  "errors": [
+    {
+      "message": "SLOTS_LINUX_AMD64 is missing"
+    }
+  ],
+  "warnings": [],
+  "last_change": null
+}

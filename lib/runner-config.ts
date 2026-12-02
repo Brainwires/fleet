@@ -3,6 +3,12 @@
 // change; Fleet only shows them, checks a draft the same way, builds the helper's argv and reads its
 // JSON answers. Pure: no I/O here (lib/control-runner.ts runs the helper; the page renders the form).
 // No knob, pool or host name lives in this file: they all come from the helper's schema at run time.
+//
+// Two transports carry the same argv: the helper itself (exec), or the runners API (settings
+// `integrations.runners`, docs/contracts/runners-api.md): `configApiRequest` turns each argv into
+// its request, and the answers come back in the helper's shape (lib/runners-api.ts).
+
+import { API_PREFIX, type ApiRequest, limitQuery, parseArgv } from "./runners-api.ts";
 
 /** A knob's value type. */
 export type KnobType = "int" | "bool";
@@ -486,4 +492,62 @@ export function exitText(code: number): string {
     default:
       return `failed (exit ${code})`;
   }
+}
+
+/** `--set K=V` flags as the API's `set` object (`null` when one is malformed). */
+function setsOf(sets: readonly string[]): Record<string, string> | null {
+  const out: Record<string, string> = {};
+  for (const s of sets) {
+    const eq = s.indexOf("=");
+    const k = s.slice(0, eq);
+    if (eq < 1 || !KEY.test(k) || k in out) return null;
+    out[k] = s.slice(eq + 1);
+  }
+  return out;
+}
+
+/**
+ * The runners API request for a configuration helper argv (as `checkArgs`, `applyArgs`,
+ * `revertArgs` and the read verbs build it), or `null` when the API has none. Fleet's caller token
+ * on stdin is not sent: the API's bearer token authenticates, and `--actor` becomes the actor header.
+ */
+export function configApiRequest(args: readonly string[], _input?: string): ApiRequest | null {
+  const a = parseArgv(args);
+  if (!a) return null;
+  const actor = a.values.get("--actor")?.[0];
+  const generation = a.values.get("--generation")?.[0];
+  const p = `${API_PREFIX}/config`;
+  switch (a.verb) {
+    case "--schema":
+      return { method: "GET", path: `${p}/schema` };
+    case "--show":
+      return { method: "GET", path: `${p}/show` };
+    case "--history":
+      return { method: "GET", path: `${p}/history${limitQuery(a)}` };
+    case "--status":
+      return validChangeId(a.operand) ? { method: "GET", path: `${p}/status/${a.operand}` } : null;
+    case "--check": {
+      const set = setsOf(a.values.get("--set") ?? []);
+      return set ? { method: "POST", path: `${p}/check`, body: { set } } : null;
+    }
+    case "--apply": {
+      const set = setsOf(a.values.get("--set") ?? []);
+      if (!set || !validGeneration(generation)) return null;
+      return {
+        method: "POST",
+        path: `${p}/apply`,
+        body: { generation, set, ...(a.switches.has("--dry-run") ? { dry_run: true } : {}) },
+        ...(actor ? { actor } : {}),
+      };
+    }
+    case "--revert":
+      if (!validChangeId(a.operand) || !validGeneration(generation)) return null;
+      return {
+        method: "POST",
+        path: `${p}/revert`,
+        body: { id: a.operand, generation },
+        ...(actor ? { actor } : {}),
+      };
+  }
+  return null;
 }
