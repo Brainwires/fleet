@@ -8,7 +8,13 @@ import type { FleetEvent } from "../lib/events.ts";
 import { createStream } from "../lib/stream.ts";
 import { listenStream, writeStreamState } from "../lib/deno-stream.ts";
 import { STREAM_TOKEN_FILE } from "../lib/agent-files.ts";
-import { type CliIo, parseCliArgs, runStreamCli, streamUrl } from "../mcp/fleet-stream.ts";
+import {
+  type CliIo,
+  cliPasses,
+  parseCliArgs,
+  runStreamCli,
+  streamUrl,
+} from "../mcp/fleet-stream.ts";
 import type { WireStatus } from "../lib/stream-format.ts";
 import { NOW } from "./helpers.ts";
 
@@ -298,4 +304,47 @@ Deno.test("cli script: runs with only --allow-read=<data dir> --allow-net=127.0.
     await l.stop();
     await Deno.remove(dir, { recursive: true });
   }
+});
+
+Deno.test("cli: --repo / --exclude-repo repeat and take globs, --owner; the CLI filters again itself", () => {
+  const o = parseCliArgs(
+    [
+      "--data-dir",
+      "/d",
+      "--repo",
+      "Brainwires/thalora-*",
+      "--repo=denext",
+      "--exclude-repo",
+      "thalora-web",
+      "--owner",
+      "agent-a",
+      "--kinds",
+      "problems,health",
+    ],
+    null,
+  );
+  assert(typeof o !== "string");
+  assertEquals([o.repo, o.excludeRepo, o.owner], [
+    "Brainwires/thalora-*,denext",
+    "thalora-web",
+    "agent-a",
+  ]);
+  const u = new URL(streamUrl(o, 8790, 12));
+  assertEquals(u.searchParams.get("repo"), "Brainwires/thalora-*,denext");
+  assertEquals(u.searchParams.get("exclude_repo"), "thalora-web");
+  assertEquals(u.searchParams.get("owner"), "agent-a");
+  assertEquals(u.searchParams.get("kinds"), "problems,health");
+  const wire = (over: Partial<FleetEvent>) => ({
+    type: "event" as const,
+    ...ev(1, over),
+    at: new Date(NOW).toISOString(),
+  });
+  // An older Fleet that ignores a filter still can't widen what the CLI prints.
+  assert(cliPasses(o, wire({ repo: "Brainwires/thalora-core", owner: "agent-a" })));
+  assert(!cliPasses(o, wire({ repo: "Brainwires/thalora-web", owner: "agent-a" })));
+  assert(!cliPasses(o, wire({ repo: "Brainwires/thalora-core", owner: "agent-b" })));
+  assert(!cliPasses(o, wire({ repo: "Brainwires/thalora-core" })), "no owner: not mine");
+  assert(cliPasses(o, STATUS), "a heartbeat always passes");
+  const bad = parseCliArgs(["--data-dir", "/d", "--owner", "has space"], null);
+  assert(typeof bad === "string" && bad.includes("--owner"));
 });

@@ -377,12 +377,12 @@ Deno.test("fleet_runs: filters by repo, branch, sha prefix, status; counts and f
   assert(threw, "a bad limit is an argument error");
 });
 
-Deno.test("fleet_jobs: filters; steps only for failures or one run", () => {
-  const all = jobsResult(snap(), NOW, {});
+Deno.test("fleet_jobs: filters; verbose has steps only for failures or one run", () => {
+  const all = jobsResult(snap(), NOW, { verbose: true });
   assertEquals(all.total, 4);
   assertFalse("steps" in all.jobs[0], "no steps for a passing job across runs");
   assert("steps" in all.jobs.find((j) => j.job_id === 4)!, "a failure keeps its steps");
-  const one = jobsResult(snap(), NOW, { run_id: 100 });
+  const one = jobsResult(snap(), NOW, { run_id: 100, verbose: true });
   assertEquals(one.jobs.map((j) => j.job_id), [1, 2, 3]);
   assert(one.jobs.every((j) => "steps" in j));
   assertEquals(jobsResult(snap(), NOW, { conclusion: "failed" }).jobs.map((j) => j.job_id), [4]);

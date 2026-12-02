@@ -65,6 +65,8 @@ export interface CiAuditRecord {
   /** Cancel: why, and the run that replaces it. */
   readonly reason?: string;
   readonly superseded_by?: number | null;
+  /** A cancel sent as GitHub's force-cancel (`ci_cancel` with `force`). */
+  readonly forced?: boolean;
   readonly refused?: string;
   readonly url?: string | null;
 }
@@ -142,6 +144,7 @@ function auditOf(r: Record<string, unknown>, owner: string, repo: string): CiAud
   if (typeof r.inputs === "string") out.inputs = r.inputs.slice(0, 4000);
   if (r.deduped === true) out.deduped = true;
   if (r.superseded_by !== undefined) out.superseded_by = int(r.superseded_by);
+  if (r.forced === true) out.forced = true;
   return out as unknown as CiAuditRecord;
 }
 
@@ -248,6 +251,7 @@ function noticeEvent(r: CiNoticeRecord): NewEvent {
     text: capText(`ci[${r.owner}] watch ${r.watch_id}: run ${r.run_id} ${what}`, 300),
     url: r.url ?? null,
     run_id: r.run_id,
+    owner: capText(r.owner, 64),
   };
 }
 
@@ -266,7 +270,7 @@ function auditText(r: CiAuditRecord): string {
   if (r.op === "dispatch") return dispatchText(r, run);
   if (r.op === "rerun") return `re-ran${run} (${r.jobs ?? "failed"}; ${r.reroute ?? "no reroute"})`;
   const by = r.superseded_by ? ` (superseded by run ${r.superseded_by})` : "";
-  return `cancelled${run}: ${r.reason ?? ""}${by}`;
+  return `${r.forced ? "force-cancelled" : "cancelled"}${run}: ${r.reason ?? ""}${by}`;
 }
 
 /** A jev shadow disagreement as an event line (`jev-shadow: …`, info: it changed nothing). */
@@ -302,6 +306,7 @@ export function ciEvent(r: CiRecord): NewEvent {
     job: null,
     text: capText(`ci[${r.owner}] ${auditText(r)}`, 300),
     url: r.url ?? null,
+    owner: capText(r.owner, 64),
     ...(r.run_id ? { run_id: r.run_id } : {}),
     ...(r.ref ? { branch: capText(r.ref, 120) } : {}),
   };

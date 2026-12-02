@@ -1080,7 +1080,8 @@ Deno.test("ledger: the tail returns what's new, survives a rotation", async () =
 });
 
 Deno.test("Fleet: ledger records become events, and the run card names its owner", async () => {
-  const { fetch } = fakeFetch(standardRoutes());
+  const routes = standardRoutes();
+  const { fetch } = fakeFetch(routes);
   const runId = ciRunId();
   const rec: CiRecord = {
     v: 1,
@@ -1097,7 +1098,8 @@ Deno.test("Fleet: ledger records become events, and the run card names its owner
     sha: SHA,
   };
   let batches: CiRecord[][] = [[rec]];
-  const journal: { text: string }[] = [];
+  const journal: { text: string; owner?: string }[] = [];
+  const written: AgentSnapshot[] = [];
   const svc = createFleetService({
     ghToken: () => Promise.resolve("gho_" + "b".repeat(36)),
     secrets: {
@@ -1111,6 +1113,7 @@ Deno.test("Fleet: ledger records become events, and the run card names its owner
     load: () => Promise.resolve(null),
     save: () => Promise.resolve(),
     appendJournal: (e) => Promise.resolve(void journal.push(...e)),
+    saveAgentSnapshot: (s) => Promise.resolve(void written.push(structuredClone(s))),
     setTimeout: () => 0,
     clearTimeout: () => {},
     readCiLedger: () => {
@@ -1123,6 +1126,28 @@ Deno.test("Fleet: ledger records become events, and the run card names its owner
   const runs = [...svc.snapshot().running, ...svc.snapshot().queued].flatMap((g) => g.runs);
   assertEquals(runs.find((r) => r.id === runId)?.ci, { owner: "agent-7", purpose: "release-gate" });
   assert(journal.some((e) => e.text.startsWith("ci[agent-7] dispatched ci.yml on development")));
+  // The ledger's line carries its owner, and so do the agents' snapshot's run and its jobs (the
+  // MCP server's owner filters read them).
+  assert(journal.some((e) => e.text.startsWith("ci[agent-7]") && e.owner === "agent-7"));
+  await svc.refresh();
+  const snap = written.at(-1)!;
+  const run = snap.runs.find((r) => r.run_id === runId)!;
+  assertEquals([run.owner, run.purpose], ["agent-7", "release-gate"]);
+  assert(snap.jobs.filter((j) => j.run_id === runId).every((j) => j.owner === "agent-7"));
+  // A job line of that run, logged later, names its owner too.
+  const jobsKey = `/repos/${REPO}/actions/runs/${runId}/jobs?per_page=100`;
+  const held = (routes[jobsKey] as { body: { jobs: GhJob[] } }).body.jobs;
+  routes[jobsKey] = {
+    body: {
+      total_count: held.length,
+      jobs: held.map((j, i) =>
+        i === 0 ? { ...j, status: "completed", conclusion: "success", completed_at: ISO(NOW) } : j
+      ),
+    },
+  };
+  await svc.refresh();
+  const line = journal.find((e) => (e as { job_id?: number }).job_id === held[0].id);
+  assertEquals(line?.owner, "agent-7");
   svc.stop();
 });
 
@@ -1159,4 +1184,203 @@ Deno.test("arguments: paths, the shared budget, and the least-privilege command"
   const ro = ciPathsFromArgs(["--data-dir", "/d"]);
   assert(typeof ro !== "string" && ro.runnersDir === null);
   assertFalse(serverCommand(ro, "/x").some((a) => a.startsWith("--allow-write")));
+});
+
+// ---- the flake-hunt gate guard, the dispatch answer ----
+
+const FORK = "Brainwires/deno";
+
+function gateEnv(marker: boolean, over: Record<string, Answer> = {}) {
+  const e = env({
+    [`/repos/${FORK}`]: { default_branch: "main" },
+    [`/repos/${FORK}/git/ref/heads/development-denext`]: { object: { sha: SHA, type: "commit" } },
+    [`/repos/${FORK}/git/commits/${SHA}`]: { message: "fix: a thing" },
+    [`POST /repos/${FORK}/actions/workflows/denext_tests.yml/dispatches`]: {
+      status: 200,
+      body: { workflow_run_id: 900, html_url: `https://github.com/${FORK}/actions/runs/900` },
+    },
+    [`/repos/${FORK}/actions/workflows/4242`]: { path: ".github/workflows/denext_tests.yml" },
+    [`POST /repos/${FORK}/actions/workflows/4242/dispatches`]: {
+      status: 200,
+      body: { workflow_run_id: 901 },
+    },
+    ...over,
+  });
+  if (marker) e.files.set(`${RUNNERS}/flake-hunt/${SHA}.ok`, "");
+  // The server names the gate (`--full-gate Brainwires/deno:denext_tests.yml`).
+  const deps = e.tools.deps;
+  const fullGates = [{ repo: FORK, workflow: "denext_tests.yml" }];
+  return { ...e, tools: new CiTools({ ...deps, paths: { ...deps.paths, fullGates } }) };
+}
+
+const gateArgs = (over: Record<string, unknown> = {}) =>
+  dispatchArgs({
+    repo: FORK,
+    workflow: "denext_tests.yml",
+    ref: "development-denext",
+    unlisted_ref_ok: true,
+    ...over,
+  });
+
+Deno.test("ci_dispatch: the fork's full gate needs a clean flake hunt on its exact commit; a targeted run doesn't", async () => {
+  const e = gateEnv(false);
+  const refused = await T(e).dispatch(gateArgs());
+  assertEquals(refused.ok, false);
+  assertStringIncludes(String(refused.refused), "flake hunt");
+  assertStringIncludes(String(refused.refused), SHA);
+  assertEquals(e.gh.posts.length, 0, "nothing dispatched");
+  const [a] = e.audit();
+  assert(a.kind === "audit" && !a.ok && String(a.refused).includes("flake hunt"));
+  // A numeric workflow id is the same workflow: looked up, refused alike.
+  assertEquals((await T(e).dispatch(gateArgs({ workflow: 4242 }))).ok, false);
+  assertEquals(e.gh.posts.length, 0);
+  // `-f only=…` (inputs.only): a targeted run, allowed.
+  const targeted = await T(e).dispatch(gateArgs({ inputs: { only: "tests/unit" } }));
+  assertEquals([targeted.ok, targeted.run_id], [true, 900]);
+  // An empty `only` is not targeted.
+  const blank = await T(gateEnv(false)).dispatch(gateArgs({ inputs: { only: " " } }));
+  assertEquals(blank.ok, false);
+  // With the marker: allowed.
+  const ok = await T(gateEnv(true)).dispatch(gateArgs());
+  assertEquals([ok.ok, ok.run_id], [true, 900]);
+  // Another workflow of the fork is not the gate.
+  const other = gateEnv(false, {
+    [`POST /repos/${FORK}/actions/workflows/ci.yml/dispatches`]: {
+      status: 200,
+      body: { workflow_run_id: 902 },
+    },
+  });
+  assertEquals((await T(other).dispatch(gateArgs({ workflow: "ci.yml" }))).run_id, 902);
+});
+
+Deno.test("ci_rerun: a full-gate run re-runs only on a commit the flake hunt passed (or a targeted dispatch)", async () => {
+  const routes = (path: string) => ({
+    [`/repos/${FORK}/actions/runs/950`]: {
+      ...ghRun(950, {
+        head_branch: "development-denext",
+        status: "completed",
+        conclusion: "failure",
+        repository: { full_name: FORK },
+        head_repository: { full_name: FORK },
+      }),
+      path,
+    },
+    [`/repos/${FORK}/actions/runs/950/jobs?filter=latest&per_page=100&page=1`]: {
+      jobs: [ghJob(1, 950, { name: "tests", conclusion: "failure" })],
+    },
+  });
+  const args = { run_id: 950, repo: FORK, owner: "agent-7", reroute: false };
+  const e = gateEnv(false, routes(".github/workflows/denext_tests.yml"));
+  const r = await T(e).rerun(args);
+  assertEquals(r.ok, false);
+  assertStringIncludes(String(r.refused), "flake hunt");
+  assertEquals(e.gh.posts.length, 0);
+  // Dispatched targeted (the ledger has its inputs): allowed.
+  await e.tools.audit({
+    op: "dispatch",
+    ok: true,
+    owner: "agent-7",
+    purpose: "pre-test",
+    repo: FORK,
+    run_id: 950,
+    workflow: "denext_tests.yml",
+    inputs: JSON.stringify({ only: "tests/unit" }),
+  });
+  assertEquals((await T(e).rerun(args)).ok, true);
+  assertEquals(
+    (await T(gateEnv(true, routes(".github/workflows/denext_tests.yml"))).rerun(args)).ok,
+    true,
+  );
+  assertEquals((await T(gateEnv(false, routes(".github/workflows/ci.yml"))).rerun(args)).ok, true);
+  // Without --full-gate nothing is a gate.
+  assertEquals((await T(env(routes(".github/workflows/denext_tests.yml"))).rerun(args)).ok, true);
+});
+
+Deno.test("arguments: --full-gate repeats, is checked, and is in the printed command", () => {
+  const p = ciPathsFromArgs([
+    "--data-dir",
+    "/d",
+    "--full-gate",
+    "Brainwires/deno:denext_tests.yml",
+    "--full-gate=acme/web:gate.yaml",
+  ]);
+  assert(typeof p !== "string");
+  assertEquals(p.fullGates, [
+    { repo: "Brainwires/deno", workflow: "denext_tests.yml" },
+    { repo: "acme/web", workflow: "gate.yaml" },
+  ]);
+  const cmd = serverCommand(p, "ci-mcp.ts");
+  assertEquals(cmd.slice(-4), [
+    "--full-gate",
+    "Brainwires/deno:denext_tests.yml",
+    "--full-gate",
+    "acme/web:gate.yaml",
+  ]);
+  for (const bad of ["deno", "a/b:ci", "../x:ci.yml"]) {
+    const r = ciPathsFromArgs(["--data-dir", "/d", "--full-gate", bad]);
+    assert(typeof r === "string" && r.includes("--full-gate"), bad);
+  }
+});
+
+Deno.test("ci_dispatch: the answer carries run_ids and what to call next; owner is required everywhere", async () => {
+  const e = env(dispatchRoutes({
+    [`/repos/${REPO}/actions/runs/777`]: () => ghRun(777),
+    [jobsRoute(777)]: { jobs: [] },
+  }));
+  const r = await T(e).dispatch(dispatchArgs());
+  assertEquals(r.run_ids, [777]);
+  assertStringIncludes(String(r.next), 'ci_watch({ run_ids: [777], owner: "agent-7" })');
+  // The same dispatch in flight is answered with its run, and the same hint.
+  const twin = await T(e).dispatch(dispatchArgs());
+  assertEquals([twin.deduped, twin.run_ids], [true, [777]]);
+  assertStringIncludes(String(twin.next), "ci_watch");
+  for (const call of ["dispatch", "rerun", "cancel"] as const) {
+    let msg = "";
+    try {
+      await T(e)[call]({ ...dispatchArgs(), run_id: 777, reason: "x", owner: undefined });
+    } catch (err) {
+      msg = (err as Error).message;
+    }
+    assertStringIncludes(msg, "owner", `${call} without an owner`);
+  }
+  // A ledger line carries its owner as a field (so the stream's owner filter finds it).
+  assertEquals(ciEvent(e.audit()[0]).owner, "agent-7");
+});
+
+Deno.test("ci_cancel force: only after a plain cancel of the run; then GitHub's force-cancel, logged", async () => {
+  const e = cancelEnv("fix/thing");
+  await e.tools.audit({
+    op: "dispatch",
+    ok: true,
+    owner: "agent-7",
+    purpose: "pre-test",
+    repo: REPO,
+    run_id: 600,
+  });
+  const early = await T(e).cancel({
+    run_id: 600,
+    repo: REPO,
+    owner: "agent-7",
+    reason: "stuck",
+    force: true,
+  });
+  assertEquals(early.ok, false);
+  assertStringIncludes(String(early.refused), "plain ci_cancel");
+  assertEquals(e.gh.posts.length, 0);
+  const plain = await T(e).cancel({ run_id: 600, repo: REPO, owner: "agent-7", reason: "stale" });
+  assertEquals(plain.ok, true);
+  const forced = await T(e).cancel({
+    run_id: 600,
+    repo: REPO,
+    owner: "agent-7",
+    reason: "its jobs ignored the cancel",
+    force: true,
+  });
+  assertEquals(forced.ok, true);
+  assertEquals(e.gh.posts.map((p) => p.path), [
+    `/repos/${REPO}/actions/runs/600/cancel`,
+    `/repos/${REPO}/actions/runs/600/force-cancel`,
+  ]);
+  const last = e.audit().at(-1)!;
+  assert(last.kind === "audit" && last.op === "cancel" && last.ok && last.forced === true);
 });

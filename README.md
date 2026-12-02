@@ -184,20 +184,23 @@ with `~/`.
   · workflow · job, a link to it). Self-hosted cards use the same rows when opened.
 - **Running / Queued lanes**: repo → run (workflow, branch, short SHA, event) → job (name, pool
   chip, runner, elapsed or waited, ticking each second while the window shows (the clock stops while
-  it is hidden); `/ ~usual` once three successful runs of that job were seen). A protected branch
-  (the settings' `branches.rules`) gets a violet left rule and a ◆ branch chip, but only a run of
-  the repo's own commit that isn't a PR: a fork PR (or any PR) from a branch named `main` isn't the
-  protected branch, and a fork PR shows "fork PR from <owner>" instead. Ages (waited, elapsed,
-  finished N min ago) are reckoned on GitHub's clock, from the API's `Date` headers, so a skewed
-  local clock doesn't fake or hide a late job. A job queued over 15 min turns red, unless its pool
-  is ok with every slot busy: that is a capacity wait, shown amber as "waiting for a free slot (pool
-  full)" and counted in the header as "N waiting for capacity" (a free slot, a paused, unhealthy or
-  no-health pool stay red); one running past 1.5× its usual length (and at least 3 min over) turns
-  amber. A queued run GitHub hasn't expanded into jobs shows "queued, no jobs yet" for its first 10
-  min; past that it is GitHub's stale status (the jobs list never fills) and is left out. The job
-  name takes a row's spare width; the runner (`#id` for GitHub's) is capped and gives way first. A
-  long branch moves to its own header line before it truncates. With nothing queued, the Queued lane
-  shrinks to a narrow column and Running takes the width.
+  it is hidden); `/ ~usual`, the job's estimated length: the median of the last 10 (at least 2)
+  successful runs of the same job (repo, workflow and name, whitespace and case aside) on the same
+  pool from the usage history, else of that job on any pool, else of the last 10 the poller saw once
+  there are three; with no history nothing is shown). A protected branch (the settings'
+  `branches.rules`) gets a violet left rule and a ◆ branch chip, but only a run of the repo's own
+  commit that isn't a PR: a fork PR (or any PR) from a branch named `main` isn't the protected
+  branch, and a fork PR shows "fork PR from <owner>" instead. Ages (waited, elapsed, finished N min
+  ago) are reckoned on GitHub's clock, from the API's `Date` headers, so a skewed local clock
+  doesn't fake or hide a late job. A job queued over 15 min turns red, unless its pool is ok with
+  every slot busy: that is a capacity wait, shown amber as "waiting for a free slot (pool full)" and
+  counted in the header as "N waiting for capacity" (a free slot, a paused, unhealthy or no-health
+  pool stay red); one running past 1.5× its usual length (and at least 3 min over) turns amber. A
+  queued run GitHub hasn't expanded into jobs shows "queued, no jobs yet" for its first 10 min; past
+  that it is GitHub's stale status (the jobs list never fills) and is left out. The job name takes a
+  row's spare width; the runner (`#id` for GitHub's) is capped and gives way first. A long branch
+  moves to its own header line before it truncates. With nothing queued, the Queued lane shrinks to
+  a narrow column and Running takes the width.
 - **Zoom** (larger text): View → Zoom In (Cmd/Ctrl + or =), Zoom Out (Cmd/Ctrl −) and Actual Size
   (Cmd/Ctrl 0), 80% to 200% in 10% steps. The keys work in the window itself too (where a menu
   accelerator doesn't reach). The level is kept in `fleet-view.json` ([Data files](#data-files)),
@@ -365,8 +368,15 @@ step and the first failure annotation, except on a fork or `pull_request_target`
 someone else's), STALLED (running past 75 min) and QUEUED-LONG (queued past 25 min with no runner;
 logged as info and marked "capacity wait" when its pool is full), each repeated every 30 min while
 it lasts, run completed, a burst of cancelled jobs from one run as one line ("run N cancelled (14
-jobs)"), pool health changes, the health variable's alerts, and every control you used or that was
-refused (marked "you").
+jobs)"), pool health changes, the health variable's alerts, health transitions (kind `health`:
+`HEALTH pool mac-arm: blocked on disk: …` once when a problem starts or changes,
+`RECOVERED pool
+mac-arm (was …; 12 min)` once when it clears; the rules are under
+[MCP for agents](#mcp-for-agents)), and every control you used or that was refused (marked "you").
+An alert the watchdog keeps raising is logged once: again only when its words change beyond its
+numbers ("BLOCKED for 15 min" → "for 45 min" is the same alert; another reason is not), when its
+`RECOVERED` line has cleared it, or as a reminder a day later. Job and run lines of a run an agent
+dispatched through the `ci` server carry its `owner`.
 
 Each line: local time, a severity glyph (✓ ✕ ▲ • ⊘, coloured too), repo, workflow / job (the wider
 column), the text, a link. A start reads short, `started · GitHub #1000058781` or
@@ -552,26 +562,75 @@ exactly one grant, the data folder (plus, when given, the webhook spool and a wa
 health file):
 
 ```sh
-deno run --no-config --no-prompt "--allow-read=<data dir>[,<spool>][,<health file>][,<logs>]" \
+deno run --no-config --no-prompt \
+  "--allow-read=<data dir>[,<spool>][,<health file>,<pool-state.json>][,<logs>][,<runners>]" \
   mcp/fleet-mcp.ts --data-dir "<data dir>" [--hooks-dir "<spool>"] [--health-file "<health file>"] \
-  [--logs-dir "<runner scheduler log folder>"]
+  [--logs-dir "<runner scheduler log folder>"] [--runners-dir "<runner scheduler folder>"]
 ```
 
-`deno task mcp` runs it for macOS's data folder. The Settings view (Integrations) shows the
-`claude mcp add --scope user fleet -- …` line for this machine, with its paths. Fleet itself must be
-running for the answers to be fresh. `fleet_status` names the watched owners.
+`--runners-dir` (read-only, the scheduler's own folder) lets `fleet_jobs` name a self-hosted job's
+runner from the scheduler's slot files (`<pool>/<slot>/job`, `<pool>/<slot>/runner`) before GitHub
+reports it, and lets the `owner` filters read the `ci` server's `ci-audit.log` there; without it the
+slot comes from `pool-state.json` (no runner name) and the owners from the snapshot.
 
-| Tool                 | Arguments                                                                           | Returns                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| -------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fleet_status`       | none                                                                                | pools and hosts (health, slots, busy, paused), queue counts and the oldest wait, rate budget, webhooks, the watchdog's `health.json`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `fleet_runs`         | `repo?`, `branch?`, `sha?` (prefix), `status?`, `limit?`                            | runs newest first, each with its jobs' counts and failed jobs (name + failed step)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `fleet_jobs`         | `run_id?`, `repo?`, `status?`, `conclusion?`, `pool?`, `limit?`                     | jobs; steps for failed jobs, and for every job when `run_id` is given; `conclusion: "failed"` = failure, timed_out, startup_failure                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `fleet_events`       | `since_seq?`, `kinds?`, `repo?`, `limit?`                                           | `{ events, next_seq, has_more }`: pass `next_seq` back as `since_seq` for only what's new                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `fleet_wait`         | `run_ids?`, `job_ids?`, `until`, `timeout_s?` (≤ 1800, default 600)                 | blocks until `any_failure` / `completed` / `first_event`, then `{ triggered, runs, failed_jobs, jobs, events, next_seq }`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `fleet_pool_health`  | `pool?`                                                                             | WHY a pool is not starting jobs: per pool its start `state` (`healthy` / `degraded` = every slot busy / `blocked` = a free slot, a gate holds the launch / `down` / `paused`), a `code`, the `reason` in plain words with the numbers, `since` / `for_s`, slots / busy / free, each busy slot's phase, and the queued jobs it cannot start with their wait; `status` is the badge Fleet shows (`ok` / `busy` / `blocked` / `paused` / `unhealthy`); `unhealthy` lists the pools to look at, worst first. From a runner scheduler's `pool-state.json` beside `--health-file` (name that file in `--allow-read` too), else the snapshot's `hosts[].start`, else the watchdog's health (`source`) |
-| `fleet_pool_history` | `pool` (a pool, `github`, `github:<image>`), `range?` (`1h` / `24h` / `7d` / `30d`) | the pool's bucketed usage (≤ 168 points: busy, slots, utilization, queue, longest wait, jobs by conclusion, minutes, median / p90), totals, the duration histogram, its 20 latest jobs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `fleet_machines`     | `machine?` (id or name), `detail?` (default true)                                   | per physical machine (the machines integration): CPU total / per core / load, memory used / available / pressure, swap, free disk per volume, network rates, temperatures, GPU, the VMs and containers on it, and its pools with each running job's pool, slot, name, CPU and memory; `stale` when Fleet is not connected to the service or the file is older than a minute                                                                                                                                                                                                                                                                                                                    |
-| `fleet_runner_log`   | `job_id` or `pool` + `file`, `tail?` (≤ 2000, default 200)                          | a launcher log's last lines (≤ 256 KB), redacted; only when the server runs with `--logs-dir`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+`deno task mcp` runs it for macOS's data folder. For Claude Code, the
+[Claude Code plugin](#claude-code-plugin) installs this server and `ci` in one step; without it, the
+Settings view (Integrations) shows the `claude mcp add --scope user fleet -- …` line for this
+machine, with its paths. Fleet itself must be running for the answers to be fresh. `fleet_status`
+names the watched owners.
+
+| Tool                 | Arguments                                                                                                                                                                               | Returns                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fleet_status`       | none                                                                                                                                                                                    | pools and hosts (health, slots, busy, paused), queue counts and the oldest wait, `health_problems` (what `fleet_watch_health` reports, worst first), rate budget, webhooks, the watchdog's `health.json`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `fleet_runs`         | `repo?` (globs, a list), `exclude_repo?`, `owner?`, `run_ids?`, `branch?`, `sha?` (prefix), `status?`, `since?`, `verbose?`, `limit?` (default 30)                                      | compact rows newest first (repo, run id, workflow, branch, short SHA, status, conclusion, `age_s`, `owner`, the jobs' counts and failed jobs with their failed step); `verbose: true` for the full record; `total`, `truncated` and a `hint`                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `fleet_jobs`         | `run_id?`, `run_ids?`, `repo?` (globs, a list), `exclude_repo?`, `owner?`, `status?`, `conclusion?`, `pool?`, `branch?`, `since?`, `verbose?`, `limit?` (default 50)                    | compact rows (repo, run, job id, name, status / conclusion, `pool`, `host`, `runner`, `slot`, `attribution`, `queued_s` / `running_s` / `took_s`, `estimate_s` for a running job with history (the window's `/ ~usual`), failed step, owner); `verbose: true` for the full record (steps for failed jobs, and for every job of `run_id` / `run_ids`); `conclusion: "failed"` = failure, timed_out, startup_failure; `total`, `truncated` and a `hint`                                                                                                                                                                                                                                          |
+| `fleet_events`       | `since_seq?`, `kinds?` (also `health`, and `problems` = every warn / bad event and every health transition), `repo?` (globs), `exclude_repo?`, `owner?`, `pool?`, `limit?` (default 50) | `{ events, next_seq, has_more }`: pass `next_seq` back as `since_seq` for only what's new                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `fleet_wait`         | `run_ids?`, `job_ids?`, `until`, `timeout_s?` (≤ 1800, default 600), `repo?` / `exclude_repo?` / `owner?`, the idle arguments                                                           | blocks until `any_failure` / `completed` / `first_event` / `idle`, then `{ triggered, runs, run_ids, failed_jobs, jobs, events, next_seq }`; without ids, `owner` or `repo` picks the active runs to wait for                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `fleet_pool_health`  | `pool?`                                                                                                                                                                                 | WHY a pool is not starting jobs: per pool its start `state` (`healthy` / `degraded` = every slot busy / `blocked` = a free slot, a gate holds the launch / `down` / `paused`), a `code`, the `reason` in plain words with the numbers, `since` / `for_s`, slots / busy / free, each busy slot's phase, and the queued jobs it cannot start with their wait; `status` is the badge Fleet shows (`ok` / `busy` / `blocked` / `paused` / `unhealthy`); `unhealthy` lists the pools to look at, worst first. From a runner scheduler's `pool-state.json` beside `--health-file` (name that file in `--allow-read` too), else the snapshot's `hosts[].start`, else the watchdog's health (`source`) |
+| `fleet_pool_history` | `pool` (a pool, `github`, `github:<image>`), `range?` (`1h` / `24h` / `7d` / `30d`)                                                                                                     | the pool's bucketed usage (≤ 168 points: busy, slots, utilization, queue, longest wait, jobs by conclusion, minutes, median / p90), totals, the duration histogram, its 20 latest jobs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `fleet_machines`     | `machine?` (id or name), `detail?` (default true)                                                                                                                                       | per physical machine (the machines integration): CPU total / per core / load, memory used / available / pressure, swap, free disk per volume, network rates, temperatures, GPU, the VMs and containers on it, and its pools with each running job's pool, slot, name, CPU and memory; `stale` when Fleet is not connected to the service or the file is older than a minute                                                                                                                                                                                                                                                                                                                    |
+| `fleet_runner_log`   | `job_id` or `pool` + `file`, `tail?` (≤ 2000, default 200)                                                                                                                              | a launcher log's last lines (≤ 256 KB), redacted; only when the server runs with `--logs-dir`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `fleet_watch_idle`   | `pools?`, `idle_for_s?`, `mode?` (`all` / `any`), `expires_in_s?`, `notify?`                                                                                                            | a watch id at once; then one `notifications/message` (logger `fleet`) per idle episode of the self-hosted pools                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `fleet_watch_health` | `pools?`, `fleet?` (default true), `expires_in_s?` (≤ 24 h, default 6 h), `notify?`                                                                                                     | a watch id and the problems now (`current`) at once; then one `notifications/message` (logger `fleet`; `error` / `warning` for a problem, `notice` for a recovery) per health transition: raised, changed, recovered                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+
+**Listings are compact; filter them.** `fleet_jobs` and `fleet_runs` answer one short row per job or
+run by default (50 jobs, 30 runs; `total`, `truncated` and a `hint` say what was left out), and the
+full record only with `verbose: true`; a busy fleet's whole job list was 88,000 characters, a
+default page is about 15,000. Every listing and `fleet_wait` take `repo` (`owner/name` or `name`,
+with `*` / `?` globs such as `acme/web-*`, a list or commas for several), `exclude_repo` (the same
+patterns, left out) and `owner` (the `owner` tag a session passed to `ci_dispatch` / `ci_rerun`: its
+runs, their jobs and lines, and the `ci` server's own lines about them), so a session can look at,
+wait for and follow only its own work. `since` takes an ISO time or `30m` / `2h` / `1d`. Pool and
+fleet lines have no repo: a `repo` filter drops them, `exclude_repo` keeps them.
+
+**Where a job runs.** Each job row names its `pool`, the `host` (the machine the pool runs on, from
+`machines.json`) and its `runner`. GitHub's runner name, when it has one, is the truth. A job GitHub
+reports running with no runner yet (its data lags the scheduler by seconds to minutes, and a label
+two pools share, such as one Windows label for two Windows hosts, would guess the first pool) takes
+the runner scheduler's slot that names it: its pool, `slot` and runner, marked
+`attribution: "scheduler"`, unless GitHub already has that slot's runner on another job (the
+scheduler names the job it launched the slot for; GitHub may give the runner another job with the
+same label). A self-hosted job running with no runner known anywhere is marked
+`attribution: "labels"` (the pool is a guess).
+
+**Health transitions.** `fleet_watch_health` (and `fleet_status`'s `health_problems`, and Fleet's
+own `health` events) report what makes a pool, a host or Fleet itself worth a look, once per change:
+
+- a pool down (the scheduler: host unreachable) or unhealthy (the watchdog: registration failing,
+  out of disk): bad;
+- a pool paused (by hand, the scheduler or the watchdog): warn;
+- a pool blocked on disk, or blocked because the scheduler can't read GitHub's queue: warn, always;
+- a pool blocked by a capacity policy (a VM limit, RAM, a machine held back while another job runs,
+  a shared budget): warn, but only once queued jobs have waited 15 min behind it;
+- GitHub polls failing (bad), the pool-health variable stale or unreadable (warn), and, from the MCP
+  server, Fleet's snapshot itself stale (bad).
+
+A busy pool (every slot running) is never a problem. Each problem's signature is its state and the
+scheduler's reason `code` (or the reason's words without their numbers), so "blocked 16 min" →
+"blocked 17 min" is the same problem and reports nothing; another state or code is a `changed`
+transition, and one that clears is `recovered`. While the snapshot is stale, polls fail or the
+pool-health variable can't be read, the pools' problems are held as they were (never a false
+recovery). The rules are `lib/health-watch.ts`.
 
 **Why a pool is not starting jobs.** A runner scheduler that writes `pool-state.json` beside its
 health file (settings `integrations.runnerScheduler.localHealthFile`) says, per pool, whether it can
@@ -583,21 +642,23 @@ needs 8", the state's duration and the waiting jobs in its tooltip), the pool's 
 it, and the summary (the tray's tooltip) names a pool blocked with a free slot and waiting jobs for
 15 minutes (amber); a down host is red at once. The file's schema and states: `lib/pool-state.ts`.
 
-`repo` takes `owner/name` or just `name`; `status` also takes `active` (anything not completed).
-`fleet_wait` is event-driven: it watches Fleet's `snapshot.json` and journal and the webhook spool
-(by name, within ~50 ms of a write; a 15 s re-read is only a safety net, 2 s when a folder can't be
-watched), returns at once when the state is already there, and `triggered` says why it returned:
-`failure`, `completed`, `event`, `timeout` or `stale`. Agents use it instead of polling `gh` (a
-`gh run watch`, a loop of `gh run view`): it costs no API budget. `fleet_status` is read at the
-call: Fleet rewrites `snapshot.json` on every delivery and scheduler change, and each pool gets its
-`start` from the scheduler's `pool-state.json` directly. Example, instead of a watch script:
+`status` also takes `active` (anything not completed). `fleet_wait` is event-driven: it watches
+Fleet's `snapshot.json` and journal and the webhook spool (by name, within ~50 ms of a write; a 15 s
+re-read is only a safety net, 2 s when a folder can't be watched), returns at once when the state is
+already there, and `triggered` says why it returned: `failure`, `completed`, `event`, `timeout` or
+`stale`. Agents use it instead of polling `gh` (a `gh run watch`, a loop of `gh run view`): it costs
+no API budget. `fleet_status` is read at the call: Fleet rewrites `snapshot.json` on every delivery
+and scheduler change, and each pool gets its `start` from the scheduler's `pool-state.json`
+directly. Example, instead of a watch script:
 
 ```text
-fleet_runs({ repo: "denext", branch: "development", status: "active" })   → run 43194560988
+fleet_runs({ repo: "web", branch: "development", status: "active" })      → run 43194560988
 fleet_wait({ run_ids: [43194560988], until: "any_failure", timeout_s: 1800 })
   → { triggered: "failure", failed_jobs: [{ name: "windows-tests", failed_step: "Run tests", … }] }
-fleet_jobs({ run_id: 43194560988, conclusion: "failed" })                  → steps + annotation
+fleet_jobs({ run_id: 43194560988, conclusion: "failed", verbose: true })    → steps + annotation
 fleet_events({ since_seq: <next_seq>, kinds: ["finished", "run-completed"] })  → what changed since
+fleet_wait({ until: "any_failure", owner: "agent-7" })     → every active run agent-7 dispatched
+fleet_watch_health({})                     → { watch_id, current: [...] }, then a notice per change
 ```
 
 **Freshness.** Every answer carries `as_of` (Fleet's last poll or webhook update), `age_s`,
@@ -647,16 +708,16 @@ when granted) and writes exactly four files: the ledger beside the runner schedu
 except `ci_wait`, which waits at most 300 s and then answers `still_running`. `ci_watch` answers at
 once with a watch id; the outcome arrives later.
 
-| Tool          | Arguments                                                                                                  | Does                                                                                                                                                                                                                                      |
-| ------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ci_status`   | `run_id`, `repo?`                                                                                          | the run live: status, conclusion, `protected`, `owner` / `purpose`, job counts, every job with runner, pool, `queue_wait_s`, `duration_s`, `picker`, and for a failure `failed_step` plus its check-run annotations (failures first, ≤ 5) |
-| `ci_logs`     | `job_id`, `repo?`, `grep?`, `case_sensitive?`, `context?` (≤ 10), `tail?` (≤ 1000), `max_matches?` (≤ 200) | a redacted log excerpt: the last lines, or the numbered matches with context; `available: false` and when it will be while GitHub won't serve it (before the job completes)                                                               |
-| `ci_capacity` | none                                                                                                       | per pool: health, slots, busy, free, queued, oldest wait; GitHub-hosted families (macos / ubuntu / windows) with `saturated` (a job queued ≥ 3 min); the shared VM budget (`--shared-budget`); the scheduler's health. No GitHub call     |
-| `ci_watch`    | `run_ids`, `owner`, `repo?`, `until?` (`any_failure` / `completed`), `notify?`, `expires_in_s?` (≤ 24 h)   | returns `watch_id` at once; at the first failure (or completion) sends `notifications/message` (logger `ci`) and writes a notice Fleet logs as an event `ci[<owner>] watch <id>: run N failed: <jobs>`                                    |
-| `ci_wait`     | `run_ids` or `watch_id`, `repo?`, `until?`, `timeout_s?` (≤ 300, default 120)                              | `triggered: failure / completed` with the runs, or `still_running`                                                                                                                                                                        |
-| `ci_dispatch` | `repo`, `workflow`, `ref`, `expect_sha`, `purpose`, `owner`, `inputs?`, `unlisted_ref_ok?`                 | dispatches a workflow, guarded (below); returns `run_id` (GitHub's `return_run_details`, else found by SHA), or `deduped: true` with the in-flight run's id                                                                               |
-| `ci_rerun`    | `run_id`, `owner`, `repo?`, `jobs?` (`"failed"` or ids), `reroute?` (default `true`), `purpose?`           | re-runs a finished run; with `reroute` and a `pick runners` job, re-runs the picker (GitHub then re-runs every job that needs it, routed afresh) and says how many passing jobs re-run                                                    |
-| `ci_cancel`   | `run_id`, `reason`, `owner`, `repo?`, `superseded_by?`                                                     | cancels a run, guarded (below)                                                                                                                                                                                                            |
+| Tool          | Arguments                                                                                                  | Does                                                                                                                                                                                                                                                |
+| ------------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ci_status`   | `run_id`, `repo?`                                                                                          | the run live: status, conclusion, `protected`, `owner` / `purpose`, job counts, every job with runner, pool, `queue_wait_s`, `duration_s`, `picker`, and for a failure `failed_step` plus its check-run annotations (failures first, ≤ 5)           |
+| `ci_logs`     | `job_id`, `repo?`, `grep?`, `case_sensitive?`, `context?` (≤ 10), `tail?` (≤ 1000), `max_matches?` (≤ 200) | a redacted log excerpt: the last lines, or the numbered matches with context; `available: false` and when it will be while GitHub won't serve it (before the job completes)                                                                         |
+| `ci_capacity` | none                                                                                                       | per pool: health, slots, busy, free, queued, oldest wait; GitHub-hosted families (macos / ubuntu / windows) with `saturated` (a job queued ≥ 3 min); the shared VM budget (`--shared-budget`); the scheduler's health. No GitHub call               |
+| `ci_watch`    | `run_ids`, `owner`, `repo?`, `until?` (`any_failure` / `completed`), `notify?`, `expires_in_s?` (≤ 24 h)   | returns `watch_id` at once; at the first failure (or completion) sends `notifications/message` (logger `ci`) and writes a notice Fleet logs as an event `ci[<owner>] watch <id>: run N failed: <jobs>`                                              |
+| `ci_wait`     | `run_ids` or `watch_id`, `repo?`, `until?`, `timeout_s?` (≤ 300, default 120)                              | `triggered: failure / completed` with the runs, or `still_running`                                                                                                                                                                                  |
+| `ci_dispatch` | `repo`, `workflow`, `ref`, `expect_sha`, `purpose`, `owner`, `inputs?`, `unlisted_ref_ok?`                 | dispatches a workflow, guarded (below); returns `run_id` and `run_ids` (GitHub's `return_run_details`, else found by SHA within a bounded wait, about 8 s) and `next` (the `ci_watch` call to make), or `deduped: true` with the in-flight run's id |
+| `ci_rerun`    | `run_id`, `owner`, `repo?`, `jobs?` (`"failed"` or ids), `reroute?` (default `true`), `purpose?`           | re-runs a finished run; with `reroute` and a `pick runners` job, re-runs the picker (GitHub then re-runs every job that needs it, routed afresh) and says how many passing jobs re-run                                                              |
+| `ci_cancel`   | `run_id`, `reason`, `owner`, `repo?`, `superseded_by?`                                                     | cancels a run, guarded (below)                                                                                                                                                                                                                      |
 
 `purpose` is `pre-test`, `release-gate`, `diagnostic` or `rerun`; `owner` is the agent's id. The
 guards:
@@ -677,7 +738,14 @@ guards:
   `reroute` is skipped there (re-running the picker would re-run them) and a passing job id is
   refused.
 - **Ownership.** `ci_cancel` refuses a run another agent dispatched (the ledger says who) unless
-  `superseded_by` names the run that replaces it.
+  `superseded_by` names the run that replaces it. `owner` is required on every mutation and watch.
+- **The flake-hunt gate.** A full test gate named with `--full-gate <owner/name>:<workflow file>`
+  (repeatable; none by default) is dispatched or re-run only on a commit a clean flake hunt passed:
+  the hunt leaves `<runners dir>/flake-hunt/<full sha>.ok`, and without it the call is refused (and
+  audited). A targeted run (a non-empty `only` input, `-f only=…`) is never a full gate: allowed. A
+  re-run is targeted when the ledger's dispatch of that run was. A numeric workflow id is looked up
+  for a gate's repo. This is the same rule as a release's Bash pre-tool hook for `gh workflow run`,
+  so the MCP route can't go around it.
 
 **The ledger.** Every mutation, refused ones included, appends a line to `ci-audit.log` in the
 runner folder (`--runners-dir`; JSONL
@@ -699,12 +767,118 @@ log hosts, runs only `gh`):
 ```sh
 deno run --no-config mcp/ci-mcp.ts --data-dir "<Fleet data dir>" --runners-dir "<runner folder>" \
   --allowlist "<allowlist.json>" --tunables "<tunables file>" \
-  --shared-budget "<machine>:<pool>,<pool>:<KEY in the tunables file, or a number>" --print-command
+  --shared-budget "<machine>:<pool>,<pool>:<KEY in the tunables file, or a number>" \
+  [--full-gate "<owner/name>:<workflow file>"]... --print-command
 ```
 
 It prints a JSON argv; put its first element as `command` and the rest as `args` in an `mcpServers`
 entry named `ci` (`.mcp.json` in a project, or `~/.claude.json` for every project). Watches live in
 the server process: a session that ends drops its watches.
+
+## Claude Code plugin
+
+`claude-plugin/` packages Fleet's agent integration as a Claude Code plugin named `fleet`, served
+from a Fleet checkout by its own marketplace (`brainwires-fleet`). Installing it gives a Claude Code
+user, in one step:
+
+- **The two MCP servers**, `fleet` (read-only) and `ci` (guarded dispatch), with this machine's
+  paths found at start (`.mcp.json`);
+- **the idle-runner hooks** (`hooks/hooks.json`, below);
+- **the `fleet-ci` skill** (`skills/fleet-ci/SKILL.md`): use these tools, never poll `gh`.
+
+```sh
+claude plugin marketplace add <path to fleet>/claude-plugin
+claude plugin install fleet@brainwires-fleet --scope user
+```
+
+The Settings view (Integrations → Install for Claude Code) shows both lines. `deno` must be on PATH
+(with only the `denext` CLI installed, `denext runtime link` puts its Deno there). Fleet itself must
+be running for fresh answers.
+
+**Registered the servers by hand before?** Remove those entries first, or Claude Code runs each
+server twice: `claude mcp remove fleet` and `claude mcp remove ci` (add `--scope user` or
+`--scope project` for where you added them). Hooks added by
+`ops/runners/guard/install-fleet-hooks.py` are superseded too: remove its three
+`fleet-nudge-hook.py` entries from `~/.claude/settings.json`, and a personal copy of the skill in
+`~/.claude/skills/fleet-ci/`. The plugin's tools are named `mcp__plugin_fleet_fleet__<tool>` and
+`mcp__plugin_fleet_ci__<tool>` (Claude Code's names for a plugin's servers), so a permission rule
+written for `mcp__fleet__…` / `mcp__ci__…` needs the new names.
+
+**How the servers start.** Each entry runs `scripts/fleet-mcp-launch.ts fleet|ci` under `deno` with
+`--allow-env` for the home and data-folder variables, an unscoped `--allow-read` (the data folder is
+only known at run time; it reads Fleet's settings and the plugin's config, nothing else) and
+`--allow-run=deno`; no network, no write. It resolves Fleet's data folder (macOS
+`~/Library/Application Support/dev.brainwires.fleet`, Linux `$XDG_DATA_HOME` or `~/.local/share`,
+then `dev.brainwires.fleet`, Windows `%APPDATA%\dev.brainwires.fleet`; `FLEET_DATA_DIR` overrides
+it), reads `fleet-settings.json` (else `fleet-local-config.json`) the way the Settings view does
+(the webhook spool while webhooks are on, the runner scheduler's local health file with its
+`pool-state.json`, its log folder; the scheduler's folder is the health file's), then starts the
+server with exactly the grants its own section documents: `fleet-mcp.ts` with one read grant over
+those paths (no network, environment or subprocess), and `ci-mcp.ts` with the command its
+`--print-command` prints. The server inherits stdio; the launcher only waits for it. The plugin
+loads in place from the checkout (a marketplace added from a local path), so the servers are the
+checkout's `mcp/`.
+
+**Its config** is an optional `claude-plugin.json` in Fleet's data folder, never written by Fleet,
+for what Fleet's settings don't hold:
+
+```json
+{
+  "ci": {
+    "allowlist": "~/ops/runners/allowlist.json",
+    "tunables": "~/ops/runners/tunables.conf",
+    "sharedBudget": "<machine>:<pool>,<pool>:<KEY or N>",
+    "fullGates": ["<owner/name>:<workflow file>"],
+    "runnersDir": "~/runners"
+  },
+  "nudge": {
+    "enabled": true,
+    "context": true,
+    "postTool": true,
+    "stop": true,
+    "ignorePools": ["<a pool idle by design>"]
+  }
+}
+```
+
+Every key is optional; the `ci` keys are the `ci` server's flags (`runnersDir` only when the
+scheduler's folder isn't the health file's). A malformed `sharedBudget` or `fullGates` entry stops
+the `ci` server with its usage line.
+
+**The hooks** (`scripts/fleet-nudge.ts`, decisions in `scripts/nudge.ts`) keep a session looking at
+the self-hosted pools, so idle runners are never left unnoticed while it watches single runs. **They
+stay silent in a session until it calls a Fleet or `ci` tool** (any `mcp__plugin_fleet_*` or
+hand-registered `mcp__fleet__` / `mcp__ci__` tool): a session that never touches CI never hears
+about the fleet. That first call gets the pools' summary (what SessionStart gives below); from then
+on, and when that session resumes or is compacted, the hooks speak as listed (the session ids live
+in the memo, dropped after 48 h unused):
+
+| Event                                                             | Does                                                                                                                                                                                          |
+| ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SessionStart (resume, compact; startup once active)               | the pools' state and the standing instruction to arm `fleet_watch_idle` and check `fleet_pool_health` on every monitor re-arm, plus the pools idle 15 min or more                             |
+| PostToolUse (Monitor, ScheduleWakeup, the `fleet` and `ci` tools) | the pools idle 15 min or more, at most once every 10 min                                                                                                                                      |
+| Stop                                                              | a pool idle 30 min or more blocks the stop **once per idle episode** (the pools and the times they went idle), so the turn queues work or says why; never while a Stop hook is already active |
+
+A pool is idle when the scheduler's code is `idle`, it has slots, runs nothing and has nothing
+queued; paused pools and `nudge.ignorePools` are left out, and so is a free pool on a machine
+(`machines.json`) where another pool is held by a host limit (`vm-limit`, `macos-vm-limit`, `ram`,
+`shared-budget`, `intel-first`): its slot can't start a job either (without that key, a
+`fleet-nudge-ignore` file beside `pool-state.json`, one pool a line, still counts). The pools come
+from Fleet's `snapshot.json` (each host's `start`) first, else the scheduler's `pool-state.json`;
+either is ignored when over 10 min old. The hook is silent, and returns at once, when Fleet isn't
+installed, the data is stale, or anything fails; it gives up after 2 s and never exits non-zero. It
+writes only its memo (`nudge.json` in the plugin's data folder, `${CLAUDE_PLUGIN_DATA}`), with no
+network or subprocess. **Opt out**: `FLEET_NUDGE=0` in the environment for every hook,
+`nudge.enabled: false` (or `context` / `postTool` / `stop: false` for one) in `claude-plugin.json`,
+or `claude plugin disable fleet@brainwires-fleet` for the whole plugin.
+
+**The skill's Monitor line** runs the event stream through the same launcher
+(`fleet-mcp-launch.ts stream --kinds problems …`: `fleet-stream.ts` with a read grant on the data
+folder and a connection to 127.0.0.1 only).
+
+**Uninstall**: `claude plugin uninstall fleet@brainwires-fleet`, then
+`claude plugin marketplace remove brainwires-fleet`. `claude plugin validate claude-plugin` checks
+the manifests.
 
 ## Realtime stream
 
@@ -725,15 +899,17 @@ pool's state and `busy/slots`, webhooks, `last_seq`), so a quiet stream still sh
 A connection starts with `hello` (`last_seq`, `heartbeat_s`) and a `status`. Over SSE each message
 is a record with `event: <type>` and, for events, `id: <seq>`.
 
-| Query         | Meaning                                                                                                                                                                                              |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `kinds=a,b`   | event kinds (as `fleet_events`) and `hooks`; `problems` = warn / bad events (failures, stalls, alerts, unhealthy pools) and stale webhooks; a capacity wait is not a problem                         |
-| `repo=`       | `owner/name` or just `name`                                                                                                                                                                          |
-| `pool=`       | a pool short name, or `github`                                                                                                                                                                       |
-| `branch=`     | exact branch name                                                                                                                                                                                    |
-| `since_seq=N` | first replay every event after `N` (from the in-memory log, else the journal), then live; each `seq` once. SSE's `Last-Event-ID` does the same. A cursor older than the journal gets a `gap` message |
-| `format=line` | each message as one compact human-readable line instead of JSON                                                                                                                                      |
-| `token=`      | the token, when a header can't be sent (prefer the header)                                                                                                                                           |
+| Query           | Meaning                                                                                                                                                                                                                                                |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `kinds=a,b`     | event kinds (as `fleet_events`, `health` included) and `hooks`; `problems` = warn / bad events (failures, stalls, alerts, unhealthy pools) and stale webhooks, plus every health transition (its RECOVERED line too); a capacity wait is not a problem |
+| `repo=`         | `owner/name` or just `name`, with `*` / `?` globs; comma-separated or repeated for several                                                                                                                                                             |
+| `exclude_repo=` | repo patterns to leave out (same form)                                                                                                                                                                                                                 |
+| `owner=`        | a `ci` owner tag: the lines of the runs it dispatched or re-ran, and its own ci lines                                                                                                                                                                  |
+| `pool=`         | a pool short name, or `github`                                                                                                                                                                                                                         |
+| `branch=`       | exact branch name                                                                                                                                                                                                                                      |
+| `since_seq=N`   | first replay every event after `N` (from the in-memory log, else the journal), then live; each `seq` once. SSE's `Last-Event-ID` does the same. A cursor older than the journal gets a `gap` message                                                   |
+| `format=line`   | each message as one compact human-readable line instead of JSON                                                                                                                                                                                        |
+| `token=`        | the token, when a header can't be sent (prefer the header)                                                                                                                                                                                             |
 
 The `status` heartbeat (and `hello`, `dropped`, `gap`) pass every filter.
 
@@ -788,12 +964,17 @@ file, a bad argument or filter), `3` (the token refused).
 ```sh
 deno run --no-config --no-prompt "--allow-read=<data dir>" --allow-net=127.0.0.1 \
   <path to fleet>/mcp/fleet-stream.ts --data-dir "<data dir>" \
-  [--kinds problems] [--repo r] [--pool p] [--branch b] [--since-seq N] [--json] [--no-status] [--port N]
+  [--kinds problems] [--repo r]... [--exclude-repo r]... [--owner <ci owner>] [--pool p] \
+  [--branch b] [--since-seq N] [--json] [--no-status] [--port N]
 deno task stream --kinds problems     # the same, for macOS's data folder, from a checkout
 ```
 
-`--json` prints the messages as JSON lines; `--no-status` stops printing the heartbeat (it still
-checks the connection). Output lines look like:
+`--repo` and `--exclude-repo` repeat (or take commas) and take globs (`--repo 'acme/web-*'`);
+`--owner` keeps only the lines of one `ci` owner's runs (`[owner <tag>]` on each line). The filters
+go to the stream and the CLI applies them again, so a Fleet build that predates one can't widen what
+is printed (an older build doesn't stamp owners: `--owner` then prints nothing until Fleet is
+restarted on this build). `--json` prints the messages as JSON lines; `--no-status` stops printing
+the heartbeat (it still checks the connection). Output lines look like:
 
 ```text
 #812 14:02:11Z ✕ finished acme/web · CI / windows-tests: finished: failure at step "Run tests" https://github.com/…
@@ -810,8 +991,9 @@ deno run --no-config --no-prompt "--allow-read=$HOME/Library/Application Support
   --data-dir "$HOME/Library/Application Support/dev.brainwires.fleet" --kinds problems --no-status
 ```
 
-Narrow it to the work at hand (`--repo denext --branch development`), or drop `--kinds` to hear
-every job start and finish.
+Narrow it to the work at hand (`--owner <your ci owner>`, or `--repo web --branch development`,
+`--exclude-repo 'acme/sandbox-*'`), or drop `--kinds` to hear every job start and finish. Health
+transitions (`HEALTH …` and their `RECOVERED …`, kind `health`) come with `--kinds problems`.
 
 ## Data files
 
@@ -944,6 +1126,7 @@ this repo.
 | `lib/stream.ts`, `stream-format.ts`    | The loopback event stream (SSE / WebSocket): filters, replay, guards, backpressure; its wire messages    |
 | `lib/deno-stream.ts`                   | The stream's token file, `fleet-stream.json`, the 127.0.0.1 listener                                     |
 | `mcp/fleet-stream.ts`                  | `fleet-stream`: the stream as one line per event, reconnecting with `since_seq` (for monitors)           |
+| `claude-plugin/`                       | The Claude Code plugin: manifests, the MCP launcher and nudge hook (`scripts/`), the fleet-ci skill      |
 | `app/`                                 | The page: `fleet-app.tsx` (state), `fleet-view.tsx`, `event-log.tsx`, `controls.tsx`, `token-screen.tsx` |
 | `app/pool-detail.tsx`, `charts.tsx`    | The pool detail screen and its hand-drawn SVG charts                                                     |
 | `app/machines-view.tsx`                | The Machines screen: a card per machine, sparklines, history, the comparison                             |

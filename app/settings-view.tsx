@@ -78,6 +78,21 @@ export function mcpCommand(m: MachineInfo, checkout = "<path to fleet>"): string
   ].join(" ");
 }
 
+/** The plugin marketplace's name in `claude-plugin/.claude-plugin/marketplace.json`. */
+export const PLUGIN_MARKETPLACE = "brainwires-fleet";
+
+/**
+ * The two `claude plugin` commands that install Fleet's Claude Code plugin (the `fleet` and `ci` MCP
+ * servers, the idle-runner hooks, the fleet-ci skill) from a Fleet checkout.
+ */
+export function pluginCommands(checkout = "<path to fleet>"): string[] {
+  const q = (s: string) => (/[\s"]/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s);
+  return [
+    `claude plugin marketplace add ${q(`${checkout}/claude-plugin`)}`,
+    `claude plugin install fleet@${PLUGIN_MARKETPLACE} --scope user`,
+  ];
+}
+
 type Draft = FleetSettings;
 
 /** Move focus to a heading (where the DOM can: a test DOM has no focus()). */
@@ -774,10 +789,28 @@ function IntegrationsSection(
         )
         : null}
       <fieldset class="set-group">
+        <legend>Install for Claude Code</legend>
+        <p class="set-hint">
+          One plugin gives Claude Code both of Fleet's MCP servers (fleet, read-only, and ci,
+          guarded dispatch), hooks that point a session at idle runner pools, and the fleet-ci
+          skill; it finds this machine's paths when it starts. Run these from a Fleet checkout (deno
+          must be on PATH):
+        </p>
+        <pre
+          class="set-code"
+          tabIndex={0}
+          aria-label="Claude Code plugin install commands"
+        >{pluginCommands().join("\n")}</pre>
+        <p class="set-hint">
+          Registered the servers by hand before? Remove those entries first (claude mcp remove
+          fleet, claude mcp remove ci), or Claude Code runs each server twice.
+        </p>
+      </fieldset>
+      <fieldset class="set-group">
         <legend>MCP server for agents</legend>
         <p class="set-hint">
-          Agents can read CI state from Fleet's cache instead of polling GitHub. Register Fleet's
-          read-only MCP server (from a Fleet checkout) with:
+          Without the plugin: agents can read CI state from Fleet's cache instead of polling GitHub.
+          Register Fleet's read-only MCP server (from a Fleet checkout) with:
         </p>
         <pre
           class="set-code"

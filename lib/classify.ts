@@ -230,8 +230,16 @@ export interface ActiveRun {
   readonly run: GhRun;
 }
 
-/** The usual length lookup (median ms or `null`). */
-export type UsualLookup = (repo: string, workflow: string, job: string) => number | null;
+/**
+ * The usual length lookup (median ms or `null`): `pool` is where the job runs, so the same job's
+ * history on that pool comes first (lib/estimate.ts).
+ */
+export type UsualLookup = (
+  repo: string,
+  workflow: string,
+  job: string,
+  pool?: string | null,
+) => number | null;
 
 /** A run's group header. */
 function runHeader(a: ActiveRun): Omit<RunGroup, "jobs" | "pendingJobs"> {
@@ -332,7 +340,7 @@ export function groupLanes(
         runner: c.lane === "running" ? job.runner_name || null : null,
         image: c.target === "github" ? githubImage(job.labels) : null,
         since: jobSince(job, c.lane),
-        usualMs: usual(a.repo, header.workflow, job.name),
+        usualMs: usual(a.repo, header.workflow, job.name, c.pool),
         ...(c.lane === "running" && hostRule
           ? { hosting: hostingText(hostRule, job, runnerJobs) }
           : {}),

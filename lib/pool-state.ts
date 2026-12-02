@@ -2,7 +2,7 @@
 // the `pool-state.json` it writes beside its health file every tick (never guessed here). Schema:
 // {"checked_at":epoch,"queue_known":bool,"queue_unknown_since":epoch|null,"pools":{"<pool>":{label,
 // state,code,reason,detail,state_since,reason_since,slots,busy,free,queued,unvetted,
-// blocked_jobs:[{repo,run_id,job_id,name,queued_at,waiting_s}],slot_states:[{slot,phase,since,job}]}}}.
+// blocked_jobs:[{repo,run_id,job_id,name,queued_at,waiting_s}],slot_states:[{slot,phase,since,job:"repo=… run=… job=…"}]}}}.
 // `state` is healthy / degraded / blocked / down / paused: a pool whose job runs fine but which cannot
 // START the next one is degraded (every slot busy), blocked (a free slot, a gate holds the launch),
 // paused or down, never healthy. Pure: the file comes in as a value; garbage parses to `null`.
@@ -20,6 +20,13 @@ export interface BlockedJob {
   readonly queuedAt: number | null;
 }
 
+/** The job a slot took, as the scheduler's slot file says (`repo=… run=… job=…`). */
+export interface SlotJob {
+  readonly repo: string;
+  readonly runId: number;
+  readonly jobId: number;
+}
+
 /** One slot that is busy. */
 export interface SlotState {
   readonly slot: number;
@@ -27,6 +34,24 @@ export interface SlotState {
   readonly phase: string;
   /** Epoch ms the phase's clock started, or `null`. */
   readonly since: number | null;
+  /** The job this slot runs, when the scheduler names it (`null`: none yet, or not said). */
+  readonly job?: SlotJob | null;
+}
+
+/**
+ * A scheduler slot's job line (`repo=owner/name run=123 job=456`, the slot folder's `job` file and
+ * pool-state.json's `slot_states[].job`), or `null`.
+ */
+export function parseSlotJob(v: unknown): SlotJob | null {
+  if (typeof v !== "string" || v.length > 400) return null;
+  const repo = /(?:^|\s)repo=([A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+)(?:\s|$)/.exec(v)?.[1];
+  const run = /(?:^|\s)run=(\d{1,18})(?:\s|$)/.exec(v)?.[1];
+  const job = /(?:^|\s)job=(\d{1,18})(?:\s|$)/.exec(v)?.[1];
+  if (!repo || repo.includes("..") || !run || !job) return null;
+  const runId = Number(run);
+  const jobId = Number(job);
+  if (!Number.isSafeInteger(runId) || !Number.isSafeInteger(jobId)) return null;
+  return { repo, runId, jobId };
 }
 
 /** One pool's start state, as the scheduler decided it. */
@@ -108,7 +133,13 @@ export function parsePoolState(data: unknown): PoolStateDoc | null {
         if (!isObj(s)) continue;
         const slot = num(s.slot);
         if (slot === null) continue;
-        slotStates.push({ slot, phase: str(s.phase), since: ms(num(s.since)) });
+        const job = parseSlotJob(s.job);
+        slotStates.push({
+          slot,
+          phase: str(s.phase),
+          since: ms(num(s.since)),
+          ...(job ? { job } : {}),
+        });
       }
     }
     pools[id] = {

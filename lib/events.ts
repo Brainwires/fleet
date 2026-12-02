@@ -7,7 +7,12 @@
 //   again every 30 min;
 // - run completed with its conclusion; a burst of cancelled jobs from one run in one round is ONE
 //   line ("run N cancelled (14 jobs)");
-// - pool health changes and new alerts from the pool-health variable.
+// - pool health changes and new alerts from the pool-health variable: an alert that stays raised
+//   is logged once (again only when its words change beyond its numbers, or after a day), and its
+//   RECOVERED line clears it;
+// - health transitions (kind `health`, lib/health-watch.ts): a pool down / unhealthy / paused /
+//   blocked on disk (or blocked on capacity with jobs waiting 15 min), failing polls, an unreadable
+//   pool-health variable, each logged once when it starts or changes and once when it RECOVERS.
 //
 // The first observation (and the first after a restart with state older than RESEED_MS) only
 // records: no flood of "queued" / "started" lines for everything already in flight.
@@ -33,7 +38,8 @@ export type EventKind =
   | "run-cancelled"
   | "pool-health"
   | "alert"
-  | "action";
+  | "action"
+  | "health";
 
 /** One log line. */
 export interface FleetEvent {
@@ -57,6 +63,11 @@ export interface FleetEvent {
   readonly pool?: string;
   /** Logged for something the user did in Fleet (a control). */
   readonly user?: boolean;
+  /**
+   * The agent that dispatched / re-ran the run through the `ci` MCP server (its `owner`), on job and
+   * run lines of such a run and on the `ci` ledger's own lines.
+   */
+  readonly owner?: string;
   /**
    * Back-filled at startup from the webhook spool: it happened while Fleet was closed, and `at` is
    * the delivery's real time (no notification is ever posted for it).
@@ -99,7 +110,34 @@ export interface TrackerState {
   pools: Record<string, { ok: boolean; paused: boolean }>;
   /** Alert keys seen (the newest 200). */
   alerts: string[];
+  /**
+   * Alerts raised and not yet RECOVERED, by `<pool>|<signature>` (the words without their numbers),
+   * with when each was last logged: a re-raise of the same alert is not logged again.
+   */
+  raised?: Record<string, number>;
+  /** Health problems as last logged (lib/health-watch.ts), by key. */
+  health?: Record<string, HealthMemo>;
+  /** The health problems were recorded once (the first pass after a (re)seed only records). */
+  healthSeeded?: boolean;
 }
+
+/** A health problem as last logged: what it was, and since when. */
+export interface HealthMemo {
+  readonly sig: string;
+  readonly sev: "warn" | "bad";
+  readonly text: string;
+  readonly since: number;
+  /** When it was first seen gone (epoch ms): it is RECOVERED only once it stays gone for
+   * {@linkcode HEALTH_RECOVER_HOLD_MS}, so a pool that flips back within seconds reports nothing. */
+  readonly clearedAt?: number;
+}
+
+/** How long a health problem must stay gone before its RECOVERED event (2026-11-23: mac-arm's VM
+ * limit flipped blocked / recovered every few seconds while VMs booted). */
+export const HEALTH_RECOVER_HOLD_MS = 60_000;
+
+/** An alert that stays raised is logged again after this long (a reminder, not a repeat). */
+export const ALERT_REPEAT_MS = 24 * 60 * 60_000;
 
 /** A fresh tracker. */
 export function newTracker(): TrackerState {
@@ -123,12 +161,40 @@ export function restoreTracker(raw: unknown, now: number): TrackerState {
     runs: t.runs ?? {},
     pools: typeof t.pools === "object" && t.pools ? t.pools : {},
     alerts: Array.isArray(t.alerts) ? t.alerts.filter((a) => typeof a === "string") : [],
+    raised: isRecord(t.raised)
+      ? Object.fromEntries(Object.entries(t.raised).filter(([, v]) => typeof v === "number"))
+      : {},
+    health: isRecord(t.health) ? t.health as Record<string, HealthMemo> : {},
+    healthSeeded: t.healthSeeded === true,
   };
-  if (now - state.savedAt > RESEED_MS) state.seeded = false;
+  if (now - state.savedAt > RESEED_MS) {
+    state.seeded = false;
+    state.healthSeeded = false;
+  }
   return state;
 }
 
 const FAILED = new Set(["failure", "timed_out", "startup_failure"]);
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * An alert's signature: its words without their numbers (counts, minutes, ids, times), lowercased,
+ * so "BLOCKED for 15 min" and "BLOCKED for 45 min" are one alert and a new reason is another.
+ */
+export function alertSignature(msg: string): string {
+  return msg.toLowerCase().replace(/\d+(?:[.:]\d+)*/g, "#").replace(/\s+/g, " ").trim().slice(
+    0,
+    160,
+  );
+}
+
+/** The original alert a RECOVERED line names (`… (raised N min ago: <alert>`), or `null`. */
+function recoveredOf(msg: string): string | null {
+  const m = /\(raised [^:]*? ago: (.+)$/s.exec(msg);
+  return m ? m[1].replace(/\)\s*$/, "") : null;
+}
 
 function conclusionSev(c: string | null | undefined): EventSeverity {
   if (c === "success") return "ok";
@@ -398,11 +464,31 @@ function healthEvents(state: TrackerState, obs: Observation, seeding: boolean): 
     state.pools[label] = { ok: p.ok, paused: healthIsPaused(p) };
   }
   const known = new Set(state.alerts);
+  const raised = state.raised ??= {};
   for (const a of [...h.doc.alerts].sort((x, y) => x.at - y.at)) {
     const key = `${a.at}|${a.pool}|${a.msg}`;
     if (known.has(key)) continue;
     known.add(key);
     state.alerts.push(key);
+    // Raised → logged once; the same alert raised again (the watchdog re-raises on its passes, its
+    // numbers changed) is not a new problem until it RECOVERS, its words change, or a day passes.
+    if (a.msg.startsWith("RECOVERED")) {
+      const orig = recoveredOf(a.msg);
+      const sig = orig === null ? null : alertSignature(orig);
+      const mine = Object.keys(raised).filter((k) => k.startsWith(`${a.pool}|`));
+      // The RECOVERED line quotes the alert cut short: clear the raised alert it starts.
+      const hit = sig === null ? [] : mine.filter((k) => {
+        const s = k.slice(a.pool.length + 1);
+        return s.startsWith(sig.replace(/…$/, "")) || sig.startsWith(s);
+      });
+      for (const k of hit.length ? hit : mine) delete raised[k];
+    } else {
+      const rk = `${a.pool}|${alertSignature(a.msg)}`;
+      const last = raised[rk];
+      if (last !== undefined && obs.now - last < ALERT_REPEAT_MS) continue;
+      // At a seed, history counts from when it was raised (an old one is soon forgotten).
+      raised[rk] = seeding ? Math.min(obs.now, a.at) : obs.now;
+    }
     if (seeding) continue;
     out.push({
       at: obs.now,
@@ -416,6 +502,10 @@ function healthEvents(state: TrackerState, obs: Observation, seeding: boolean): 
     });
   }
   if (state.alerts.length > 200) state.alerts = state.alerts.slice(-200);
+  // Bounded: an alert raised and never recovered is forgotten after its repeat period.
+  for (const [k, at] of Object.entries(raised)) {
+    if (obs.now - at >= ALERT_REPEAT_MS) delete raised[k];
+  }
   return out;
 }
 
@@ -495,4 +585,12 @@ export function mergeEvents(
 /** Problems: what the "problems only" filter keeps. */
 export function isProblem(e: Pick<FleetEvent, "sev">): boolean {
   return e.sev === "warn" || e.sev === "bad";
+}
+
+/**
+ * What a `problems` filter (the stream's, fleet_events's) keeps: every problem, and a health
+ * transition's RECOVERED line too, so a monitor of problems hears the problem end.
+ */
+export function inProblems(e: Pick<FleetEvent, "sev" | "kind">): boolean {
+  return isProblem(e) || e.kind === "health";
 }

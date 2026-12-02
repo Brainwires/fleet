@@ -147,7 +147,12 @@ Deno.test("parsePoolState: every state, numbers to ms, junk dropped", () => {
   assertEquals(m.free, 1);
   assertEquals(m.blockedJobs.map((j) => j.jobId), [71, 72]);
   assertEquals(m.blockedJobs[0].queuedAt, Date.parse("2026-11-18T17:05:00Z"));
-  assertEquals(m.slotStates, [{ slot: 1, phase: "running", since: (S - 600) * 1000 }]);
+  assertEquals(m.slotStates, [{
+    slot: 1,
+    phase: "running",
+    since: (S - 600) * 1000,
+    job: { repo: "o/r", runId: 7, jobId: 70 },
+  }]);
   assertEquals(doc.pools["win-x64"].detail, null);
   for (const junk of [null, "x", [], {}, { checked_at: "1", pools: {} }, { checked_at: 1 }]) {
     assertEquals(parsePoolState(junk), null);

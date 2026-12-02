@@ -24,6 +24,30 @@ export const COARSE_KEEP_MS = 30 * 24 * 60 * 60_000;
 export const SAMPLE_MIN_GAP_MS = 10_000;
 /** Job records kept per pool (the detail's recent-jobs table). */
 export const JOBS_PER_POOL = 200;
+/**
+ * Successful lengths kept per job (repo, workflow, name, pool) for the running-job estimate
+ * (lib/estimate.ts), apart from the per-pool records above: a job that runs once a release would
+ * otherwise drop out of a busy pool's last JOBS_PER_POOL.
+ */
+export const LENGTHS_PER_JOB = 10;
+/** A job's kept lengths expire after this long without a new one. */
+export const LENGTHS_KEEP_MS = 90 * 24 * 60 * 60_000;
+/** At most this many jobs keep lengths (the oldest-updated are dropped). */
+export const MAX_LENGTH_JOBS = 2000;
+
+/** The fields of a finished job the estimate reads (a JobRecord has them all). */
+export type LengthRecord = Pick<
+  JobRecord,
+  "repo" | "workflow" | "name" | "pool" | "started" | "completed" | "conclusion"
+>;
+
+/** One successful run's length, by job. */
+export interface LengthSample {
+  /** When it finished (epoch ms). */
+  readonly t: number;
+  /** How long it ran (ms). */
+  readonly ms: number;
+}
 /** Series kept: pools and GitHub images (the rest are dropped, least recently used first). */
 export const MAX_SERIES = 64;
 /** GitHub image series (`github:<image>`) kept. */
@@ -149,7 +173,13 @@ export interface HistoryDoc {
   readonly backfilledAt?: number | null;
   readonly series: Record<string, unknown>;
   readonly jobs: Record<string, unknown>;
+  /** Successful lengths by job (`repo\u0000workflow\u0000name\u0000pool`); absent in older files. */
+  readonly lengths?: Record<string, unknown>;
 }
+
+/** The lengths key of a job on a pool (the name as GitHub reports it; lib/estimate.ts normalises). */
+export const lengthKey = (repo: string, workflow: string, name: string, pool: string): string =>
+  `${repo}\u0000${workflow}\u0000${name}\u0000${pool}`;
 
 const FAILED = new Set(["failure", "timed_out", "startup_failure"]);
 
@@ -317,9 +347,12 @@ export class HistoryStore {
   #series = new Map<string, Series>();
   #jobs = new Map<string, JobRecord[]>();
   #seen = new Set<number>();
+  #lengths = new Map<string, LengthSample[]>();
   backfilledAt: number | null = null;
   /** Changed since the last `toJSON()` (the writer saves only then). */
   dirty = false;
+  /** Bumped whenever the job records change (lib/estimate.ts rebuilds its index only then). */
+  revision = 0;
 
   /** The series keys held. */
   keys(): string[] {
@@ -454,13 +487,55 @@ export class HistoryStore {
         }
       });
     }
+    if (rec.conclusion === "success" && dur !== null) {
+      this.#addLength(lengthKey(rec.repo, rec.workflow, rec.name, rec.pool), rec.completed, dur);
+    }
     const list = this.#jobs.get(rec.pool) ?? [];
     list.push(rec);
     list.sort((a, b) => a.completed - b.completed);
     if (list.length > JOBS_PER_POOL) list.splice(0, list.length - JOBS_PER_POOL);
     this.#jobs.set(rec.pool, list);
     this.dirty = true;
+    this.revision++;
     return true;
+  }
+
+  #addLength(key: string, t: number, ms: number): void {
+    const list = this.#lengths.get(key) ?? [];
+    if (list.some((x) => x.t === t && x.ms === ms)) return;
+    list.push({ t, ms });
+    list.sort((a, b) => a.t - b.t);
+    if (list.length > LENGTHS_PER_JOB) list.splice(0, list.length - LENGTHS_PER_JOB);
+    this.#lengths.set(key, list);
+    if (this.#lengths.size > MAX_LENGTH_JOBS) {
+      const oldest = [...this.#lengths].sort((a, b) => a[1].at(-1)!.t - b[1].at(-1)!.t)
+        .slice(0, this.#lengths.size - MAX_LENGTH_JOBS);
+      for (const [k] of oldest) this.#lengths.delete(k);
+    }
+  }
+
+  /**
+   * Every kept successful length as a finished-job shape (what lib/estimate.ts indexes): the
+   * per-job store, which outlives the per-pool records.
+   */
+  lengthRecords(): LengthRecord[] {
+    const out: LengthRecord[] = [];
+    for (const [k, list] of this.#lengths) {
+      const [repo, workflow, name, pool] = k.split("\u0000");
+      if (pool === undefined) continue;
+      for (const x of list) {
+        out.push({
+          repo,
+          workflow,
+          name,
+          pool,
+          started: x.t - x.ms,
+          completed: x.t,
+          conclusion: "success",
+        });
+      }
+    }
+    return out;
   }
 
   /** A pool's recent jobs, newest first (`pools`: several, merged). */
@@ -495,8 +570,15 @@ export class HistoryStore {
     for (const [k, s] of this.#series) {
       if (s.fine.length === 0 && s.coarse.length === 0) this.#series.delete(k);
     }
+    for (const [k, list] of this.#lengths) {
+      if (list.at(-1)!.t < now - LENGTHS_KEEP_MS) {
+        this.#lengths.delete(k);
+        this.revision++;
+      }
+    }
     for (const [k, list] of this.#jobs) {
       const kept = list.filter((j) => j.completed >= now - COARSE_KEEP_MS);
+      if (kept.length !== list.length) this.revision++;
       if (kept.length) this.#jobs.set(k, kept);
       else this.#jobs.delete(k);
     }
@@ -520,6 +602,7 @@ export class HistoryStore {
       backfilledAt: this.backfilledAt,
       series,
       jobs: Object.fromEntries(this.#jobs),
+      lengths: Object.fromEntries(this.#lengths),
     };
   }
 
@@ -551,6 +634,31 @@ export class HistoryStore {
           .slice(-JOBS_PER_POOL);
         if (jobs.length) st.#jobs.set(k, jobs);
         for (const j of jobs) st.#seen.add(j.id);
+      }
+    }
+    if (typeof d.lengths === "object" && d.lengths !== null) {
+      for (const [k, list] of Object.entries(d.lengths)) {
+        if (k.length > 600 || k.split("\u0000").length !== 4 || !Array.isArray(list)) continue;
+        const kept = list
+          .filter((x): x is LengthSample =>
+            typeof x === "object" && x !== null && Number.isFinite(x.t) && Number.isFinite(x.ms) &&
+            x.ms > 0
+          )
+          .map((x) => ({ t: x.t, ms: x.ms }))
+          .sort((a, b) => a.t - b.t)
+          .slice(-LENGTHS_PER_JOB);
+        if (kept.length) st.#lengths.set(k, kept);
+      }
+    } else {
+      // A file from before the per-job lengths: seed them from the records it has.
+      for (const j of st.allJobs().sort((a, b) => a.completed - b.completed)) {
+        if (j.conclusion === "success" && j.started !== null && j.completed > j.started) {
+          st.#addLength(
+            lengthKey(j.repo, j.workflow, j.name, j.pool),
+            j.completed,
+            j.completed - j.started,
+          );
+        }
       }
     }
     return st;

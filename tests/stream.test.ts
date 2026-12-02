@@ -625,3 +625,48 @@ Deno.test("settings: stream defaults (on, 8790, 60 s, 8 clients), ranges, and a 
   assert(!clash.ok && clash.errors.some((e) => e.startsWith("stream.port")));
   assert(validateSettings({ v: 1 }).ok, "a document without the section takes the defaults");
 });
+
+Deno.test("filters: repo globs (repeated or comma-separated), exclude_repo, owner, the health kind", () => {
+  const f = (q: string) => {
+    const r = parseStreamRequest(new URL(`http://x/events${q}`), null);
+    if (typeof r === "string") throw new Error(r);
+    return r.filter;
+  };
+  const mine = wireEvent(ev(1, { repo: "Brainwires/thalora-core", owner: "agent-a", run_id: 9 }));
+  const theirs = wireEvent(ev(2, { repo: "Brainwires/thalora-web", owner: "agent-b" }));
+  const denext = wireEvent(ev(3));
+  const health = wireEvent(ev(4, {
+    kind: "health",
+    sev: "warn",
+    repo: "",
+    workflow: "pool mac-arm",
+    job: null,
+    pool: "mac-arm",
+    text: "HEALTH pool mac-arm: blocked on disk: disk 12 GB < 20 needed",
+  }));
+  const recovered = wireEvent(ev(5, {
+    kind: "health",
+    sev: "ok",
+    repo: "",
+    workflow: "pool mac-arm",
+    job: null,
+    pool: "mac-arm",
+    text: "RECOVERED pool mac-arm (was blocked on disk; 12 min)",
+  }));
+  const pass = (q: string, ms: WireMessage[]) =>
+    ms.filter((m) => matches(f(q), m)).map((m) => (m as { seq: number }).seq);
+  const all = [mine, theirs, denext, health, recovered];
+  assertEquals(pass("?repo=Brainwires/thalora-*", all), [1, 2]);
+  assertEquals(pass("?repo=thalora-core&repo=denext", all), [1, 3]);
+  assertEquals(pass("?repo=thalora-core,denext", all), [1, 3]);
+  assertEquals(pass("?exclude_repo=thalora-*", all), [3, 4, 5]);
+  assertEquals(pass("?owner=agent-a", all), [1]);
+  assertEquals(pass("?kinds=health", all), [4, 5]);
+  assertEquals(pass("?kinds=problems", all), [4, 5], "a health RECOVERED rides with the problems");
+  assertEquals(pass("?kinds=problems&exclude_repo=thalora-*", all), [4, 5]);
+  assertStringIncludes(
+    parseStreamRequest(new URL("http://x/events?owner=has%20space"), null) as string,
+    "owner",
+  );
+  assertStringIncludes(formatLine(mine), "[owner agent-a]");
+});

@@ -32,7 +32,7 @@ import {
 } from "./stdio.ts";
 import { APP_ID } from "../lib/agent-files.ts";
 import { LOG_HOSTS } from "../lib/github.ts";
-import { ArgError, optInt, optStr, ownerArg } from "./ci-guards.ts";
+import { ArgError, type FullGate, optInt, optStr, ownerArg, parseFullGate } from "./ci-guards.ts";
 import { ciGitHub, GitHubError } from "./ci-github.ts";
 import { CI_AUDIT_FILE, CI_NOTICES_FILE } from "../lib/ci-ledger.ts";
 import {
@@ -78,8 +78,10 @@ export const TOOLS = [
       "One workflow run now (live from GitHub): status, conclusion, protected branch or not, its " +
       "owner and purpose when dispatched through ci_dispatch, job counts, and every job with its " +
       "runner, pool, queue wait, duration, picker flag, and for a failed job the failed step and " +
-      "its check-run annotations (failures first, ≤ 5) — usually enough without the log. " +
-      UNTRUSTED_NOTE,
+      "its check-run annotations (failures first, ≤ 5) — usually enough without the log. USE IT " +
+      "once per question about one run (it calls GitHub); for lists use fleet_runs / fleet_jobs " +
+      "(Fleet's cache), and to wait use ci_watch / ci_wait / fleet_wait — never call it in a " +
+      "loop. " + UNTRUSTED_NOTE,
     inputSchema: {
       type: "object",
       properties: { run_id: { type: "integer" }, repo: repoProp },
@@ -96,7 +98,9 @@ export const TOOLS = [
       "(default 40, ≤ 200), numbered. A job that did not succeed also gets `failed_tests`: the " +
       "failed test names its log shows (cargo / Deno test, TAP, FAIL lines; ≤ 100), so the names " +
       "need no grep. GitHub serves a job's log only once the job completes: " +
-      "before that the answer says `available: false` and when it will be. " + UNTRUSTED_NOTE,
+      "before that the answer says `available: false` and when it will be. USE IT after a " +
+      "failure (ci_status / fleet_jobs name the failed job); use grep rather than a large tail. " +
+      "Never `gh run view --log` instead. " + UNTRUSTED_NOTE,
     inputSchema: {
       type: "object",
       properties: {
@@ -119,7 +123,8 @@ export const TOOLS = [
       "pool health, slots, busy, free, queued and the oldest queue wait; GitHub-hosted families " +
       "(macos / ubuntu / windows) with running / queued counts and `saturated` (a job queued ≥ 3 " +
       "min: GitHub's concurrency cap); a machine's shared VM budget when configured; the " +
-      "scheduler's health. Check `stale` first.",
+      "scheduler's health. Check `stale` first. USE IT before dispatching to pick a moment or a " +
+      "pool; to be told when capacity frees up, use fleet_watch_idle, not a loop on this.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
@@ -131,7 +136,9 @@ export const TOOLS = [
       "(notifications/message, logger `ci`) and as a Fleet event addressed to `owner` (text " +
       "`ci[<owner>] watch <id>: …`, kind `action`, on the event stream / fleet_events). Watches " +
       `live in this server process, at most ${MAX_WATCHES}, for expires_in_s (default 6 h, ≤ 24 h). ` +
-      "Use ci_wait with the watch id for a bounded check.",
+      "Use ci_wait with the watch id for a bounded check. USE IT right after ci_dispatch / " +
+      "ci_rerun (their answer's `next` says how). Never write a watch loop, a sleep loop or " +
+      "`gh run watch` instead; a session that ends drops its watches.",
     inputSchema: {
       type: "object",
       properties: {
@@ -152,7 +159,8 @@ export const TOOLS = [
       `Wait for runs (or a watch) at most timeout_s (default ${DEFAULT_WAIT_S}, ≤ ${MAX_WAIT_S}): ` +
       "returns `triggered: failure | completed` with the runs' state, or `still_running` when the " +
       "time is up — then do other work, or prefer ci_watch. The only ci tool that may take over " +
-      "60 s.",
+      "60 s. Don't call it back to back to wait for hours: ci_watch (or fleet_wait, up to 30 " +
+      "min per call) is for that.",
     inputSchema: {
       type: "object",
       properties: {
@@ -173,9 +181,14 @@ export const TOOLS = [
       "the runner scheduler's allowlist would refuse the ref on any pool — the " +
       "answer names the prefixes accepted (unlisted_ref_ok: true only for a workflow that can't " +
       "reach the narrow pools); refused for purpose `release-gate` when the head commit carries " +
-      "[skip ci]. An identical dispatch (repo, workflow, ref, SHA, inputs) still in flight is " +
-      "answered with its run id (`deduped: true`) instead of a new run. Records owner and purpose " +
-      "(audit log, a Fleet event, the run's card). Returns the run id.",
+      "[skip ci]; a full test gate (the server's --full-gate list) is refused unless a clean " +
+      "flake hunt passed on that exact commit (a targeted run, inputs.only, is allowed). An " +
+      "identical dispatch (repo, workflow, ref, SHA, inputs) still in flight is answered with its " +
+      "run id (`deduped: true`) instead of a new run. Records owner and purpose (audit log, a " +
+      "Fleet event, the run's card). Returns `run_id` / `run_ids` (GitHub names the run, else it " +
+      "is found by SHA within a bounded wait) and `next`: watch it with ci_watch at once. ALWAYS " +
+      "dispatch through this, never `gh workflow run`; pass the same `owner` everywhere so " +
+      "fleet_events / fleet-stream `--owner` show only your work.",
     inputSchema: {
       type: "object",
       properties: {
@@ -201,7 +214,8 @@ export const TOOLS = [
       "every job that needs it with routing computed afresh (a job stranded on a saturated GitHub " +
       "family can move to our pools); the answer counts the passing jobs that re-run. On a " +
       "protected branch passing jobs are never re-run: reroute is skipped and a passing job id is " +
-      "refused. Audited like every mutation.",
+      "refused. A full-gate run (see ci_dispatch) re-runs only on a commit the flake hunt passed. " +
+      "Audited like every mutation. Use it, never `gh run rerun`; then ci_watch the run.",
     inputSchema: {
       type: "object",
       properties: {
@@ -232,7 +246,8 @@ export const TOOLS = [
       "Cancel a run, guarded: refused on a protected branch (the repo's default branch and " +
       "Fleet's protected-branch rules), and refused for a run another agent dispatched unless " +
       "`superseded_by` names the run that replaces it. `reason` is required and logged (audit log " +
-      "and a Fleet event).",
+      "and a Fleet event). Never cancel a default-branch run (it is refused); never `gh run " +
+      "cancel` around this.",
     inputSchema: {
       type: "object",
       properties: {
@@ -240,6 +255,13 @@ export const TOOLS = [
         repo: repoProp,
         reason: { type: "string" },
         superseded_by: { type: "integer" },
+        force: {
+          type: "boolean",
+          description:
+            "GitHub's force-cancel, for a run whose jobs kept running after a cancel (jobs " +
+            "under an always() condition). Refused unless a plain ci_cancel of this run went " +
+            "through first.",
+        },
         owner: ownerProp,
       },
       required: ["run_id", "reason", "owner"],
@@ -614,7 +636,17 @@ function serveStdio(tools: CiTools, options: CiServerOptions = {}): Promise<void
 
 const USAGE = "usage: ci-mcp.ts --data-dir <Fleet data dir> --runners-dir <runner scheduler dir> " +
   "[--allowlist <allowlist.json>] [--tunables <file>] [--shared-budget <name>:<pool,pool>:<KEY|N>] " +
-  "[--print-command]";
+  "[--full-gate <owner/name>:<workflow file>]... [--print-command]";
+
+/** Every value of a repeatable flag. */
+function flags(args: readonly string[], name: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === name && args[i + 1] !== undefined) out.push(args[++i]);
+    else if (args[i].startsWith(`${name}=`)) out.push(args[i].slice(name.length + 1));
+  }
+  return out;
+}
 
 /** A flag's value (`--flag v` or `--flag=v`). */
 function flag(args: readonly string[], name: string): string | undefined {
@@ -651,12 +683,19 @@ export function ciPathsFromArgs(args: readonly string[]): CiPaths | string {
   if (!dataDir) return USAGE;
   const shared = parseSharedBudget(flag(args, "--shared-budget"));
   if (typeof shared === "string") return shared;
+  const fullGates: FullGate[] = [];
+  for (const v of flags(args, "--full-gate")) {
+    const g = parseFullGate(v);
+    if (typeof g === "string") return `${g}\n${USAGE}`;
+    fullGates.push(g);
+  }
   return {
     dataDir,
     runnersDir: flag(args, "--runners-dir") ?? null,
     allowlist: flag(args, "--allowlist") ?? null,
     tunables: flag(args, "--tunables") ?? null,
     shared,
+    fullGates,
   };
 }
 
@@ -698,6 +737,7 @@ export function serverCommand(paths: CiPaths, script: string): string[] {
       `${paths.shared.name}:${paths.shared.pools.join(",")}:${paths.shared.max}`,
     );
   }
+  for (const g of paths.fullGates ?? []) out.push("--full-gate", `${g.repo}:${g.workflow}`);
   return out;
 }
 

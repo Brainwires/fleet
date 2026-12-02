@@ -24,6 +24,8 @@ export interface WireEvent {
   readonly user?: boolean;
   readonly backfill?: boolean;
   readonly untrusted?: boolean;
+  /** The `ci` owner whose run (or ci call) the line is about. */
+  readonly owner?: string;
 }
 
 /** One pool in a status heartbeat. */
@@ -130,6 +132,7 @@ export function formatLine(m: WireMessage): string {
         m.untrusted ? "[untrusted]" : "",
         m.backfill ? "[while closed]" : "",
         m.user ? "[you]" : "",
+        m.owner ? `[owner ${clean(m.owner, 64)}]` : "",
       ].filter((x) => x).join(" ");
       return [
         `#${m.seq}`,

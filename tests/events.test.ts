@@ -414,3 +414,52 @@ Deno.test("events: QUEUED-LONG on a full pool is logged as a capacity wait (info
     assertEquals(ev[0].text.includes("capacity wait"), capacity);
   }
 });
+
+Deno.test("events: an alert that stays raised is logged once; a new reason, its RECOVERED and a later raise are logged", () => {
+  const health = (alerts: { at: number; pool: string; msg: string }[]) =>
+    parsePoolHealth(
+      JSON.stringify({ v: 1, checked_at: NOW / 1000, pools: {}, alerts }),
+      NOW,
+    );
+  const t = newTracker();
+  const at = (min: number) => NOW / 1000 + min * 60;
+  const blocked = (min: number, n: number, why = "VM limit 2 on the mini reached") =>
+    `pool mac-arm has had ${n} queued job(s) BLOCKED for ${min} min with 1 free slot(s): ${why}`;
+  const reroute =
+    "re-route of Brainwires/denext run 44860766363: the run was cancelled but re-running its " +
+    "picker job 136713449575 failed; re-run it by hand";
+  const list: { at: number; pool: string; msg: string }[] = [];
+  const step = (min: number, ...more: { at: number; pool: string; msg: string }[]) => {
+    list.push(...more);
+    return diffObservation(t, obs(NOW + min * 60_000, [], { health: health([...list]) }))
+      .filter((e) => e.kind === "alert").map((e) => e.text);
+  };
+  assertEquals(step(0), []);
+  assertEquals(step(1, { at: at(1), pool: "mac-arm", msg: blocked(15, 1) }), [blocked(15, 1)]);
+  // The watchdog re-raises it on its next passes, its numbers changed: not a new problem.
+  assertEquals(step(31, { at: at(31), pool: "mac-arm", msg: blocked(45, 4) }), []);
+  assertEquals(step(61, { at: at(61), pool: "mac-arm", msg: blocked(75, 2) }), []);
+  // Another pool, and another alert on this pool: each logged once.
+  assertEquals(step(62, { at: at(62), pool: "win-x64", msg: reroute }), [reroute]);
+  assertEquals(step(182, { at: at(182), pool: "win-x64", msg: reroute }), []);
+  // The words changed beyond their numbers: a meaningful change, logged.
+  const ram = blocked(15, 1, "waiting for RAM: 14 of 16 GB in use");
+  assertEquals(step(190, { at: at(190), pool: "mac-arm", msg: ram }), [ram]);
+  // RECOVERED is logged and clears the alerts its (cut short) quote starts: here both mac-arm
+  // alerts share the quoted words, so both clear; win-x64's stays raised.
+  const rec = `RECOVERED: pool mac-arm starts jobs again (healthy: idle) (raised 9 min ago: ${
+    blocked(15, 1).slice(0, 60)
+  }`;
+  assertEquals(step(200, { at: at(200), pool: "mac-arm", msg: rec }), [rec]);
+  assertEquals(step(201, { at: at(201), pool: "mac-arm", msg: blocked(15, 3) }), [blocked(15, 3)]);
+  const ram2 = ram.replace("14", "15");
+  assertEquals(step(202, { at: at(202), pool: "mac-arm", msg: ram2 }), [ram2]);
+  assertEquals(step(203, { at: at(203), pool: "win-x64", msg: reroute }), [], "still raised");
+  // A day later a still-raised alert is logged again, once, as a reminder.
+  assertEquals(step(62 + 24 * 60, { at: at(62 + 24 * 60), pool: "win-x64", msg: reroute }), [
+    reroute,
+  ]);
+  // The state survives a restart (it is the tracker's plain JSON).
+  const again = restoreTracker(JSON.parse(JSON.stringify(t)), NOW + (63 + 24 * 60) * 60_000);
+  assertEquals(Object.keys(again.raised ?? {}).length > 0, true);
+});
