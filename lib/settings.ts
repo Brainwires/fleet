@@ -20,7 +20,7 @@ export const SETTINGS_FILE = "fleet-settings.json";
 /**
  * A machine's own config, next to it (never in the repo): a complete settings document read once,
  * when there is no settings file yet. Lets a team ship its integrations to a machine without the
- * first-run wizard (README → Settings).
+ * first-run wizard (docs/settings.md).
  */
 export const LOCAL_CONFIG_FILE = "fleet-local-config.json";
 

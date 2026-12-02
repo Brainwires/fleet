@@ -7,7 +7,7 @@
   "author": {
     "name": "Brainwires"
   },
-  "homepage": "https://github.com/Brainwires/fleet#claude-code-plugin",
+  "homepage": "https://github.com/Brainwires/fleet/blob/master/docs/claude-plugin.md",
   "repository": "https://github.com/Brainwires/fleet",
   "license": "MIT OR Apache-2.0",
   "keywords": ["ci", "github-actions", "runners", "mcp", "hooks"]

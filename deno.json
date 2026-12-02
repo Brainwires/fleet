@@ -74,6 +74,7 @@
     ".denext/",
     "scripts/",
     "plans/",
+    ".claude/",
     "CLAUDE.md",
     "**/*.bak*",
     "mcp/.bak-*/"

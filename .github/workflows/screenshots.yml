@@ -1,0 +1,39 @@
+# Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0.
+#
+# The README's screenshots: launches Fleet on a clean macOS runner (scripts/screenshots.ts) and
+# uploads docs/images as an artifact, for a person to review and commit. Run by hand only.
+#
+# GitHub-hosted runners only: this repository is public, and the app it launches must never run on
+# a machine someone is working on.
+name: screenshots
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: screenshots
+  cancel-in-progress: true
+
+jobs:
+  screenshots:
+    name: screenshots (macos-arm64)
+    # runners-first: public repo; screenshots run on GitHub-hosted runners only
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Install denext
+        run: |
+          curl -fsSL https://denext.dev/install.sh | sh -s -- --no-modify-path
+          echo "$HOME/.denext/bin" >> "$GITHUB_PATH"
+      - name: Take the screenshots
+        run: denext run --allow-read --allow-run --allow-write=docs/images scripts/screenshots.ts
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: screenshots
+          path: docs/images/*.png
+          if-no-files-found: error
+          retention-days: 7

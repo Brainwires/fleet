@@ -81,7 +81,7 @@ function pathOf(v: unknown, home: string | null): string | null {
 
 const bool = (v: unknown, dflt: boolean): boolean => (typeof v === "boolean" ? v : dflt);
 
-/** Parse `claude-plugin.json` (see the README's "Claude Code plugin"); garbage is the defaults. */
+/** Parse `claude-plugin.json` (docs/claude-plugin.md, Configuration); garbage is the defaults. */
 export function parsePluginConfig(raw: unknown, home: string | null): PluginConfig {
   const r = isObj(raw) ? raw : {};
   const ci = isObj(r.ci) ? r.ci : {};
