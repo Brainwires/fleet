@@ -14,7 +14,11 @@
         "name": "Brainwires"
       },
       "category": "development",
-      "source": "./claude-plugin"
+      "source": {
+        "source": "url",
+        "url": "https://github.com/Brainwires/fleet.git",
+        "ref": "plugin"
+      }
     }
   ]
 }

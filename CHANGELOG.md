@@ -8,6 +8,15 @@ All notable changes to Fleet are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **The Claude Code plugin starts when installed from GitHub or the release archive.** Claude Code
+  copies only the plugin's folder into its cache, so the hooks and both MCP servers couldn't load
+  the modules they import from the rest of the repository. The plugin is now staged self-contained
+  (`scripts/plugin-tree.ts`): the marketplace installs it from the `plugin` branch, which each
+  published release refreshes, and the release archive is a marketplace folder with the plugin in
+  `fleet/`.
+
 ## [0.1.0] - 2026-12-02
 
 The first release.

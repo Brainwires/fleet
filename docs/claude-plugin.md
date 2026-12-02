@@ -48,9 +48,11 @@ claude plugin install fleet@brainwires-fleet
 ```
 
 The first command adds the marketplace from this repository on GitHub (Claude Code clones it); the
-second installs the plugin from it. Add `--scope user` to the install to have it in every project.
-`claude plugin marketplace update brainwires-fleet` picks up a newer version. The Settings view
-(Integrations → Install for Claude Code) shows both lines.
+second installs the plugin from it. The marketplace installs the plugin from this repository's
+`plugin` branch: the self-contained plugin, with its servers bundled, as of the latest published
+release (each published release refreshes it). Add `--scope user` to the install to have it in every
+project. `claude plugin marketplace update brainwires-fleet` picks up a newer version. The Settings
+view (Integrations → Install for Claude Code) shows both lines.
 
 **Registered the servers by hand before?** Remove those entries first, or Claude Code runs each
 server twice: `claude mcp remove fleet` and `claude mcp remove ci` (add `--scope user` or
@@ -74,9 +76,15 @@ servers are the checkout's `mcp/`.
 
 ### From a release archive
 
-Each GitHub release has a `fleet-plugin-<version>.zip`: the plugin with its servers bundled into one
-file each. Unzip it and add the unzipped folder as a marketplace
+Each GitHub release has a `fleet-plugin-<version>.zip`: a marketplace folder, with
+`.claude-plugin/marketplace.json` and the self-contained plugin in `fleet/` (its servers bundled
+into one file each). Unzip it and add the unzipped folder as a marketplace
 (`claude plugin marketplace add <folder>`), then install as above.
+
+Claude Code copies only a plugin's own folder into its plugin cache, so the installed plugin can't
+reach a checkout's `lib/` and `mcp/`. The `plugin` branch and the archive's `fleet/` are staged by
+`scripts/plugin-tree.ts` (`deno task plugin:tree <folder> [--bundle]`): `claude-plugin/` with
+`lib/`, `mcp/` and the licenses copied beside it, its scripts pointed at those copies.
 
 ## How the servers start
 
@@ -85,9 +93,9 @@ folder, reads Fleet's settings and the plugin's config, and starts the server wi
 permissions it needs (the `fleet` server reads its files; the `ci` server reads its files, writes
 only its ledger, connects only to GitHub, and runs only `gh`).
 
-The launcher starts a server's bundled file in `claude-plugin/dist/` when it is there (a release
-archive), else the source in `mcp/` (a checkout, or the GitHub install). If neither is there it
-stops with the install lines above.
+The launcher starts a server's bundled file in the plugin's `dist/` when it is there (the GitHub
+install and the release archive), else the source in `mcp/` beside the plugin (a checkout). If
+neither is there it stops with the install lines above.
 
 Fleet's data folder is `~/Library/Application Support/dev.brainwires.fleet` on macOS,
 `$XDG_DATA_HOME/dev.brainwires.fleet` (else `~/.local/share/dev.brainwires.fleet`) on Linux and

@@ -38,8 +38,9 @@ Pushing the tag starts `.github/workflows/release.yml`, on GitHub-hosted runners
 2. runs the same checks as CI (format, lint, tests) on macOS, Windows and Linux;
 3. builds the Windows `.zip` and the Linux `.tar.gz` and `.deb` (release builds: only the
    permissions every install needs are baked in);
-4. bundles the plugin's MCP servers (`scripts/bundle-mcp.ts`) and packs the plugin archive
-   `fleet-plugin-X.Y.Z.zip`;
+4. stages the self-contained plugin with its MCP servers bundled (`scripts/plugin-tree.ts --bundle`)
+   and packs it as the plugin archive `fleet-plugin-X.Y.Z.zip`, a marketplace folder
+   (`.claude-plugin/marketplace.json` and the plugin in `fleet/`);
 5. creates a **draft** release for the tag with those files, a `SHA256SUMS` file and the version's
    CHANGELOG.md section as its notes (`scripts/changelog.ts`).
 
@@ -78,6 +79,11 @@ and `.deb`, the plugin archive, `SHA256SUMS`) and its notes. Then publish it, on
 ```sh
 gh release edit vX.Y.Z --draft=false
 ```
+
+Publishing starts `.github/workflows/plugin-branch.yml`: it downloads the release's plugin archive
+and commits its `fleet/` folder to the `plugin` branch (`plugin: vX.Y.Z`), which is what
+`claude plugin install fleet@brainwires-fleet` installs from GitHub. Check that it ran; to redo it
+for a published release, run the workflow by hand with the tag.
 
 ## Release builds and internal builds
 

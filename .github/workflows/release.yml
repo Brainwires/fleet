@@ -137,18 +137,21 @@ jobs:
         run: |
           curl -fsSL https://denext.dev/install.sh | sh -s -- --no-modify-path
           echo "$HOME/.denext/bin" >> "$GITHUB_PATH"
-      - name: Bundle the MCP servers into claude-plugin/dist/
-        run: denext run -A scripts/bundle-mcp.ts
-      # The archive is laid out like the repo (the plugin's scripts import ../../lib), so it unpacks
-      # into a folder `claude plugin marketplace add` takes as is.
+      # The self-contained plugin (scripts/plugin-tree.ts) with its servers bundled into dist/.
+      - name: Stage the plugin in out/fleet/
+        run: denext run -A scripts/plugin-tree.ts out/fleet --bundle
+      # The archive is a marketplace folder: .claude-plugin/marketplace.json naming ./fleet, and the
+      # plugin in fleet/, so it unpacks into a folder `claude plugin marketplace add` takes as is.
+      # The plugin-branch workflow commits its fleet/ to the `plugin` branch once it is published.
       - name: The plugin archive
         env:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          mkdir -p out
-          zip -r -q "out/fleet-plugin-$VERSION.zip" \
-            .claude-plugin claude-plugin lib mcp LICENSE-MIT LICENSE-APACHE \
-            -x '*.bak' '*.bak-*' '*/.bak-*/*'
+          mkdir -p out/.claude-plugin
+          jq '.plugins |= map(.source = "./fleet")' .claude-plugin/marketplace.json \
+            > out/.claude-plugin/marketplace.json
+          cd out
+          zip -r -q "fleet-plugin-$VERSION.zip" .claude-plugin fleet
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fleet-plugin
