@@ -613,6 +613,29 @@ export function demoHealthValue(fx: DemoFixture, at: number): string {
   });
 }
 
+/** The release ids (sha256 of a host's script set) the demo's hosts run and should run. */
+export const DEMO_RELEASE = "4c7f2a9e1b3d".repeat(6).slice(0, 64);
+export const DEMO_RELEASE_NEXT = "9b2e6d1f0a8c".repeat(6).slice(0, 64);
+/** The demo's draining host (its linux machine) and the one with an upgrade pending (windows). */
+export const DEMO_DRAINING_HOST = "build-linux-1";
+export const DEMO_UPGRADE_HOST = "build-win-1";
+
+/** The scheduler's hosts (one per machine): one draining, one with an upgrade pending. */
+function demoHosts(fx: DemoFixture): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const m of MACHINES) {
+    out[m.id] = {
+      pools: [m.pool],
+      release: DEMO_RELEASE,
+      release_wanted: m.id === DEMO_UPGRADE_HOST ? DEMO_RELEASE_NEXT : DEMO_RELEASE,
+      draining: m.id === DEMO_DRAINING_HOST
+        ? { since: secs(fx.now) - 25 * 60, reason: "kernel upgrade", actor: "fleet-demo" }
+        : null,
+    };
+  }
+  return out;
+}
+
 /** The runner scheduler's pool-state file (lib/pool-state.ts) as it would read at `at`. */
 export function demoPoolState(fx: DemoFixture, at: number): unknown {
   const out: Record<string, unknown> = {};
@@ -620,20 +643,34 @@ export function demoPoolState(fx: DemoFixture, at: number): unknown {
     const busy = busySlots(fx, p.id);
     const queued = queuedFor(fx, p.id);
     const full = busy.length >= p.slots && queued.length > 0;
+    const host = MACHINES.find((m) => m.pool === p.id)!.id;
+    // A draining host's pools start nothing: blocked with a free slot, degraded when all are busy.
+    const drain = host === DEMO_DRAINING_HOST;
+    const since = secs(fx.now) - (drain ? 25 * 60 : full ? 8 * 60 : 6 * 3600);
     out[p.id] = {
       label: p.label,
-      state: full ? "degraded" : "healthy",
-      code: full ? "capacity" : "",
-      reason: full ? `all ${p.slots} slots busy` : "",
+      host,
+      state: drain
+        ? (busy.length >= p.slots ? "degraded" : "blocked")
+        : full
+        ? "degraded"
+        : "healthy",
+      code: drain ? "draining" : full ? "capacity" : "",
+      reason: drain
+        ? `host ${host} is draining: kernel upgrade`
+        : full
+        ? `all ${p.slots} slots busy`
+        : "",
       detail: null,
-      state_since: secs(fx.now) - (full ? 8 * 60 : 6 * 3600),
-      reason_since: secs(fx.now) - (full ? 8 * 60 : 6 * 3600),
+      state_since: since,
+      reason_since: since,
+      draining: drain ? { by: "host", since } : null,
       slots: p.slots,
       busy: busy.length,
       free: Math.max(0, p.slots - busy.length),
       queued: queued.length,
       unvetted: 0,
-      blocked_jobs: full
+      blocked_jobs: full || drain
         ? queued.map(({ repo, job: j }) => ({
           repo,
           run_id: j.run_id,
@@ -655,7 +692,13 @@ export function demoPoolState(fx: DemoFixture, at: number): unknown {
       }),
     };
   }
-  return { checked_at: secs(at) - 2, queue_known: true, queue_unknown_since: null, pools: out };
+  return {
+    checked_at: secs(at) - 2,
+    queue_known: true,
+    queue_unknown_since: null,
+    pools: out,
+    hosts: demoHosts(fx),
+  };
 }
 
 /** The settings document demo mode starts with (validated like any settings file). */

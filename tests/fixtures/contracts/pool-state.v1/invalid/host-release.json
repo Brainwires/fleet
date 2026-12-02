@@ -1,0 +1,12 @@
+{
+  "checked_at": 1795000000,
+  "pools": {},
+  "hosts": {
+    "linux-box": {
+      "pools": [],
+      "release": "3F9A1C7E5B2D",
+      "release_wanted": null,
+      "draining": null
+    }
+  }
+}

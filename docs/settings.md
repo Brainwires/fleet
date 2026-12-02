@@ -35,14 +35,16 @@ Four more sections are file-only, kept as they are by the UI:
   `localHealthFile` and `pausedDir`, `logsDir` (the scheduler's log folder, read-only: the
   [Logs tab](window.md#pool-detail-screens)), and `controls` (`pausePool`, `watchdog`,
   `launchdLabel`: the [pool controls](controls.md); `configHelper`: the runner settings;
-  `routingHelper`: the [routing rules](window.md#machines-and-routing)). Inactive unless configured.
+  `routingHelper`: the [routing rules](window.md#machines-and-routing); `drainHost`: the
+  [host drain](controls.md#host-drain) helper, `drain-host <host> --reason R --actor A` /
+  `drain-host --resume <host> --actor A`, absent: no Drain host). Inactive unless configured.
   Legacy: `integrations.runners` replaces it.
 - `integrations.runners`: a runners service Fleet drives over HTTP (the
   [runners admin API](contracts/runners-api.md)), `{ url, tokenFile }`. When set it wins over
-  `integrations.runnerScheduler`'s helpers and files for pool pause and resume, routing rules,
-  runner settings, pool state and launcher logs. `url` is an http(s) origin without a path;
-  `tokenFile` holds the admin token (`~/` allowed) and is read per request, never copied. Also
-  editable in Settings → Integrations → Runners API.
+  `integrations.runnerScheduler`'s helpers and files for pool pause and resume, host drain and
+  resume, routing rules, runner settings, pool state and launcher logs. `url` is an http(s) origin
+  without a path; `tokenFile` holds the admin token (`~/` allowed) and is read per request, never
+  copied. Also editable in Settings → Integrations → Runners API.
 - `integrations.machines`: a machines service ([Machines](window.md#machines-and-routing)),
   `{ url, tokenFile }`. Inactive unless configured; picked up without a restart.
 

@@ -3,12 +3,12 @@
 # The runners admin API, v1
 
 The HTTP API a runners service (a scheduler or dispatcher for self-hosted runner pools) serves so
-Fleet can drive it: pool pause and resume, the routing rules, the runner settings, the pool state
-and the launcher logs. It replaces every exec helper and file Fleet used with a runner scheduler on
-the same machine (settings `integrations.runnerScheduler`: the pause script, the configuration and
-routing helpers, `pool-state.json`, the `jobs/` log folder), and keeps their semantics: each
-endpoint below names the helper call it replaces, its bodies are the helper's JSON, and each error
-code stands for one helper exit code.
+Fleet can drive it: pool pause and resume, host drain and resume, the routing rules, the runner
+settings, the pool state and the launcher logs. It replaces every exec helper and file Fleet used
+with a runner scheduler on the same machine (settings `integrations.runnerScheduler`: the pause
+script, the configuration and routing helpers, `pool-state.json`, the `jobs/` log folder), and keeps
+their semantics: each endpoint below names the helper call it replaces, its bodies are the helper's
+JSON, and each error code stands for one helper exit code.
 
 Bodies are described by
 [`schemas/runners-api.v1.schema.json`](../../schemas/runners-api.v1.schema.json) (one `$def` per
@@ -132,6 +132,40 @@ A document older than 5 minutes means the service isn't ticking: Fleet stops sho
 current. While `queue_known` is false nothing launches anywhere and Fleet shows every pool but a
 paused one as blocked.
 
+Two optional additions to v1 describe the hosts the pools run on (a reader that doesn't know them
+ignores them; a missing one means nothing is draining and every release is unknown):
+
+```json
+{
+  "pools": {
+    "linux-amd64": {
+      "host": "linux-box",
+      "state": "blocked",
+      "code": "draining",
+      "reason": "host linux-box is draining: kernel upgrade",
+      "draining": { "by": "host", "since": 1794999000 }
+    }
+  },
+  "hosts": {
+    "linux-box": {
+      "pools": ["linux-amd64", "linux-arm64"],
+      "release": "3f9a1c7e5b2d…",
+      "release_wanted": "8e4b0d6a2c1f…",
+      "draining": { "since": 1794999000, "reason": "kernel upgrade", "actor": "fleet-jo" }
+    }
+  }
+}
+```
+
+- `hosts`: by host id (the pools' `host`), each with its `pools`, its `release` and `release_wanted`
+  (64 lowercase hex, or `null` when unknown) and `draining`: `null`, or `{ since, reason, actor }`
+  (epoch seconds; the reason at most 300 characters; who drained it).
+- A pool's `draining`: `null`, or `{ by: "host" | "pool", since }`. While it is set, `code` is
+  `draining` and `state` follows the usual rules: `blocked` with a free slot, `degraded` when every
+  slot is busy. There is no `draining` state.
+- **Release ids** are the sha256 of the host's script set. Fleet shows the first 12 characters, and
+  "upgrade pending" when `release` and `release_wanted` are both known and differ.
+
 ## Pools
 
 ### `POST /api/v1/pools/{pool}/pause`
@@ -169,6 +203,39 @@ Replaces `pause-pool --resume <pool>`. Body `{}`. Answer `200`
 wasn't paused is still `200`, with `changed: false`. Launches start again on the next tick.
 
 Restarting the scheduler and a watchdog pass have no endpoint in v1.
+
+## Hosts
+
+A drain takes a whole host out of service for maintenance (an upgrade, a reboot): jobs already
+running on it finish, and nothing new launches on any of its pools until it is resumed. Its pools
+show `code: "draining"` in the pool state (above), and the watchdog raises no idle or unhealthy
+alert for a draining host.
+
+**A drain never expires**, unlike a pause (capped at 180 s). A pause bridges a moment, so a
+forgotten one must clear itself; a drain waits for work on the machine that can take any length of
+time, and a drain that lapsed by itself would launch jobs onto a host in the middle of it. Only a
+resume ends it.
+
+| Endpoint                           | Replaces                                 | Body → answer                                            |
+| ---------------------------------- | ---------------------------------------- | -------------------------------------------------------- |
+| `POST /api/v1/hosts/{host}/drain`  | `drain-host <host> --reason R --actor A` | `hostDrainRequest` `{ "reason"? }` → `hostDrainResponse` |
+| `POST /api/v1/hosts/{host}/resume` | `drain-host --resume <host> --actor A`   | `{}` → `hostResumeResponse`                              |
+| (none)                             | `drain-host --status [<host>]`           | JSON `{ "<host>": draining \| null }`                    |
+
+- **Drain.** `reason`: at most 300 characters, optional (Fleet sends letters, digits and `.,:-`
+  only, or `fleet`). The actor is the `Fleet-Actor` header, as for a pause. Answer `200`
+  `{ "ok": true, "changed": true, "message": "…", "since": 1795000000, "running": 2 }`: when the
+  drain began (epoch seconds) and how many jobs are still running on the host's pools. A host that
+  is already draining is still `200`, with `changed: false` and its drain's own `since`.
+- **Resume.** Answer `200` `{ "ok": true, "changed": true, "message": "…" }`; resuming a host that
+  wasn't draining is `200` with `changed: false`. Launches start again on the next tick.
+- An unknown host is `404 not_found`.
+- **The helper.** `drain-host` exits 0 when done, 2 for an unknown host (`not_found`) and 3 when the
+  host is already in that state (`200` with `changed: false`, not an error). `--status` prints each
+  host (or the one named) with its drain object or `null`; Fleet reads drains from the pool state
+  instead.
+- **The state file.** A drain is the file `$STATE_DIR/draining-host-<host>`, `key=value` lines
+  `since=<epoch s>`, `reason=<text>`, `actor=<name>`, with no expiry; a resume removes it.
 
 ## Routing rules
 
@@ -274,9 +341,9 @@ Runners API):
   `A-Z a-z 0-9 _ -`). Fleet reads it for each request and never copies the token into its settings,
   a log or the snapshot.
 
-When `integrations.runners` is set it wins: pool pause and resume, the Routing form, the runner
-settings view, each pool's start state and the pool detail's launcher logs all go through the API,
-and the runner scheduler integration's helpers, `pool-state.json` and `jobs/` folder are not used.
-Without it, Fleet uses the runner scheduler integration as before. A change takes effect without a
-restart. A release build connects only to GitHub; an internal build bakes the service's address from
-its local config, like the machines service's.
+When `integrations.runners` is set it wins: pool pause and resume, host drain and resume, the
+Routing form, the runner settings view, each pool's start state and the pool detail's launcher logs
+all go through the API, and the runner scheduler integration's helpers, `pool-state.json` and
+`jobs/` folder are not used. Without it, Fleet uses the runner scheduler integration as before. A
+change takes effect without a restart. A release build connects only to GitHub; an internal build
+bakes the service's address from its local config, like the machines service's.

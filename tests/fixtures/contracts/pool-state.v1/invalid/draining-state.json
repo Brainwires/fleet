@@ -1,0 +1,14 @@
+{
+  "checked_at": 1795000000,
+  "pools": {
+    "linux-amd64": {
+      "state": "healthy",
+      "code": "draining",
+      "reason": "host linux-box is draining",
+      "draining": {
+        "by": "host",
+        "since": 1794999000
+      }
+    }
+  }
+}

@@ -1,0 +1,68 @@
+{
+  "checked_at": 1795000000,
+  "queue_known": true,
+  "pools": {
+    "linux-amd64": {
+      "label": "example-linux-amd64",
+      "host": "linux-box",
+      "state": "blocked",
+      "code": "draining",
+      "reason": "host linux-box is draining: kernel upgrade",
+      "state_since": 1794999000,
+      "slots": 3,
+      "busy": 1,
+      "free": 2,
+      "queued": 1,
+      "draining": {
+        "by": "host",
+        "since": 1794999000
+      }
+    },
+    "linux-arm64": {
+      "label": "example-linux-arm64",
+      "host": "linux-box",
+      "state": "degraded",
+      "code": "draining",
+      "reason": "host linux-box is draining: kernel upgrade",
+      "state_since": 1794999000,
+      "slots": 1,
+      "busy": 1,
+      "free": 0,
+      "queued": 0,
+      "draining": {
+        "by": "host",
+        "since": 1794999000
+      }
+    },
+    "mac-aarch64": {
+      "host": "mac-box",
+      "state": "healthy",
+      "code": "",
+      "reason": "",
+      "draining": null
+    }
+  },
+  "hosts": {
+    "linux-box": {
+      "pools": [
+        "linux-amd64",
+        "linux-arm64"
+      ],
+      "release": "3f9a1c7e5b2d3f9a1c7e5b2d3f9a1c7e5b2d3f9a1c7e5b2d3f9a1c7e5b2d3f9a",
+      "release_wanted": "3f9a1c7e5b2d3f9a1c7e5b2d3f9a1c7e5b2d3f9a1c7e5b2d3f9a1c7e5b2d3f9a",
+      "draining": {
+        "since": 1794999000,
+        "reason": "kernel upgrade",
+        "actor": "fleet-jo"
+      }
+    },
+    "mac-box": {
+      "pools": [
+        "mac-aarch64"
+      ],
+      "release": "3f9a1c7e5b2d3f9a1c7e5b2d3f9a1c7e5b2d3f9a1c7e5b2d3f9a1c7e5b2d3f9a",
+      "release_wanted": "3f9a1c7e5b2d3f9a1c7e5b2d3f9a1c7e5b2d3f9a1c7e5b2d3f9a1c7e5b2d3f9a",
+      "draining": null
+    }
+  }
+}

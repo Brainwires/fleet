@@ -1,0 +1,35 @@
+{
+  "checked_at": 1795000000,
+  "pools": {
+    "win-amd64": {
+      "host": "win-box",
+      "state": "healthy",
+      "code": "",
+      "reason": ""
+    },
+    "mac-aarch64": {
+      "host": "mac-box",
+      "state": "healthy",
+      "code": "",
+      "reason": ""
+    }
+  },
+  "hosts": {
+    "win-box": {
+      "pools": [
+        "win-amd64"
+      ],
+      "release": "3f9a1c7e5b2d3f9a1c7e5b2d3f9a1c7e5b2d3f9a1c7e5b2d3f9a1c7e5b2d3f9a",
+      "release_wanted": "8e4b0d6a2c1f8e4b0d6a2c1f8e4b0d6a2c1f8e4b0d6a2c1f8e4b0d6a2c1f8e4b",
+      "draining": null
+    },
+    "mac-box": {
+      "pools": [
+        "mac-aarch64"
+      ],
+      "release": null,
+      "release_wanted": null,
+      "draining": null
+    }
+  }
+}

@@ -11,7 +11,7 @@ import type { DetailTab } from "./web-panel/origin.ts";
 import { useCallback, useEffect, useRef, useState } from "denext";
 import { type ChartSeries, Histogram, TimeChart } from "./charts.tsx";
 import { LogViewer } from "./log-viewer.tsx";
-import { type ControlHandlers, PoolControls } from "./controls.tsx";
+import { type ControlHandlers, HostBadges, HostControls, PoolControls } from "./controls.tsx";
 import { eventText } from "./event-log.tsx";
 import {
   binSpan,
@@ -25,7 +25,7 @@ import type { PoolDetail } from "../lib/pool-detail.ts";
 import type { LogError, LogView } from "../lib/logs.ts";
 import type { LauncherLog } from "../lib/runner-logs.ts";
 import { formatAgo, formatClock, formatDuration, shortRepo, shortRunner } from "../lib/format.ts";
-import { startLine } from "../lib/pool-state.ts";
+import { drainText, startLine } from "../lib/pool-state.ts";
 import { POOL_STATE_TEXT } from "../lib/pool-status.ts";
 
 /** What the Logs tab loads (the backend's methods). */
@@ -741,6 +741,9 @@ export function PoolDetailView(props: PoolDetailProps) {
     );
   };
   const waited = card?.oldestQueuedSince != null ? props.now - card.oldestQueuedSince : null;
+  // The scheduler's host for this pool (pool-state `hosts`): its drain and release.
+  const host = card?.start?.hostState ?? null;
+  const drain = drainText(card?.start);
 
   return (
     <div
@@ -755,6 +758,14 @@ export function PoolDetailView(props: PoolDetailProps) {
           <h1 class="detail-name" ref={heading} tabIndex={-1}>{title}</h1>
           {card
             ? <span class={`chip chip-${card.state}`}>{POOL_STATE_TEXT[card.state]}</span>
+            : null}
+          {drain
+            ? (
+              <>
+                <span class="chip chip-paused" title={drain}>draining</span>
+                <span class="small detail-reason" title={drain}>{drain}</span>
+              </>
+            )
             : null}
           {card?.reason && card.reason !== card.start?.reason
             ? <span class="muted small detail-reason" title={card.reason}>{card.reason}</span>
@@ -800,6 +811,16 @@ export function PoolDetailView(props: PoolDetailProps) {
               </div>
             )
             : null}
+          {host
+            ? (
+              <div>
+                <dt>host</dt>
+                <dd>
+                  {host.id} <HostBadges host={host} />
+                </dd>
+              </div>
+            )
+            : null}
           <div>
             <dt>busy</dt>
             <dd class="num">
@@ -822,6 +843,15 @@ export function PoolDetailView(props: PoolDetailProps) {
               pool={props.pool}
               paused={card?.state === "paused"}
               onPool={props.controls.onPool}
+            />
+          )
+          : null}
+        {props.controls?.onHost && host
+          ? (
+            <HostControls
+              host={host.id}
+              draining={host.draining !== null}
+              onHost={props.controls.onHost}
             />
           )
           : null}

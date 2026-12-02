@@ -4,7 +4,7 @@
 import { desktopExtension } from "denext/desktop/client";
 import type { FleetEvent } from "../lib/events.ts";
 import type { ControlResult, DispatchWorkflow } from "../lib/control-runner.ts";
-import type { ControlRequest, PoolRequest } from "./controls.tsx";
+import type { ControlRequest, HostRequest, PoolRequest } from "./controls.tsx";
 import type { Snapshot } from "../lib/model.ts";
 export { CHANGED_EVENT } from "../lib/model.ts";
 import type { TokenCheck } from "../lib/service.ts";
@@ -40,6 +40,8 @@ export interface FleetClient {
       pools: boolean;
       restart?: boolean;
       watchdog?: boolean;
+      /** Drain host / Resume host (the runners API, or the scheduler's drain helper). */
+      drain?: boolean;
       config?: boolean;
       routing?: boolean;
       machines?: boolean;
@@ -70,6 +72,7 @@ export interface FleetClient {
   workflows(args: { repo: string }): Promise<DispatchWorkflow[]>;
   control(args: ControlRequest): Promise<ControlResult>;
   poolControl(args: PoolRequest): Promise<ControlResult>;
+  hostControl(args: HostRequest): Promise<ControlResult>;
   refresh(args?: Record<never, never>): Promise<Snapshot>;
   setToken(args: { token: string }): Promise<TokenCheck>;
   retryGh(args?: Record<never, never>): Promise<boolean>;

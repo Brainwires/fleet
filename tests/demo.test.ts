@@ -4,7 +4,9 @@
 import { assert, assertEquals, assertFalse } from "@std/assert";
 import { NOW } from "./helpers.ts";
 import {
+  DEMO_DRAINING_HOST,
   DEMO_POOLS,
+  DEMO_UPGRADE_HOST,
   demoFetch,
   demoFixture,
   demoHealthValue,
@@ -20,7 +22,7 @@ import {
 import { settings, validateSettings } from "../lib/settings.ts";
 import { withSettings } from "./fixture-settings.ts";
 import { parsePoolHealth } from "../lib/health.ts";
-import { parsePoolState } from "../lib/pool-state.ts";
+import { drainText, parsePoolState, upgradePending } from "../lib/pool-state.ts";
 import { EventLog } from "../lib/events.ts";
 import { parseMachinesDoc } from "../lib/machines.ts";
 import { asJob, asRun } from "../lib/poller.ts";
@@ -102,7 +104,22 @@ Deno.test("demo: the fixture passes the parsers real data goes through", () => {
   const ps = parsePoolState(demoPoolState(fx, NOW));
   assert(ps);
   assertEquals(ps.pools["mac-aarch64"].state, "degraded");
-  assertEquals(ps.pools["linux-amd64"].state, "healthy");
+  // One host draining (its pool starts nothing), one with an upgrade pending.
+  const linux = ps.pools["linux-amd64"];
+  assertEquals(linux.code, "draining");
+  assert(linux.state === "blocked" || linux.state === "degraded", linux.state);
+  assertEquals(linux.draining?.by, "host");
+  assertEquals(linux.hostState?.id, DEMO_DRAINING_HOST);
+  assertEquals(
+    drainText(linux),
+    `host ${DEMO_DRAINING_HOST} draining: kernel upgrade (fleet-demo)`,
+  );
+  assertEquals(ps.pools["win-amd64"].state, "healthy");
+  assertEquals(ps.pools["win-amd64"].hostState?.id, DEMO_UPGRADE_HOST);
+  assert(upgradePending(ps.hosts[DEMO_UPGRADE_HOST]));
+  assertFalse(upgradePending(ps.hosts[DEMO_DRAINING_HOST]));
+  assertEquals(ps.hosts["build-mac-1"].draining, null);
+  assertEquals(demoPoolState(fx, NOW), demoPoolState(demoFixture(NOW), NOW), "deterministic");
   assertEquals(ps.pools["mac-aarch64"].blockedJobs.length, 2);
   // The event log.
   const log = EventLog.from(fx.log);
@@ -197,7 +214,11 @@ Deno.test("demo: the service runs on the fixture: no token, every request answer
       assert(queued.length >= 4);
       const mac = snap.pools.find((p) => p.id === "mac-aarch64")!;
       assertEquals([mac.state, mac.busy, mac.slots, mac.start?.state], ["busy", 2, 2, "degraded"]);
-      assertEquals(snap.pools.find((p) => p.id === "linux-amd64")?.state, "ok");
+      // The draining host's pool has a free slot: blocked, its start carrying the host's drain.
+      const linux = snap.pools.find((p) => p.id === "linux-amd64")!;
+      assertEquals([linux.state, linux.start?.code], ["blocked", "draining"]);
+      assertEquals(linux.start?.hostState?.draining?.reason, "kernel upgrade");
+      assertEquals(snap.pools.find((p) => p.id === "win-amd64")?.state, "ok");
       assert(snap.finished.some((f) => f.conclusion === "failure" && f.name === "unit"));
       assert(snap.finished.some((f) => f.conclusion === "success"));
       // The seeded event log, and the failed step in it.

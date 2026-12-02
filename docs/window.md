@@ -72,7 +72,9 @@
   and a queued job of a shared label sits on that label's first card (its label can't say which host
   will take it). A long pool name truncates with "…" (full name on hover); the state chip stays on
   its line. A self-hosted card is compact; when its pool has running jobs, its `busy/slots` count is
-  a toggle that widens the card to two columns and lists the busy runners.
+  a toggle that widens the card to two columns and lists the busy runners. A pool whose host (or the
+  pool itself) is draining adds an amber **draining** chip and the drain's reason: running jobs
+  finish there, nothing new starts.
 - **GitHub-hosted panel**: a wider card beside the self-hosted grid (stacked below it under 1000
   px), as tall as the cards and scrolling inside, with one row per running job's runner: the image
   label from the job's runs-on labels (`macos-15-intel`, `ubuntu-22.04`) and the short runner id
@@ -164,7 +166,11 @@ browser instead.
 Self-hosted runners are ephemeral (a new runner name per job), so history is kept per pool, the
 cards' unit. A pool's screen (Back or Esc returns; every control is keyboard-reachable; both themes)
 has a header (name, state and reason, labels, slots, the machine, busy and queued now with the
-oldest wait, the pause controls) and two tabs.
+oldest wait, the pause controls) and two tabs. When the scheduler reports the pool's host, a
+**host** line names it with its chips: draining (with the reason and who drained it), its release
+(the first 12 characters of the release id) and **upgrade pending** when the host runs another
+release than it should; with host controls offered, **Drain host** (an optional reason beside it) or
+**Resume host** (see [Controls](controls.md#host-drain)).
 
 **Usage**: a range picker (1 h / 24 h / 7 d / 30 d: 1-minute, 15-minute, 1-hour and 6-hour points),
 a summary row (share of slot time busy, jobs finished, failed / cancelled, median and p90 length,
@@ -230,6 +236,8 @@ nested inside:
 - CPU, memory, swap and network, each with the current value and a sparkline of the last 15 minutes
   (hover any point for its value and time); per-core bars; free disk per volume; temperature and GPU
   where the machine reports them; whether its readings are live and where they come from.
+- The scheduler's host chips when it reports the machine (the same host id, else the host running
+  one of its pools): draining with the reason, the release, upgrade pending.
 - Its pools: state, busy slots, and the pool's share of the machine right now (a VM that is always
   up counts with no job running). Under each pool its jobs: slot, job and repo, phase and how long,
   CPU (in cores) and memory. A machine that hosts a pool's VM beside another pool shows both on the

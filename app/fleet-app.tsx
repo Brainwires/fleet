@@ -19,7 +19,13 @@ import { type MachinesApi, MachinesView } from "./machines-view.tsx";
 import type { RoutingApi } from "./routing-form.tsx";
 import type { MachinesView as MachinesViewData } from "../lib/machines.ts";
 import { FleetView } from "./fleet-view.tsx";
-import { type ControlRequest, DispatchPanel, type PoolRequest } from "./controls.tsx";
+import {
+  type ControlRequest,
+  DispatchPanel,
+  type HostRequest,
+  type PoolRequest,
+} from "./controls.tsx";
+import { hostStates } from "../lib/pool-state.ts";
 import type { ControlResult } from "../lib/control-runner.ts";
 import { TokenScreen } from "./token-screen.tsx";
 import { type MachineInfo, type SettingsApi, SettingsView, SetupWizard } from "./settings-view.tsx";
@@ -130,6 +136,7 @@ export function FleetApp() {
       pools: boolean;
       restart?: boolean;
       watchdog?: boolean;
+      drain?: boolean;
       config?: boolean;
       routing?: boolean;
       machines?: boolean;
@@ -494,6 +501,9 @@ export function FleetApp() {
           ? {
             onControl: (c: ControlRequest) => void act(() => fleet.control(c)),
             onPool: (c: PoolRequest) => void act(() => fleet.poolControl(c)),
+            ...(pools.drain
+              ? { onHost: (c: HostRequest) => void act(() => fleet.hostControl(c)) }
+              : {}),
             message,
           }
           : { onControl: (c: ControlRequest) => void act(() => fleet.control(c)), message }}
@@ -509,6 +519,7 @@ export function FleetApp() {
         routing={pools.routing ? ROUTING_API : null}
         initialTab={pools.machines ? "machines" : "routing"}
         onBack={() => setScreen("main")}
+        hosts={hostStates(snap.pools.map((p) => p.start))}
       />
     );
   }

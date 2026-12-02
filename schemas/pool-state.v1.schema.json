@@ -26,14 +26,70 @@
       "type": "object",
       "propertyNames": { "pattern": "^[\\w.+-]{1,100}$" },
       "additionalProperties": { "$ref": "#/$defs/pool" }
+    },
+    "hosts": {
+      "description": "Optional (additive to v1): per host id, its pools, its release and whether it drains. Absent: no host is draining and every release is unknown.",
+      "type": "object",
+      "propertyNames": { "pattern": "^[\\w.+-]{1,100}$" },
+      "additionalProperties": { "$ref": "#/$defs/host" }
     }
   },
   "$defs": {
     "epochOrNull": { "type": ["number", "null"], "minimum": 0 },
     "countOrNull": { "type": ["integer", "null"], "minimum": 0 },
+    "release": {
+      "description": "A release id: the sha256 (lowercase hex) of the host's script set; null: unknown.",
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "host": {
+      "type": "object",
+      "required": ["pools", "release", "release_wanted", "draining"],
+      "properties": {
+        "pools": {
+          "description": "The scheduler's pools on this host.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[\\w.+-]{1,100}$" }
+        },
+        "release": { "description": "The release the host runs.", "$ref": "#/$defs/release" },
+        "release_wanted": {
+          "description": "The release it should run; another than `release` means an upgrade is pending.",
+          "$ref": "#/$defs/release"
+        },
+        "draining": {
+          "description": "Null, or the host's drain: running jobs finish, nothing new launches on any of its pools. A drain never expires.",
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["since", "reason", "actor"],
+              "properties": {
+                "since": {
+                  "description": "Epoch seconds the drain began.",
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "reason": { "type": "string", "maxLength": 300 },
+                "actor": { "description": "Who drained it.", "type": "string", "maxLength": 40 }
+              }
+            }
+          ]
+        }
+      }
+    },
     "pool": {
       "type": "object",
       "required": ["state", "code", "reason"],
+      "anyOf": [
+        { "properties": { "draining": { "type": "null" } } },
+        {
+          "required": ["draining"],
+          "properties": {
+            "code": { "const": "draining" },
+            "state": { "enum": ["blocked", "degraded"] }
+          }
+        }
+      ],
       "properties": {
         "label": { "description": "The runs-on label the pool serves.", "type": "string" },
         "host": { "description": "The machine it runs on.", "type": ["string", "null"] },
@@ -42,7 +98,7 @@
           "enum": ["healthy", "degraded", "blocked", "down", "paused"]
         },
         "code": {
-          "description": "A stable reason code (ram, disk, vm-limit, shared-budget, capacity, host-unreachable, paused, ...); empty when healthy.",
+          "description": "A stable reason code (ram, disk, vm-limit, shared-budget, capacity, host-unreachable, paused, draining, ...); empty when healthy.",
           "type": "string",
           "maxLength": 60
         },
@@ -99,7 +155,21 @@
           "type": ["string", "null"]
         },
         "route_why": { "type": ["string", "null"] },
-        "wait_s": { "type": ["number", "null"], "minimum": 0 }
+        "wait_s": { "type": ["number", "null"], "minimum": 0 },
+        "draining": {
+          "description": "Optional (additive to v1): null, or why the pool drains (its host's drain, or its own) and since when. While set, `code` is \"draining\" and `state` follows the usual rules (blocked with a free slot, degraded with every slot busy).",
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["by", "since"],
+              "properties": {
+                "by": { "enum": ["host", "pool"] },
+                "since": { "description": "Epoch seconds.", "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        }
       }
     }
   }

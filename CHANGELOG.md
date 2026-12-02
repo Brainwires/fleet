@@ -8,6 +8,20 @@ All notable changes to Fleet are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **Host drain.** Drain host / Resume host on a pool's detail screen take a whole machine out of
+  service: running jobs finish, nothing new launches on any of its pools, and the drain lasts until
+  it is resumed. Through the runners API (`POST /api/v1/hosts/{host}/drain | resume`) or the
+  scheduler's drain helper (the new `integrations.runnerScheduler.controls.drainHost` setting). Pool
+  cards and detail screens show a **draining** chip with its reason.
+- **Host releases.** When the scheduler reports its hosts, the pool detail's host line and the
+  Machines cards show each host's release (the first 12 characters of the release id) and **upgrade
+  pending** when it runs another release than it should.
+- **Runner contracts.** The pool-state document gains an optional `hosts` map (pools, `release`,
+  `release_wanted`, `draining`) and a per-pool `draining`, additive to v1, with the host drain and
+  resume endpoints, the helper's exit codes and their fixtures.
+
 ## [0.1.1] - 2026-12-02
 
 ### Fixed

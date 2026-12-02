@@ -20,7 +20,7 @@ import { EventLog } from "./event-log.tsx";
 import { type ControlHandlers, PoolControls, RunControls } from "./controls.tsx";
 import type { FinishedJob, JobRow, PoolCard, RepoGroup, RunGroup, Snapshot } from "../lib/model.ts";
 import { type FreshState, sourceLine, statusFreshness } from "../lib/status-line.ts";
-import { startLine } from "../lib/pool-state.ts";
+import { drainText, startLine } from "../lib/pool-state.ts";
 import { POOL_STATE_TEXT } from "../lib/pool-status.ts";
 
 /** The view's props. */
@@ -100,6 +100,9 @@ function Pips({ busy, slots }: { busy: number; slots: number | null }) {
     </span>
   );
 }
+
+/** Whether `shown` already says `what` (a drain's reason in the card's reason line). */
+const said = (shown: string, what: string) => what !== "" && shown.includes(what);
 
 /** The scheduler's start line and the jobs it cannot start, when the badge's reason is its own. */
 function startTitle(pool: PoolCard, now: number): string | null {
@@ -211,6 +214,8 @@ function PoolCardView(
     }`;
   // A self-hosted card stays compact; its busy runners open on demand (the card widens).
   const expanded = github || (open && runners.length > 0);
+  // Draining (its host's drain, or its own): running jobs finish, nothing new launches.
+  const drain = drainText(pool.start);
   const Tag = github ? "div" : "li";
   return (
     <Tag
@@ -239,6 +244,7 @@ function PoolCardView(
           )
           : <span class="pool-name" title={pool.title}>{pool.title}</span>}
         <span class={`chip chip-${pool.state}`}>{POOL_STATE_TEXT[pool.state]}</span>
+        {drain ? <span class="chip chip-paused" title={drain}>draining</span> : null}
       </div>
       <div class="pool-load">
         <Pips busy={pool.busy} slots={pool.slots} />
@@ -282,6 +288,12 @@ function PoolCardView(
               {startLine(pool.start, now)}
             </div>
           )
+          : null
+      }
+      {
+        /* The drain's own reason, unless the reason shown above already says it. */
+        drain && !said(pool.reason, pool.start?.hostState?.draining?.reason ?? drain)
+          ? <div class="pool-reason pool-drain" title={drain}>{drain}</div>
           : null
       }
       {expanded
