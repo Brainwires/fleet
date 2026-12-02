@@ -1,0 +1,20 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "brainwires-fleet",
+  "description": "Marketplace for the Fleet plugin, served from a Fleet checkout: Fleet's MCP servers, guardrail hooks and skill for Claude Code.",
+  "owner": {
+    "name": "Brainwires"
+  },
+  "plugins": [
+    {
+      "name": "fleet",
+      "description": "Fleet's agent integration for Claude Code: the `fleet` and `ci` MCP servers, idle-runner hooks and the fleet-ci skill.",
+      "version": "0.1.1",
+      "author": {
+        "name": "Brainwires"
+      },
+      "category": "development",
+      "source": "./"
+    }
+  ]
+}
