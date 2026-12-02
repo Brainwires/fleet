@@ -13,7 +13,7 @@ infrastructure is built in.
      (.github/workflows/screenshots.yml, scripts/screenshots.ts) from Fleet's demo mode
      (FLEET_DEMO=1, built-in made-up data; docs/development.md#demo-mode). -->
 
-![The Fleet window: pool cards, the Running and Queued lanes, the event log](docs/images/fleet-window.png)
+![The Fleet window: pool cards and the Running and Queued lanes](docs/images/fleet-window.png)
 
 ## Download
 

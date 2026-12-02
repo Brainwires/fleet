@@ -220,6 +220,8 @@ Fleet already saw; capacity for that past is today's slot count.
 
 ## Machines and routing
 
+![The Machines screen: one card per machine with CPU, memory, swap, network and its pools](images/fleet-machines.png)
+
 With a machines service configured (`integrations.machines`: its address and the file holding its
 read token; [docs/machines.md](machines.md) has the API a service must serve), the header gets a
 **Machines** button. The screen has one card per **physical machine**, with the machine's pools
