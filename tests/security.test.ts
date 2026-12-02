@@ -387,7 +387,7 @@ const hookJob = (over: Record<string, unknown> = {}) => ({
     run_id: 777,
     name: "check",
     status: "queued",
-    labels: ["self-hosted", "denext-linux-x64"],
+    labels: ["self-hosted", "denext-linux-amd64"],
     runner_name: null,
     created_at: new Date(NOW - 60_000).toISOString(),
     started_at: null,
@@ -482,7 +482,7 @@ Deno.test("replay: the poller applies a webhook only when newer than what it hol
   });
   const started = hookJob({
     status: "in_progress",
-    runner_name: "denext-linux-x64-1-5",
+    runner_name: "denext-linux-amd64-1-5",
     started_at: new Date(NOW - 30_000).toISOString(),
   });
   assert(p.applyHook(d("a", started)));

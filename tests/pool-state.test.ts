@@ -28,11 +28,11 @@ const FILE = {
   queue_known: true,
   queue_unknown_since: null,
   pools: {
-    "mac-arm": {
+    "mac-aarch64": {
       label: "denext-macos-arm64",
       state: "blocked",
       code: "ram",
-      reason: "waiting for RAM: 12 of 16 GB in use by win-arm64 x1 (8 GB), needs 8",
+      reason: "waiting for RAM: 12 of 16 GB in use by win-aarch64 x1 (8 GB), needs 8",
       detail: "12 GB of VM RAM in use (Tart + QEMU, booting slots counted), need 8 (budget 16)",
       state_since: S - 20 * 60,
       reason_since: S - 3 * 60,
@@ -62,12 +62,12 @@ const FILE = {
       ],
       slot_states: [{ slot: 1, phase: "running", since: S - 600, job: "repo=o/r run=7 job=70" }],
     },
-    "linux-x64": {
-      label: "denext-linux-x64",
+    "linux-amd64": {
+      label: "denext-linux-amd64",
       state: "degraded",
       code: "capacity",
       reason:
-        "all 3 job containers on the Linux host are busy (3 of 3; linux-x64:1 linux-x64-2204:2)",
+        "all 3 job containers on the Linux host are busy (3 of 3; linux-amd64:1 linux-amd64-2204:2)",
       detail: null,
       state_since: S - 30,
       reason_since: S - 30,
@@ -79,7 +79,7 @@ const FILE = {
       blocked_jobs: [{ repo: "o/r", run_id: 7, job_id: 80, name: "pick runners", queued_at: null }],
       slot_states: [],
     },
-    "win-x64": {
+    "win-amd64": {
       label: "denext-windows-x64",
       state: "paused",
       code: "paused",
@@ -93,11 +93,11 @@ const FILE = {
       blocked_jobs: [],
       slot_states: [],
     },
-    "mac-x64": {
+    "mac-amd64": {
       label: "denext-macos-x64",
       state: "down",
       code: "host-unreachable",
-      reason: "host unreachable: the MacBook",
+      reason: "host unreachable: the laptop",
       state_since: S - 40 * 60,
       reason_since: S - 40 * 60,
       slots: 1,
@@ -113,7 +113,7 @@ const FILE = {
       }],
       slot_states: [],
     },
-    "win-arm64": {
+    "win-aarch64": {
       label: "denext-windows-arm64",
       state: "healthy",
       code: "running",
@@ -134,21 +134,26 @@ Deno.test("parsePoolState: every state, numbers to ms, junk dropped", () => {
   assertEquals(doc.checkedAt, (S - 5) * 1000);
   assertEquals(doc.queueKnown, true);
   assertEquals(Object.keys(doc.pools).sort(), [
-    "linux-x64",
-    "mac-arm",
-    "mac-x64",
-    "win-arm64",
-    "win-x64",
+    "linux-amd64",
+    "mac-aarch64",
+    "mac-amd64",
+    "win-aarch64",
+    "win-amd64",
   ]);
-  const m = doc.pools["mac-arm"];
+  const m = doc.pools["mac-aarch64"];
   assertEquals(m.state, "blocked");
   assertEquals(m.code, "ram");
   assertEquals(m.stateSince, (S - 20 * 60) * 1000);
   assertEquals(m.free, 1);
   assertEquals(m.blockedJobs.map((j) => j.jobId), [71, 72]);
   assertEquals(m.blockedJobs[0].queuedAt, Date.parse("2026-11-18T17:05:00Z"));
-  assertEquals(m.slotStates, [{ slot: 1, phase: "running", since: (S - 600) * 1000 }]);
-  assertEquals(doc.pools["win-x64"].detail, null);
+  assertEquals(m.slotStates, [{
+    slot: 1,
+    phase: "running",
+    since: (S - 600) * 1000,
+    job: { repo: "o/r", runId: 7, jobId: 70 },
+  }]);
+  assertEquals(doc.pools["win-amd64"].detail, null);
   for (const junk of [null, "x", [], {}, { checked_at: "1", pools: {} }, { checked_at: 1 }]) {
     assertEquals(parsePoolState(junk), null);
   }
@@ -161,47 +166,50 @@ Deno.test("currentPoolStarts: a file the scheduler stopped writing says nothing;
   assertEquals(currentPoolStarts(null, NOW), {});
   const unknown = parsePoolState({ ...FILE, queue_known: false, queue_unknown_since: S - 120 })!;
   const cur = currentPoolStarts(unknown, NOW);
-  assertEquals(cur["win-arm64"].state, "blocked");
-  assertEquals(cur["win-arm64"].code, "queue-unknown");
-  assertEquals(cur["win-arm64"].stateSince, (S - 120) * 1000);
-  assertEquals(cur["win-x64"].state, "paused", "a paused pool stays paused");
+  assertEquals(cur["win-aarch64"].state, "blocked");
+  assertEquals(cur["win-aarch64"].code, "queue-unknown");
+  assertEquals(cur["win-aarch64"].stateSince, (S - 120) * 1000);
+  assertEquals(cur["win-amd64"].state, "paused", "a paused pool stays paused");
 });
 
 Deno.test("startLine: the state, how long, the reason with its numbers, the jobs waiting; nothing for a healthy pool", () => {
   const p = parsePoolState(FILE)!.pools;
   assertEquals(
-    startLine(p["mac-arm"], NOW),
-    "blocked 20 min: waiting for RAM: 12 of 16 GB in use by win-arm64 x1 (8 GB), needs 8 (2 jobs wait)",
+    startLine(p["mac-aarch64"], NOW),
+    "blocked 20 min: waiting for RAM: 12 of 16 GB in use by win-aarch64 x1 (8 GB), needs 8 (2 jobs wait)",
   );
   assertEquals(
-    startLine(p["linux-x64"], NOW),
-    "degraded: all 3 job containers on the Linux host are busy (3 of 3; linux-x64:1 linux-x64-2204:2) (1 job waits)",
+    startLine(p["linux-amd64"], NOW),
+    "degraded: all 3 job containers on the Linux host are busy (3 of 3; linux-amd64:1 linux-amd64-2204:2) (1 job waits)",
   );
   assertEquals(
-    startLine(p["win-x64"], NOW),
+    startLine(p["win-amd64"], NOW),
     "paused 60 s: paused by someone for a base commit, 4 min left",
   );
   assertEquals(
-    startLine(p["mac-x64"], NOW),
-    "down 40 min: host unreachable: the MacBook (1 job waits)",
+    startLine(p["mac-amd64"], NOW),
+    "down 40 min: host unreachable: the laptop (1 job waits)",
   );
-  assertEquals(startLine(p["win-arm64"], NOW), "");
+  assertEquals(startLine(p["win-aarch64"], NOW), "");
   assertEquals(startLine(null, NOW), "");
 });
 
 Deno.test("longBlocked: blocked or down, a free slot, jobs waiting, long enough", () => {
   const p = parsePoolState(FILE)!.pools;
-  assertEquals(longBlocked(p, NOW, 15 * 60_000).map((b) => b.pool).sort(), ["mac-arm", "mac-x64"]);
-  assertEquals(longBlocked(p, NOW, 30 * 60_000).map((b) => b.pool), ["mac-x64"]);
+  assertEquals(longBlocked(p, NOW, 15 * 60_000).map((b) => b.pool).sort(), [
+    "mac-aarch64",
+    "mac-amd64",
+  ]);
+  assertEquals(longBlocked(p, NOW, 30 * 60_000).map((b) => b.pool), ["mac-amd64"]);
   // degraded (every slot busy) and paused never count
-  assertEquals(longBlocked(p, NOW, 0).map((b) => b.pool).sort(), ["mac-arm", "mac-x64"]);
+  assertEquals(longBlocked(p, NOW, 0).map((b) => b.pool).sort(), ["mac-aarch64", "mac-amd64"]);
 });
 
 /** A local health file whose pools are all healthy: the watchdog sees nothing wrong. */
 const LOCAL = {
   checked_at_epoch: S - 10,
   pools: Object.fromEntries(
-    ["mac-arm", "linux-x64", "win-x64", "mac-x64", "win-arm64"].map((id) => [id, {
+    ["mac-aarch64", "linux-amd64", "win-amd64", "mac-amd64", "win-aarch64"].map((id) => [id, {
       healthy: true,
       reason: "",
       label: (FILE.pools as Record<string, { label?: string }>)[id].label,
@@ -216,30 +224,30 @@ Deno.test("the merge carries each pool's start state onto its host; the card and
   const variable = parsePoolHealth(null, NOW);
   const health = mergeLocalHealth(variable, LOCAL, new Set(), NOW, starts);
   assert(health.state === "ok");
-  assertEquals(health.doc.hosts["mac-arm"].ok, true, "the watchdog calls it healthy");
+  assertEquals(health.doc.hosts["mac-aarch64"].ok, true, "the watchdog calls it healthy");
   assertEquals(
-    health.doc.hosts["mac-arm"].start?.state,
+    health.doc.hosts["mac-aarch64"].start?.state,
     "blocked",
     "the scheduler says it cannot start jobs",
   );
-  assertEquals(health.doc.hosts["win-arm64"].start?.state, "healthy");
+  assertEquals(health.doc.hosts["win-aarch64"].start?.state, "healthy");
   // without a state file nothing is attached
   const bare = mergeLocalHealth(variable, LOCAL, new Set(), NOW);
   assert(bare.state === "ok");
-  assertEquals(bare.doc.hosts["mac-arm"].start, null);
+  assertEquals(bare.doc.hosts["mac-aarch64"].start, null);
   assertEquals(withStarts(bare, {}), bare);
   const again = withStarts(bare, starts);
   assert(again.state === "ok");
-  assertEquals(again.doc.hosts["mac-x64"].start?.code, "host-unreachable");
+  assertEquals(again.doc.hosts["mac-amd64"].start?.code, "host-unreachable");
 
   const cards = poolCards([], [], health, null);
-  const card = cards.find((c) => c.id === "mac-arm")!;
+  const card = cards.find((c) => c.id === "mac-aarch64")!;
   assertEquals(card.state, "blocked", "the badge follows the scheduler (lib/pool-status.ts)");
   assertEquals(card.start?.code, "ram");
-  assertEquals(cards.find((c) => c.id === "linux-x64")!.state, "busy");
-  assertEquals(cards.find((c) => c.id === "win-x64")!.state, "paused");
+  assertEquals(cards.find((c) => c.id === "linux-amd64")!.state, "busy");
+  assertEquals(cards.find((c) => c.id === "win-amd64")!.state, "paused");
   assertEquals(
-    cards.find((c) => c.id === "mac-x64")!.state,
+    cards.find((c) => c.id === "mac-amd64")!.state,
     "unhealthy",
     "a down host is a failure",
   );
@@ -247,16 +255,16 @@ Deno.test("the merge carries each pool's start state onto its host; the card and
   assertEquals(sum.severity, "alert", "the unreachable host");
   assert(
     sum.reasons.includes(
-      "mac-arm blocked 20 min: waiting for RAM: 12 of 16 GB in use by win-arm64 x1 (8 GB), needs 8 (2 jobs wait)",
+      "mac-aarch64 blocked 20 min: waiting for RAM: 12 of 16 GB in use by win-aarch64 x1 (8 GB), needs 8 (2 jobs wait)",
     ),
     sum.reasons.join(" | "),
   );
   assert(
-    sum.reasons.includes("mac-x64 unhealthy: host unreachable: the MacBook"),
+    sum.reasons.includes("mac-amd64 unhealthy: host unreachable: the laptop"),
     sum.reasons.join(" | "),
   );
-  assert(sum.reasons.includes("win-x64 paused"));
-  assert(!sum.reasons.some((r) => r.startsWith("linux-x64")), "every slot busy is not an alert");
+  assert(sum.reasons.includes("win-amd64 paused"));
+  assert(!sum.reasons.some((r) => r.startsWith("linux-amd64")), "every slot busy is not an alert");
 });
 
 Deno.test("fleet_pool_health: state, reason, since, blocked jobs; the watchdog's word without the scheduler's", () => {
@@ -315,19 +323,19 @@ Deno.test("fleet_pool_health: state, reason, since, blocked jobs; the watchdog's
     health: { state: "ok", checked_at: null, message: "" },
     pools: [],
     hosts: [
-      host("mac-arm"),
-      host("win-arm64"),
-      host("mac-x64"),
+      host("mac-aarch64"),
+      host("win-aarch64"),
+      host("mac-amd64"),
       host("old-pool", { ok: false, reason: "ssh failed" }),
     ],
   } as unknown as AgentSnapshot;
   const r = poolHealthResult(snap, NOW, {});
   assertEquals(r.unhealthy.map((u) => `${u.pool}:${u.state}`), [
-    "mac-x64:down",
+    "mac-amd64:down",
     "old-pool:down",
-    "mac-arm:blocked",
+    "mac-aarch64:blocked",
   ]);
-  const m = r.pools.find((x) => x.pool === "mac-arm")!;
+  const m = r.pools.find((x) => x.pool === "mac-aarch64")!;
   assertEquals(m.state, "blocked");
   assertEquals(m.source, "scheduler");
   assertEquals(m.for_s, 20 * 60);
@@ -336,16 +344,19 @@ Deno.test("fleet_pool_health: state, reason, since, blocked jobs; the watchdog's
   assertEquals(m.slot_states[0].for_s, 600);
   const o = r.pools.find((x) => x.pool === "old-pool")!;
   assertEquals([o.state, o.reason, o.source], ["down", "ssh failed", "watchdog"]);
-  assertEquals(poolHealthResult(snap, NOW, { pool: "win-arm64" }).pools.map((x) => x.state), [
+  assertEquals(poolHealthResult(snap, NOW, { pool: "win-aarch64" }).pools.map((x) => x.state), [
     "healthy",
   ]);
   assertEquals(poolHealthResult(null, NOW, {}).stale, true);
   // the scheduler's file read directly wins over the snapshot, and answers without one
-  const direct = { "mac-arm": agentStart(p["linux-x64"]), "new-pool": agentStart(p["mac-x64"]) };
+  const direct = {
+    "mac-aarch64": agentStart(p["linux-amd64"]),
+    "new-pool": agentStart(p["mac-amd64"]),
+  };
   const d = poolHealthResult(snap, NOW, {}, direct);
-  assertEquals(d.pools.find((x) => x.pool === "mac-arm")!.state, "degraded");
-  assertEquals(d.pools.find((x) => x.pool === "new-pool")!.reason, "host unreachable: the MacBook");
+  assertEquals(d.pools.find((x) => x.pool === "mac-aarch64")!.state, "degraded");
+  assertEquals(d.pools.find((x) => x.pool === "new-pool")!.reason, "host unreachable: the laptop");
   const alone = poolHealthResult(null, NOW, {}, direct);
-  assertEquals(alone.pools.map((x) => x.pool).sort(), ["mac-arm", "new-pool"]);
+  assertEquals(alone.pools.map((x) => x.pool).sort(), ["mac-aarch64", "new-pool"]);
   assertEquals(alone.unhealthy[0].pool, "new-pool");
 });

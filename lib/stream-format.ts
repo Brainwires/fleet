@@ -24,6 +24,8 @@ export interface WireEvent {
   readonly user?: boolean;
   readonly backfill?: boolean;
   readonly untrusted?: boolean;
+  /** The `ci` owner whose run (or ci call) the line is about. */
+  readonly owner?: string;
 }
 
 /** One pool in a status heartbeat. */
@@ -114,7 +116,7 @@ function clock(iso: string): string {
  * The message as one line, for a terminal or an agent's monitor:
  *
  *     #812 14:02:11Z ✕ finished acme/web · CI / windows-tests: finished: failure at step "Run tests" https://…
- *     · status 14:03:00Z running=3 queued=1 severity=ok hooks=live pools: mac-arm ok 2/4 q0, …
+ *     · status 14:03:00Z running=3 queued=1 severity=ok hooks=live pools: mac-aarch64 ok 2/4 q0, …
  *
  * A fork / pull_request_target run's line says `[untrusted]` before its names: the names are
  * someone else's text (and its failed step / annotation are not in the text at all).
@@ -130,6 +132,7 @@ export function formatLine(m: WireMessage): string {
         m.untrusted ? "[untrusted]" : "",
         m.backfill ? "[while closed]" : "",
         m.user ? "[you]" : "",
+        m.owner ? `[owner ${clean(m.owner, 64)}]` : "",
       ].filter((x) => x).join(" ");
       return [
         `#${m.seq}`,

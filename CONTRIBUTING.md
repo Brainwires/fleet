@@ -23,7 +23,8 @@ denext test tests/pools.test.ts
 denext test tests/pools.test.ts --filter "name of the test"
 ```
 
-Packaging (unsigned unless credentials are set; see the README):
+Packaging (unsigned unless credentials are set; see
+[docs/development.md](docs/development.md#packaging-and-signing)):
 
 ```sh
 denext task desktop:package            # macOS: dist/Fleet.app + dist/Fleet.dmg
@@ -66,7 +67,7 @@ User documentation is the [README](README.md) and the guides in [docs/](docs/) (
 
 Launch Fleet with `FLEET_CONTROLS_DRY_RUN=1` in its environment: every control shows its dialog and
 sends nothing, so you can exercise the window without dispatching, re-running or cancelling
-anything. See "Dry-run mode" in the README.
+anything. See [Dry-run mode](docs/controls.md#dry-run-mode).
 
 ## License
 

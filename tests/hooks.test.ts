@@ -69,7 +69,7 @@ const JOB = {
     run_id: 777,
     name: "check",
     status: "queued",
-    labels: ["self-hosted", "denext-linux-x64"],
+    labels: ["self-hosted", "denext-linux-amd64"],
     runner_name: null,
     created_at: "2026-11-11T17:29:00Z",
     started_at: null,
@@ -229,14 +229,14 @@ Deno.test("hooks: deliveries feed the state and the event log; the timer follows
   await svc.applyHook(
     d("b", {
       status: "in_progress",
-      runner_name: "denext-linux-x64-1-5",
+      runner_name: "denext-linux-amd64-1-5",
       started_at: "2026-11-11T17:30:06Z",
     }),
   );
   const texts = svc.events(0).events.map((e) => `${e.job}: ${e.text}`);
   assertEquals(texts, [
-    "check: queued for linux-x64",
-    "check: started on linux-x64 on denext-linux-x64-1-5",
+    "check: queued for linux-amd64",
+    "check: started on linux-amd64 on denext-linux-amd64-1-5",
   ]);
   // A payload that isn't the expected shape changes nothing.
   await svc.applyHook({

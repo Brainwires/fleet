@@ -32,7 +32,7 @@ const BEFORE: FleetEvent = {
   job: "earlier",
   job_id: 4000,
   run_id: 500,
-  text: "queued for linux-x64",
+  text: "queued for linux-amd64",
   url: null,
 };
 
@@ -41,7 +41,7 @@ const job = (id: number, run: number, status: string, extra: Record<string, unkn
   run_id: run,
   name: `job ${id}`,
   status,
-  labels: ["self-hosted", "denext-linux-x64"],
+  labels: ["self-hosted", "denext-linux-amd64"],
   created_at: "2026-11-11T15:00:00Z",
   workflow_name: "CI",
   head_branch: "development",
@@ -150,11 +150,11 @@ Deno.test("backfill: the gap is filled at real times, marked, oldest first", asy
     const ds = await readSpoolSince(-Infinity, dir);
     const lines = backfillEvents(ds, [BEFORE], { since: BEFORE.at, now: NOW });
     assertEquals(lines.map((e) => [new Date(e.at).toISOString().slice(11, 19), e.job, e.text]), [
-      ["15:00:00", "build", "queued for linux-x64"],
-      ["15:01:00", "build", "started on linux-x64 on denext-linux-x64-1-2"],
+      ["15:00:00", "build", "queued for linux-amd64"],
+      ["15:01:00", "build", "started on linux-amd64 on denext-linux-amd64-1-2"],
       ["15:20:00", "build", 'finished: failure at step "Run tests"'],
       ["15:20:30", null, "run 600 completed: failure"],
-      ["16:00:00", "lint", "queued for linux-x64"],
+      ["16:00:00", "lint", "queued for linux-amd64"],
     ]);
     assert(lines.every((e) => e.backfill === true));
     assertEquals(lines[2].sev, "bad");
@@ -171,8 +171,8 @@ Deno.test("backfill: de-duplicated against the log; the window and the cap; canc
   const t0 = NOW - 60 * 60_000;
   const ds = [
     delivery("a", t0, job(1, 10, "queued")),
-    delivery("b", t0 + 1000, job(1, 10, "in_progress", { runner_name: "denext-linux-x64-1-1" })),
-    delivery("b2", t0 + 1500, job(1, 10, "in_progress", { runner_name: "denext-linux-x64-1-1" })),
+    delivery("b", t0 + 1000, job(1, 10, "in_progress", { runner_name: "denext-linux-amd64-1-1" })),
+    delivery("b2", t0 + 1500, job(1, 10, "in_progress", { runner_name: "denext-linux-amd64-1-1" })),
     delivery("c", t0 + 2000, job(2, 11, "completed", { conclusion: "skipped" })),
   ];
   // The log already has job 1's start (the live path logged it): only its queued line is new.

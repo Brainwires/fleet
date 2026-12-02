@@ -42,7 +42,7 @@ const job = (id: number, over: Partial<GhJob> = {}): GhJob => ({
   run_id: RUN.id,
   name: `job-${id}`,
   status: "queued",
-  labels: ["self-hosted", "denext-linux-x64"],
+  labels: ["self-hosted", "denext-linux-amd64"],
   runner_name: null,
   created_at: new Date(NOW - 60_000).toISOString(),
   started_at: null,
@@ -67,7 +67,7 @@ Deno.test("events: queued → started → finished, with the failed step and ann
   assertEquals(ev.map((e) => [e.kind, e.sev, e.text]), [[
     "queued",
     "info",
-    "queued for linux-x64",
+    "queued for linux-amd64",
   ]]);
   assertEquals(ev[0].job, "job-1");
   assertEquals(ev[0].workflow, "CI");
@@ -78,17 +78,17 @@ Deno.test("events: queued → started → finished, with the failed step and ann
     obs(NOW + 2000, [{
       jobs: [job(1, {
         status: "in_progress",
-        runner_name: "denext-linux-x64-2-17944",
+        runner_name: "denext-linux-amd64-2-17944",
         started_at: new Date(NOW + 2000).toISOString(),
       })],
     }]),
   );
-  assertEquals(ev.map((e) => e.text), ["started on linux-x64 on denext-linux-x64-2-17944"]);
-  assertEquals(ev[0].pool, "linux-x64", "job lines name their pool (the stream's pool= filter)");
+  assertEquals(ev.map((e) => e.text), ["started on linux-amd64 on denext-linux-amd64-2-17944"]);
+  assertEquals(ev[0].pool, "linux-amd64", "job lines name their pool (the stream's pool= filter)");
   const failed = job(1, {
     status: "completed",
     conclusion: "failure",
-    runner_name: "denext-linux-x64-2-17944",
+    runner_name: "denext-linux-amd64-2-17944",
     steps: [
       { name: "Set up job", status: "completed", conclusion: "success" },
       { name: "Run tests", status: "completed", conclusion: "failure" },
@@ -117,7 +117,7 @@ Deno.test("events: a burst of cancelled jobs in one run is one line; the run's o
     (_, i) =>
       job(100 + i, {
         status: "in_progress",
-        runner_name: "denext-linux-x64-1-1",
+        runner_name: "denext-linux-amd64-1-1",
         started_at: new Date(NOW).toISOString(),
       }),
   );
@@ -176,7 +176,7 @@ Deno.test("events: STALLED past 75 min and QUEUED-LONG past 25 min, once, then e
   const started = NOW - STALL_MS + 60_000; // stalls one minute from now
   const running = job(1, {
     status: "in_progress",
-    runner_name: "denext-mac-arm-1-1",
+    runner_name: "denext-mac-aarch64-1-1",
     labels: ["self-hosted", "denext-macos-arm64"],
     started_at: new Date(started).toISOString(),
   });
@@ -184,8 +184,8 @@ Deno.test("events: STALLED past 75 min and QUEUED-LONG past 25 min, once, then e
   diffObservation(t, obs(NOW, [{ jobs: [running, waiting] }]));
   let ev = diffObservation(t, obs(NOW + 2 * 60_000, [{ jobs: [running, waiting] }]));
   assertEquals(ev.map((e) => [e.kind, e.sev]), [["stalled", "warn"], ["queued-long", "warn"]]);
-  assertStringIncludes(ev[0].text, "STALLED: running 76 min on mac-arm");
-  assertStringIncludes(ev[1].text, "QUEUED-LONG: 26 min with no runner (linux-x64)");
+  assertStringIncludes(ev[0].text, "STALLED: running 76 min on mac-aarch64");
+  assertStringIncludes(ev[1].text, "QUEUED-LONG: 26 min with no runner (linux-amd64)");
   // Not again within 30 minutes…
   assertEquals(diffObservation(t, obs(NOW + 20 * 60_000, [{ jobs: [running, waiting] }])), []);
   // …then again.
@@ -193,7 +193,7 @@ Deno.test("events: STALLED past 75 min and QUEUED-LONG past 25 min, once, then e
   assertEquals(ev.map((e) => e.kind), ["stalled", "queued-long"]);
   // A queued job with a runner assigned is not QUEUED-LONG.
   const t2 = newTracker();
-  const assigned = { ...waiting, id: 3, runner_name: "denext-linux-x64-1-1" };
+  const assigned = { ...waiting, id: 3, runner_name: "denext-linux-amd64-1-1" };
   diffObservation(t2, obs(NOW, [{ jobs: [assigned] }]));
   assertEquals(diffObservation(t2, obs(NOW + 5 * 60_000, [{ jobs: [assigned] }])), []);
 });
@@ -229,17 +229,17 @@ Deno.test("events: pool health changes and new alerts", () => {
       NOW,
     );
   const t = newTracker();
-  const a1 = { at: NOW / 1000 - 600, pool: "win-x64", msg: "old alert" };
+  const a1 = { at: NOW / 1000 - 600, pool: "win-amd64", msg: "old alert" };
   assertEquals(diffObservation(t, obs(NOW, [], { health: health(true, false, [a1]) })), []);
   let ev = diffObservation(t, obs(NOW + 1000, [], { health: health(false, false, [a1]) }));
   assertEquals(ev.map((e) => [e.kind, e.sev, e.workflow, e.text]), [
-    ["pool-health", "bad", "pool win-x64", "win-x64 unhealthy: guest unreachable"],
+    ["pool-health", "bad", "pool win-amd64", "win-amd64 unhealthy: guest unreachable"],
   ]);
-  const a2 = { at: NOW / 1000, pool: "win-x64", msg: "RECOVERED: guest reachable" };
+  const a2 = { at: NOW / 1000, pool: "win-amd64", msg: "RECOVERED: guest reachable" };
   ev = diffObservation(t, obs(NOW + 2000, [], { health: health(true, true, [a1, a2]) }));
   assertEquals(ev.map((e) => [e.sev, e.text]), [
-    ["ok", "win-x64 healthy again"],
-    ["warn", "win-x64 paused"],
+    ["ok", "win-amd64 healthy again"],
+    ["warn", "win-amd64 paused"],
     ["ok", "RECOVERED: guest reachable"],
   ]);
   // Unavailable or stale health is no change.
@@ -263,9 +263,9 @@ Deno.test('events: a pool the watchdog reports as "paused by …" (not healthy) 
     t,
     obs(NOW + 1000, [], { health: health(false, "paused by pause-pool.sh (288 s left)") }),
   );
-  assertEquals(ev.map((e) => [e.sev, e.text]), [["warn", "win-x64 paused"]]);
+  assertEquals(ev.map((e) => [e.sev, e.text]), [["warn", "win-amd64 paused"]]);
   ev = diffObservation(t, obs(NOW + 2000, [], { health: health(true, "") }));
-  assertEquals(ev.map((e) => [e.sev, e.text]), [["info", "win-x64 resumed"]]);
+  assertEquals(ev.map((e) => [e.sev, e.text]), [["info", "win-amd64 resumed"]]);
 });
 
 Deno.test("events: restart restore continues the diff; stale state re-seeds without a flood", () => {
@@ -399,7 +399,7 @@ Deno.test("events: QUEUED-LONG on a full pool is logged as a capacity wait (info
         v: 1,
         checked_at: NOW / 1000,
         pools: {
-          "denext-linux-x64": { ok: true, reason: "", since: 1, slots: 3, busy, paused: false },
+          "denext-linux-amd64": { ok: true, reason: "", since: 1, slots: 3, busy, paused: false },
         },
       }),
       NOW,
@@ -413,4 +413,55 @@ Deno.test("events: QUEUED-LONG on a full pool is logged as a capacity wait (info
     assertEquals(ev.map((e) => [e.kind, e.sev]), [["queued-long", sev]]);
     assertEquals(ev[0].text.includes("capacity wait"), capacity);
   }
+});
+
+Deno.test("events: an alert that stays raised is logged once; a new reason, its RECOVERED and a later raise are logged", () => {
+  const health = (alerts: { at: number; pool: string; msg: string }[]) =>
+    parsePoolHealth(
+      JSON.stringify({ v: 1, checked_at: NOW / 1000, pools: {}, alerts }),
+      NOW,
+    );
+  const t = newTracker();
+  const at = (min: number) => NOW / 1000 + min * 60;
+  const blocked = (min: number, n: number, why = "VM limit 2 on the mac-box reached") =>
+    `pool mac-aarch64 has had ${n} queued job(s) BLOCKED for ${min} min with 1 free slot(s): ${why}`;
+  const reroute =
+    "re-route of Brainwires/denext run 44860766363: the run was cancelled but re-running its " +
+    "picker job 136713449575 failed; re-run it by hand";
+  const list: { at: number; pool: string; msg: string }[] = [];
+  const step = (min: number, ...more: { at: number; pool: string; msg: string }[]) => {
+    list.push(...more);
+    return diffObservation(t, obs(NOW + min * 60_000, [], { health: health([...list]) }))
+      .filter((e) => e.kind === "alert").map((e) => e.text);
+  };
+  assertEquals(step(0), []);
+  assertEquals(step(1, { at: at(1), pool: "mac-aarch64", msg: blocked(15, 1) }), [blocked(15, 1)]);
+  // The watchdog re-raises it on its next passes, its numbers changed: not a new problem.
+  assertEquals(step(31, { at: at(31), pool: "mac-aarch64", msg: blocked(45, 4) }), []);
+  assertEquals(step(61, { at: at(61), pool: "mac-aarch64", msg: blocked(75, 2) }), []);
+  // Another pool, and another alert on this pool: each logged once.
+  assertEquals(step(62, { at: at(62), pool: "win-amd64", msg: reroute }), [reroute]);
+  assertEquals(step(182, { at: at(182), pool: "win-amd64", msg: reroute }), []);
+  // The words changed beyond their numbers: a meaningful change, logged.
+  const ram = blocked(15, 1, "waiting for RAM: 14 of 16 GB in use");
+  assertEquals(step(190, { at: at(190), pool: "mac-aarch64", msg: ram }), [ram]);
+  // RECOVERED is logged and clears the alerts its (cut short) quote starts: here both mac-aarch64
+  // alerts share the quoted words, so both clear; win-amd64's stays raised.
+  const rec = `RECOVERED: pool mac-aarch64 starts jobs again (healthy: idle) (raised 9 min ago: ${
+    blocked(15, 1).slice(0, 60)
+  }`;
+  assertEquals(step(200, { at: at(200), pool: "mac-aarch64", msg: rec }), [rec]);
+  assertEquals(step(201, { at: at(201), pool: "mac-aarch64", msg: blocked(15, 3) }), [
+    blocked(15, 3),
+  ]);
+  const ram2 = ram.replace("14", "15");
+  assertEquals(step(202, { at: at(202), pool: "mac-aarch64", msg: ram2 }), [ram2]);
+  assertEquals(step(203, { at: at(203), pool: "win-amd64", msg: reroute }), [], "still raised");
+  // A day later a still-raised alert is logged again, once, as a reminder.
+  assertEquals(step(62 + 24 * 60, { at: at(62 + 24 * 60), pool: "win-amd64", msg: reroute }), [
+    reroute,
+  ]);
+  // The state survives a restart (it is the tracker's plain JSON).
+  const again = restoreTracker(JSON.parse(JSON.stringify(t)), NOW + (63 + 24 * 60) * 60_000);
+  assertEquals(Object.keys(again.raised ?? {}).length > 0, true);
 });

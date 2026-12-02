@@ -1,0 +1,210 @@
+# Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0.
+#
+# A pushed tag vX.Y.Z (scripts/release.ts) builds a DRAFT GitHub Release: ci.yml's checks on all
+# three OSes, the Windows .zip, the Linux .tar.gz and .deb, the Claude Code plugin archive with its
+# bundled servers, a SHA256SUMS file, and the CHANGELOG.md section for X.Y.Z as the notes. The
+# signed and notarized macOS .dmg is added by hand (scripts/release-macos.sh), and a person
+# publishes the draft (docs/releasing.md).
+#
+# GitHub-hosted runners only, like ci.yml: this repository is public, and what it publishes is
+# built on clean, ephemeral machines anyone can reproduce.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Same version as the `jsr:@denext/denext@^4.18.0` pin in deno.json (and ci.yml).
+  DENEXT_VERSION: v4.18.0
+  DENO_DIR: ${{ github.workspace }}/../deno-dir
+
+jobs:
+  meta:
+    name: version and notes
+    # runners-first: public repo; release artifacts build on GitHub-hosted runners only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: The tag matches deno.json's version
+        id: version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          declared="$(jq -r .version deno.json)"
+          if [ "$version" != "$declared" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, but deno.json's version is $declared"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Install denext
+        run: |
+          curl -fsSL https://denext.dev/install.sh | sh -s -- --no-modify-path
+          echo "$HOME/.denext/bin" >> "$GITHUB_PATH"
+      - name: The release notes (CHANGELOG.md's section)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: denext run --allow-read=CHANGELOG.md scripts/changelog.ts "$VERSION" > release-notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  check:
+    needs: meta
+    uses: ./.github/workflows/ci.yml
+    with:
+      check-only: true
+    permissions:
+      contents: read
+
+  package:
+    name: package (${{ matrix.name }})
+    needs: [meta, check]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            # runners-first: public repo; release artifacts build on GitHub-hosted runners only
+            os: windows-2025
+            command: denext task desktop:package:windows
+            artifact: dist/Fleet-x64-windows.zip
+          - name: linux-x64
+            # runners-first: public repo; release artifacts build on GitHub-hosted runners only
+            os: ubuntu-24.04
+            command: denext run -A scripts/package-linux.ts --arch x86_64
+            artifact: |
+              dist/*.tar.gz
+              dist/*.deb
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ env.DENO_DIR }}
+          key: deno-dir-${{ matrix.os }}-${{ env.DENEXT_VERSION }}-${{ hashFiles('deno.lock') }}
+          restore-keys: deno-dir-${{ matrix.os }}-${{ env.DENEXT_VERSION }}-
+      - name: Install denext
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://denext.dev/install.sh | sh -s -- --no-modify-path
+          echo "$HOME/.denext/bin" >> "$GITHUB_PATH"
+      - name: Install denext
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://denext.dev/install.ps1 | iex
+          "$HOME\.denext\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      # A release build: FLEET_INTERNAL is never set here, so only the public grants are baked.
+      - name: Package
+        run: ${{ matrix.command }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fleet-${{ matrix.name }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 7
+
+  plugin:
+    name: Claude Code plugin
+    needs: [meta, check]
+    # runners-first: public repo; release artifacts build on GitHub-hosted runners only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Install denext
+        run: |
+          curl -fsSL https://denext.dev/install.sh | sh -s -- --no-modify-path
+          echo "$HOME/.denext/bin" >> "$GITHUB_PATH"
+      - name: Bundle the MCP servers into claude-plugin/dist/
+        run: denext run -A scripts/bundle-mcp.ts
+      # The archive is laid out like the repo (the plugin's scripts import ../../lib), so it unpacks
+      # into a folder `claude plugin marketplace add` takes as is.
+      - name: The plugin archive
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          mkdir -p out
+          zip -r -q "out/fleet-plugin-$VERSION.zip" \
+            .claude-plugin claude-plugin lib mcp LICENSE-MIT LICENSE-APACHE \
+            -x '*.bak' '*.bak-*' '*/.bak-*/*'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fleet-plugin
+          path: out/fleet-plugin-*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    name: draft release
+    needs: [meta, package, plugin]
+    # runners-first: public repo; release artifacts build on GitHub-hosted runners only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      # Create the draft release and upload its assets; read this run's artifacts.
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: This run's artifacts
+        run: |
+          gh run download "$GITHUB_RUN_ID" --dir artifacts --pattern 'fleet-*'
+          gh run download "$GITHUB_RUN_ID" --dir . --name release-notes
+          mkdir release
+          find artifacts -type f -exec mv {} release/ \;
+          ls -l release
+      - name: SHA256SUMS
+        working-directory: release
+        run: |
+          sha256sum -- * > ../SHA256SUMS.new
+          # Re-run on an existing draft: keep the lines for files this run didn't build (the .dmg).
+          if gh release view "$TAG" --json isDraft >/dev/null 2>&1; then
+            gh release download "$TAG" --pattern SHA256SUMS --dir ../old || true
+            if [ -f ../old/SHA256SUMS ]; then
+              for f in *; do
+                grep -v "  $f\$" ../old/SHA256SUMS > ../old/keep || true
+                mv ../old/keep ../old/SHA256SUMS
+              done
+              cat ../old/SHA256SUMS >> ../SHA256SUMS.new
+            fi
+          fi
+          mv ../SHA256SUMS.new SHA256SUMS
+          cat SHA256SUMS
+      - name: Create or update the draft
+        run: |
+          if draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$draft" != "true" ]; then
+              echo "::error::$TAG is already published; not changing it"
+              exit 1
+            fi
+            gh release upload "$TAG" release/* --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" release/* --draft --verify-tag \
+              --title "Fleet $TAG" --notes-file release-notes.md
+          fi

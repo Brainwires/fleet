@@ -1,7 +1,7 @@
 // The webhook receiver without a window: a background service, or an end-to-end check of the public
 // endpoint and the GitHub webhook:
 //
-//   denext task hooks -- --settings "<data dir>/fleet-settings.json"
+//   denext task hooks                       (this OS's data folder: tools/dev-task.ts)
 //   deno run <grants> hooks-only.ts --spool-dir <dir> --keychain-service <s> --keychain-account <a>
 //
 // Its configuration is the `webhooks` section of a Fleet settings file (`--settings <file>`, the

@@ -14,8 +14,8 @@ does not collect any of it. It reads a **machines service** you run, over HTTP w
 characters of `A-Z a-z 0-9 _ -`); Fleet reads the file each time it connects and never copies the
 token into its settings, a log, the snapshot or `machines.json`. The section is file-only (edit
 `fleet-settings.json`); a change is picked up without a restart. A release build may connect only to
-GitHub: an internal build bakes the service's address from the build machine's local config (README,
-Permissions).
+GitHub: an internal build bakes the service's address from the build machine's local config
+([Permissions](permissions.md)).
 
 ## What the service must serve
 

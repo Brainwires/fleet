@@ -148,6 +148,59 @@ export function canonicalInputs(inputs: Record<string, string>): string {
   );
 }
 
+// ---- the fork's full gate: the flake-hunt guard ----
+
+/**
+ * A full test gate a clean flake hunt must vouch for first (the ci server's `--full-gate
+ * <owner/name>:<workflow file>`; the same rule as a release's Bash pre-tool hook, enforced here so
+ * ci_dispatch / ci_rerun can't route around it). A targeted run (`only` input) is never one.
+ */
+export interface FullGate {
+  readonly repo: string;
+  readonly workflow: string;
+}
+
+/** `--full-gate <owner/name>:<workflow file>`, or the usage error. */
+export function parseFullGate(v: string): FullGate | string {
+  const m = /^([A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}):([A-Za-z0-9._-]+\.ya?ml)$/
+    .exec(v);
+  if (!m || m[1].includes("..")) return "--full-gate must be <owner/name>:<workflow file>";
+  return { repo: m[1], workflow: m[2] };
+}
+
+/** The folder (in the runner folder) where a clean flake hunt leaves `<full sha>.ok`. */
+export const FLAKE_HUNT_DIR = "flake-hunt";
+
+/** The workflow's file name from a name, a `.github/workflows/` path, or `null`. */
+export function workflowFile(w: string | null | undefined): string | null {
+  if (!w) return null;
+  const m = /(?:^|\/)([A-Za-z0-9._-]+\.ya?ml)$/.exec(w.trim());
+  return m ? m[1] : null;
+}
+
+/** Whether a repo + workflow file is one of `gates` (the flake-hunt guard covers it). */
+export function isFullGate(
+  gates: readonly FullGate[],
+  repo: string,
+  workflow: string | null,
+): boolean {
+  const file = workflowFile(workflow);
+  return file !== null &&
+    gates.some((g) => g.repo.toLowerCase() === repo.toLowerCase() && g.workflow === file);
+}
+
+/** A dispatch's inputs make it targeted (`only` set): the gate's guard doesn't apply. */
+export function isTargeted(inputs: Record<string, string> | null | undefined): boolean {
+  return typeof inputs?.only === "string" && inputs.only.trim() !== "";
+}
+
+/** The refusal when the flake hunt hasn't passed on `sha` (`marker`: the file it would write). */
+export function flakeHuntRefusal(ref: string, sha: string, marker: string): string {
+  return `no clean flake hunt for ${ref} (${sha}): run the flake hunt on that exact commit on ` +
+    `your own machines first; it writes ${marker} when clean. CI proves, it doesn't test. A ` +
+    "targeted run (inputs.only) is allowed without it.";
+}
+
 // ---- [skip ci] ----
 
 /** The commit message markers that make GitHub skip push / pull_request workflows. */

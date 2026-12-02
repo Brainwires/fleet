@@ -38,8 +38,8 @@ const button = (root: TestElement, label: string) =>
   all(root, "button").find((b) => text(b).trim() === label);
 
 const CARD: PoolCard = {
-  id: "mac-arm",
-  title: "mac-arm",
+  id: "mac-aarch64",
+  title: "mac-aarch64",
   label: "acme-macos-arm64",
   slots: 2,
   busy: 1,
@@ -58,8 +58,8 @@ function job(id: number, over: Partial<JobRecord> = {}): JobRecord {
     repo: "acme/web",
     workflow: "CI",
     name: `build ${id}`,
-    pool: "mac-arm",
-    runner: `acme-mac-arm-1-${id}`,
+    pool: "mac-aarch64",
+    runner: `acme-mac-aarch64-1-${id}`,
     created: T0 - 20 * MIN,
     started: T0 - 15 * MIN,
     completed: T0 - 5 * MIN,
@@ -73,7 +73,7 @@ function store(): HistoryStore {
   const h = new HistoryStore();
   for (let i = 0; i < 40; i++) {
     h.sample(T0 - 40 * MIN + i * MIN, [
-      { key: "mac-arm", busy: i % 3, slots: 2, queued: i % 2, waitMs: i * 1000 },
+      { key: "mac-aarch64", busy: i % 3, slots: 2, queued: i % 2, waitMs: i * 1000 },
       { key: imageKey("ubuntu-24.04"), busy: 1, slots: null, queued: 0, waitMs: 0 },
       { key: "github", busy: 2, slots: null, queued: 0, waitMs: 0 },
     ]);
@@ -97,8 +97,8 @@ function detailOf(pool: string, h = store(), range: "1h" | "24h" = "1h") {
 Deno.test("detail: header, summary and the four charts with titles, axes and a legend", async () => {
   const screen = await render(
     <PoolDetailView
-      pool="mac-arm"
-      detail={detailOf("mac-arm")}
+      pool="mac-aarch64"
+      detail={detailOf("mac-aarch64")}
       range="1h"
       onRange={() => {}}
       onBack={() => {}}
@@ -107,7 +107,7 @@ Deno.test("detail: header, summary and the four charts with titles, axes and a l
     />,
   );
   const c = screen.container;
-  assertEquals(text(all(c, ".detail-name")[0]), "mac-arm");
+  assertEquals(text(all(c, ".detail-name")[0]), "mac-aarch64");
   assertStringIncludes(text(all(c, ".detail-facts")[0]), "1/2");
   assertStringIncludes(text(all(c, ".detail-facts")[0]), "oldest 4m 00s");
   const titles = all(c, ".chart-title").map(text);
@@ -146,8 +146,8 @@ Deno.test("detail: header, summary and the four charts with titles, axes and a l
 Deno.test("detail: an empty history shows the empty state, not blank charts", async () => {
   const screen = await render(
     <PoolDetailView
-      pool="mac-arm"
-      detail={detailOf("mac-arm", new HistoryStore())}
+      pool="mac-aarch64"
+      detail={detailOf("mac-aarch64", new HistoryStore())}
       range="24h"
       onRange={() => {}}
       onBack={() => {}}
@@ -168,8 +168,8 @@ Deno.test("detail: the range picker switches ranges; Back returns", async () => 
   const h = store();
   const view = (r: "1h" | "24h") => (
     <PoolDetailView
-      pool="mac-arm"
-      detail={detailOf("mac-arm", h, r)}
+      pool="mac-aarch64"
+      detail={detailOf("mac-aarch64", h, r)}
       range={r}
       onRange={(x) => ranges.push(x)}
       onBack={() => back++}
@@ -258,8 +258,8 @@ Deno.test("logs tab: runner logs, scheduler lines, and a job's GitHub log in the
       Promise.resolve({
         configured: true,
         logs: [{
-          file: "mac-arm-1-1794551969.log",
-          pool: "mac-arm",
+          file: "mac-aarch64-1-1794551969.log",
+          pool: "mac-aarch64",
           slot: 1,
           startedAt: T0,
           modifiedAt: T0,
@@ -273,13 +273,13 @@ Deno.test("logs tab: runner logs, scheduler lines, and a job's GitHub log in the
           jobId: 6,
           runId: 9,
           repo: "acme/web",
-          runner: "acme-mac-arm-1-1794552008",
+          runner: "acme-mac-aarch64-1-1794552008",
         }],
       }),
     poolLogLines: () =>
       Promise.resolve({
         configured: true,
-        scheduler: ["2026-11-13 00:41:35 scheduler: job done pool=mac-arm slot=1"],
+        scheduler: ["2026-11-13 00:41:35 scheduler: job done pool=mac-aarch64 slot=1"],
         alerts: [],
       }),
     runnerLog: (pool, file) => {
@@ -292,10 +292,10 @@ Deno.test("logs tab: runner logs, scheduler lines, and a job's GitHub log in the
       return Promise.resolve(VIEW);
     },
   };
-  const d = { ...detailOf("mac-arm"), runnerLogs: true };
+  const d = { ...detailOf("mac-aarch64"), runnerLogs: true };
   const screen = await render(
     <PoolDetailView
-      pool="mac-arm"
+      pool="mac-aarch64"
       detail={d}
       range="1h"
       onRange={() => {}}
@@ -309,7 +309,7 @@ Deno.test("logs tab: runner logs, scheduler lines, and a job's GitHub log in the
   await new Promise((r) => setTimeout(r, 10));
   await screen.rerender(
     <PoolDetailView
-      pool="mac-arm"
+      pool="mac-aarch64"
       detail={d}
       range="1h"
       onRange={() => {}}
@@ -324,17 +324,17 @@ Deno.test("logs tab: runner logs, scheduler lines, and a job's GitHub log in the
   const table = all(c, ".runner-logs")[0];
   assert(table, "the launcher logs table");
   for (
-    const t of ["acme-mac-arm-1-1794552008", "cross-package", "rc=0", "2m 07s", "92 GB → 91 GB"]
+    const t of ["acme-mac-aarch64-1-1794552008", "cross-package", "rc=0", "2m 07s", "92 GB → 91 GB"]
   ) {
     assertStringIncludes(text(table), t);
   }
-  assertStringIncludes(text(all(c, ".lines-box")[0]), "job done pool=mac-arm");
+  assertStringIncludes(text(all(c, ".lines-box")[0]), "job done pool=mac-aarch64");
   // A job's GitHub log opens in the viewer.
   await screen.fireEvent.click(all(c, "button").find((b) => text(b) === "View log")!);
   await new Promise((r) => setTimeout(r, 10));
   await screen.rerender(
     <PoolDetailView
-      pool="mac-arm"
+      pool="mac-aarch64"
       detail={d}
       range="1h"
       onRange={() => {}}
@@ -357,8 +357,8 @@ Deno.test("logs tab: runner logs, scheduler lines, and a job's GitHub log in the
 Deno.test("logs tab: without the integration it says so and offers GitHub logs only", async () => {
   const screen = await render(
     <PoolDetailView
-      pool="mac-arm"
-      detail={detailOf("mac-arm")}
+      pool="mac-aarch64"
+      detail={detailOf("mac-aarch64")}
       range="1h"
       onRange={() => {}}
       onBack={() => {}}
@@ -408,8 +408,8 @@ Deno.test("detail: Esc returns to the dashboard", async () => {
   let back = 0;
   const screen = await render(
     <PoolDetailView
-      pool="mac-arm"
-      detail={detailOf("mac-arm")}
+      pool="mac-aarch64"
+      detail={detailOf("mac-aarch64")}
       range="1h"
       onRange={() => {}}
       onBack={() => back++}
@@ -428,8 +428,8 @@ Deno.test("pool detail: reports its tab on mount and on a change, and reopens on
   const tabs: string[] = [];
   const screen = await render(
     <PoolDetailView
-      pool="mac-arm"
-      detail={detailOf("mac-arm")}
+      pool="mac-aarch64"
+      detail={detailOf("mac-aarch64")}
       range="1h"
       onRange={() => {}}
       onBack={() => {}}
@@ -445,8 +445,8 @@ Deno.test("pool detail: reports its tab on mount and on a change, and reopens on
   assertEquals(tabs.at(-1), "logs");
   const restored = await render(
     <PoolDetailView
-      pool="mac-arm"
-      detail={detailOf("mac-arm")}
+      pool="mac-aarch64"
+      detail={detailOf("mac-aarch64")}
       range="1h"
       onRange={() => {}}
       onBack={() => {}}

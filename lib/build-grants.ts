@@ -5,6 +5,10 @@
 
 import { APP_ID } from "./agent-files.ts";
 import { poolPaths, poolPrograms } from "./controls.ts";
+import { ALL_GH_PATHS } from "./deno-host.ts";
+import { SECURITY_BIN } from "./deno-hooks.ts";
+import { LOG_HOSTS } from "./github.ts";
+import { LSREGISTER, OPEN_BIN } from "./notifier.ts";
 import { expandHome, LOCAL_CONFIG_FILE, validateSettings } from "./settings.ts";
 
 /** The grants. */
@@ -68,4 +72,33 @@ export function internalGrants(
     );
   }
   return grantsFromConfig(raw, env("HOME") ?? null);
+}
+
+/** The `extraPermissions` a build bakes (denext.config.ts). */
+export interface DesktopGrants {
+  readonly netConnect: readonly string[];
+  readonly run: readonly string[];
+  readonly write: readonly string[];
+}
+
+/**
+ * The grants every build bakes, then the internal build's on top (none for a release build).
+ *
+ * A release (public) build connects only to GitHub's API and the hosts its job-log downloads
+ * redirect to; the webhook receiver and the stream listen on loopback, inside the loopback listen
+ * grant every desktop app has. It runs only gh, /usr/bin/security and the embedded notifier's
+ * lsregister / open, by absolute path, never a runner scheduler's programs, and writes only its
+ * data folder.
+ *
+ * TODO(runners): a runner service whose address the user gives at run time (a future
+ * `integrations.runners.url`) can't be granted here: Deno's permissions are baked into the build,
+ * not scoped at run time. Until the runtime can grant a host the user configures, such a host stays
+ * out of the release build (an internal build adds its machines service through its local config).
+ */
+export function desktopGrants(internal: BuildGrants): DesktopGrants {
+  return {
+    netConnect: ["api.github.com", ...LOG_HOSTS, ...internal.net],
+    run: [...ALL_GH_PATHS, SECURITY_BIN, LSREGISTER, OPEN_BIN, ...internal.run],
+    write: ["$APPDATA", ...internal.write],
+  };
 }

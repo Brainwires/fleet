@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "fleet",
+  "displayName": "Fleet",
+  "version": "0.1.0",
+  "description": "Fleet's agent integration for Claude Code: the read-only `fleet` MCP server (CI state from Fleet's cache, event-driven waits, pool health), the guarded `ci` MCP server (dispatch, re-run, cancel, watch), hooks that point the session at idle self-hosted runner pools, and the fleet-ci skill. Runs from a Fleet checkout; needs deno on PATH and the Fleet app running for fresh answers.",
+  "author": {
+    "name": "Brainwires"
+  },
+  "homepage": "https://github.com/Brainwires/fleet/blob/master/docs/claude-plugin.md",
+  "repository": "https://github.com/Brainwires/fleet",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["ci", "github-actions", "runners", "mcp", "hooks"]
+}

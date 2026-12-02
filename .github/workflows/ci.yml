@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [master]
   workflow_dispatch:
+  # The release workflow runs the same checks first (.github/workflows/release.yml).
+  workflow_call:
+    inputs:
+      check-only:
+        description: Run the check job only, without the unsigned package artifacts.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -59,7 +66,8 @@ jobs:
   package:
     name: package (${{ matrix.name }})
     needs: check
-    if: ${{ !cancelled() }}
+    # inputs.check-only is unset (null) on push, pull_request and workflow_dispatch.
+    if: ${{ !cancelled() && inputs.check-only != true }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     # Phase 2: installers. Windows and Linux packaging has not been exercised in CI yet, so a

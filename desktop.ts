@@ -14,7 +14,7 @@
 // Settings view. Start at login is opt-in: set only when the settings change it.
 import config from "./.deno-desktop/config.json" with { type: "json" };
 import { resolveDesktopCapabilities, runDesktop } from "denext/desktop";
-import { fleetService } from "./desktop/fleet.ts";
+import { DEMO, fleetService } from "./desktop/fleet.ts";
 import { trayIcons } from "./lib/icons.ts";
 import type { Snapshot } from "./lib/model.ts";
 import { onNotificationClick } from "./lib/deno-host.ts";
@@ -172,14 +172,17 @@ if (app.tray) {
 }
 
 // Once the token lookup is done: show the window while Fleet isn't set up (the first-run wizard) or
-// needs a token, else close the launch's hidden window (nothing stays hidden: Fleet runs in the tray
-// alone). The menu's start-at-login checkmark is the OS's state.
+// needs a token, or in demo mode (FLEET_DEMO=1: the screenshots), else close the launch's hidden
+// window (nothing stays hidden: Fleet runs in the tray alone). The menu's start-at-login checkmark
+// is the OS's state.
 let decided = false;
 const decide = async (snap: Snapshot) => {
   if (decided || snap.auth === "pending") return;
   decided = true;
   const prefs = fleet.prefs();
-  if (snap.setupComplete === false || snap.auth === "needs-token" || snap.auth === "invalid") {
+  if (
+    DEMO || snap.setupComplete === false || snap.auth === "needs-token" || snap.auth === "invalid"
+  ) {
     openWindow();
   } else if (tray) manager.closeHidden();
   if (!prefs.launched) await fleet.setPrefs({ launched: true });

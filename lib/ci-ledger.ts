@@ -1,5 +1,6 @@
-// The CI ledger: what the `ci` MCP server (mcp/ci-mcp.ts) writes beside the runner scheduler's
-// health file (the scheduler's folder), and what the Fleet app reads back. Two append-only JSONL files:
+// The CI ledger: what the `ci` MCP server (mcp/ci-mcp.ts) writes in the runner scheduler's folder
+// (beside its health file) when it is given one, else in Fleet's data folder, and what the Fleet
+// app reads back from both. Two append-only JSONL files:
 //
 // - `ci-audit.log`: one line per mutating call (dispatch, re-run, cancel), refused ones included,
 //   with the agent that made it (`owner`) and why (`purpose`). It is also the ledger every `ci`
@@ -16,7 +17,7 @@
 import { capText } from "./agent-snapshot.ts";
 import type { NewEvent } from "./events.ts";
 
-/** The audit log's name in the runner scheduler's folder. */
+/** The audit log's name in the ledger's folder (the runner scheduler's, else Fleet's data folder). */
 export const CI_AUDIT_FILE = "ci-audit.log";
 /** The watch notices' name in the same folder. */
 export const CI_NOTICES_FILE = "ci-notices.jsonl";
@@ -65,6 +66,8 @@ export interface CiAuditRecord {
   /** Cancel: why, and the run that replaces it. */
   readonly reason?: string;
   readonly superseded_by?: number | null;
+  /** A cancel sent as GitHub's force-cancel (`ci_cancel` with `force`). */
+  readonly forced?: boolean;
   readonly refused?: string;
   readonly url?: string | null;
 }
@@ -142,6 +145,7 @@ function auditOf(r: Record<string, unknown>, owner: string, repo: string): CiAud
   if (typeof r.inputs === "string") out.inputs = r.inputs.slice(0, 4000);
   if (r.deduped === true) out.deduped = true;
   if (r.superseded_by !== undefined) out.superseded_by = int(r.superseded_by);
+  if (r.forced === true) out.forced = true;
   return out as unknown as CiAuditRecord;
 }
 
@@ -248,6 +252,7 @@ function noticeEvent(r: CiNoticeRecord): NewEvent {
     text: capText(`ci[${r.owner}] watch ${r.watch_id}: run ${r.run_id} ${what}`, 300),
     url: r.url ?? null,
     run_id: r.run_id,
+    owner: capText(r.owner, 64),
   };
 }
 
@@ -266,7 +271,7 @@ function auditText(r: CiAuditRecord): string {
   if (r.op === "dispatch") return dispatchText(r, run);
   if (r.op === "rerun") return `re-ran${run} (${r.jobs ?? "failed"}; ${r.reroute ?? "no reroute"})`;
   const by = r.superseded_by ? ` (superseded by run ${r.superseded_by})` : "";
-  return `cancelled${run}: ${r.reason ?? ""}${by}`;
+  return `${r.forced ? "force-cancelled" : "cancelled"}${run}: ${r.reason ?? ""}${by}`;
 }
 
 /** A jev shadow disagreement as an event line (`jev-shadow: …`, info: it changed nothing). */
@@ -302,6 +307,7 @@ export function ciEvent(r: CiRecord): NewEvent {
     job: null,
     text: capText(`ci[${r.owner}] ${auditText(r)}`, 300),
     url: r.url ?? null,
+    owner: capText(r.owner, 64),
     ...(r.run_id ? { run_id: r.run_id } : {}),
     ...(r.ref ? { branch: capText(r.ref, 120) } : {}),
   };
@@ -421,5 +427,30 @@ export function ciLedgerReader(dirOf: () => string | null): () => Promise<CiReco
     }
     if (cur?.dir !== dir) cur = { dir, read: ciLedgerTail(dir) };
     return cur.read();
+  };
+}
+
+/**
+ * Tails over every folder `dirsOf()` names (the runner scheduler's and Fleet's data folder: a ci
+ * server writes to the first when started with `--runners-dir`, else to the second), merged in
+ * time order. A folder named twice is read once.
+ */
+export function ciLedgersReader(
+  dirsOf: () => readonly (string | null | undefined)[],
+): () => Promise<CiRecord[]> {
+  const norm = (d: string) => d.replace(/[\\/]+$/, "");
+  const readers: (() => Promise<CiRecord[]>)[] = [];
+  // Reader i follows entry i (positions stay put, so a change elsewhere restarts no tail).
+  const slot = (i: number) => () => {
+    const dirs = dirsOf();
+    const d = dirs[i];
+    if (!d) return null;
+    return dirs.slice(0, i).some((x) => x && norm(x) === norm(d)) ? null : d;
+  };
+  return async () => {
+    const n = dirsOf().length;
+    while (readers.length < n) readers.push(ciLedgerReader(slot(readers.length)));
+    const all = await Promise.all(readers.map((r) => r()));
+    return all.flat().sort((a, b) => a.at - b.at);
   };
 }

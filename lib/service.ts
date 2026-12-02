@@ -38,12 +38,14 @@ import {
 } from "./settings.ts";
 import { COARSE_KEEP_MS, type HistoryDoc, HistoryStore } from "./history.ts";
 import { backfillHistory } from "./history.ts";
+import { estimatesOf } from "./estimate.ts";
 import { backfillIntervals, jobRecord, poolSamples } from "./history-sources.ts";
 import { type PoolDetail, poolDetail } from "./pool-detail.ts";
 import type { HistoryRange } from "./history.ts";
 import { rowsOf } from "./snapshot.ts";
 import { currentPools } from "./pools.ts";
 import { ciEvent, type CiOwnership, type CiRecord, ownershipOf } from "./ci-ledger.ts";
+import { healthEvent, healthProblems, healthTransitions } from "./health-watch.ts";
 import {
   discoverToken,
   listOwnerRepos,
@@ -376,6 +378,13 @@ export function createFleetService(deps: ServiceDeps): FleetService {
       }),
     }));
 
+  /** Job and run lines of a run an agent dispatched through `ci` carry that agent (`owner`). */
+  const withOwners = <T extends { run_id?: number; owner?: string }>(events: readonly T[]): T[] =>
+    events.map((e) => {
+      const o = e.owner === undefined && e.run_id !== undefined ? ciOwners.get(e.run_id) : null;
+      return o ? { ...e, owner: o.owner } : e;
+    });
+
   /** Read the `ci` ledger: new records become events; ownership follows. */
   const readCi = async () => {
     const read = deps.readCiLedger;
@@ -516,6 +525,8 @@ export function createFleetService(deps: ServiceDeps): FleetService {
         const rec = jobRecord(repo, run, job, pool);
         if (rec && history.jobDone(rec, now())) scheduleHistorySave();
       },
+      // `history` is replaced once the file loads: read it on each lookup.
+      estimates: () => estimatesOf(history),
     });
     currentKind = tokenKind(token);
     auth = state;
@@ -568,7 +579,30 @@ export function createFleetService(deps: ServiceDeps): FleetService {
       hosts: poller?.hosts() ?? {},
       runs: poller?.knownRuns() ?? [],
       annotations: poller?.annotations ?? new Map(),
+      ciOwners,
     });
+
+  /**
+   * Log the health transitions this snapshot shows (kind `health`: a problem raised, changed or
+   * RECOVERED; lib/health-watch.ts). The first pass after a (re)seed, and every pass before the
+   * first good poll, only records. Returns whether it logged anything.
+   */
+  const recordHealth = async (a: AgentSnapshot): Promise<boolean> => {
+    if (a.poll.last_success_at === null && !a.poll.stale) return false;
+    const t = now();
+    const { next, transitions } = healthTransitions(tracker.health ?? {}, healthProblems(a, t), t);
+    const seeded = tracker.healthSeeded === true;
+    tracker.health = next;
+    tracker.healthSeeded = true;
+    if (!seeded || transitions.length === 0) {
+      if (!seeded) await saveLog();
+      return false;
+    }
+    const added = log.append(transitions.map((x) => healthEvent(x, t)));
+    await saveLog();
+    await journal(added);
+    return true;
+  };
 
   /** Re-arm the heartbeat: the file is rewritten (`written_at`) at least once a minute. */
   const beat = () => {
@@ -592,7 +626,10 @@ export function createFleetService(deps: ServiceDeps): FleetService {
       do {
         agentDirty = false;
         try {
-          await save(agentSnapshot());
+          const a = agentSnapshot();
+          // A health line logged now moves the log's seq: the file then says so.
+          const logged = await recordHealth(a).catch(() => false);
+          await save(logged ? agentSnapshot() : a);
         } catch {
           // Best effort: the next update or heartbeat writes again.
         }
@@ -607,7 +644,9 @@ export function createFleetService(deps: ServiceDeps): FleetService {
   /** Diff the poller's state into the event log (after a poll or a webhook). */
   const recordEvents = async (p: Poller) => {
     // A job line the back-fill already logged (at its real time) isn't logged again.
-    const added = log.append(dropLogged(diffObservation(tracker, p.observation()), log.after(0)));
+    const added = log.append(
+      withOwners(dropLogged(diffObservation(tracker, p.observation()), log.after(0))),
+    );
     p.consumeFinished();
     await saveLog();
     await journal(added);
@@ -728,7 +767,7 @@ export function createFleetService(deps: ServiceDeps): FleetService {
       await loadState();
       const opts = { since: logEndAt, now: now() };
       const deliveries = await deps.readSpool(backfillFrom(opts)).catch(() => []);
-      const lines = backfillEvents(deliveries, log.after(0), opts);
+      const lines = withOwners(backfillEvents(deliveries, log.after(0), opts));
       if (lines.length === 0) return 0;
       const added = log.insert(lines);
       await saveLog();

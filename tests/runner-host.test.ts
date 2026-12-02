@@ -1,6 +1,6 @@
 // Runner-host jobs (the GitHub-hosted "intel helper" that registers an ephemeral self-hosted
 // runner): never STALLED / over usual, "hosting …" text idle vs running, and jobs on a
-// gh-intel-helper- runner counted as mac-x64.
+// gh-intel-helper- runner counted as mac-amd64.
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { classifyJob, groupLanes, jobWarning } from "../lib/classify.ts";
@@ -93,9 +93,9 @@ Deno.test("runner host: hosting text idle vs running, matched by slot", () => {
   assertEquals(rows[1].hosting, "hosting gh-intel-helper-2 · running denext · CI · tests");
 });
 
-Deno.test("runner host: a job on a gh-intel-helper runner is mac-x64", () => {
-  assertEquals(poolFromRunnerName("gh-intel-helper-1-1700000000"), "mac-x64");
-  assertEquals(classifyJob(workJob(7, "gh-intel-helper-1-1700000000"))?.pool, "mac-x64");
+Deno.test("runner host: a job on a gh-intel-helper runner is mac-amd64", () => {
+  assertEquals(poolFromRunnerName("gh-intel-helper-1-1700000000"), "mac-amd64");
+  assertEquals(classifyJob(workJob(7, "gh-intel-helper-1-1700000000"))?.pool, "mac-amd64");
   assertEquals(classifyJob(workJob(7, "gh-intel-helper-1-1700000000"))?.target, "pool");
   const lanes = groupLanes(
     [{ repo: "Brainwires/denext", run: workRun }],
@@ -104,7 +104,7 @@ Deno.test("runner host: a job on a gh-intel-helper runner is mac-x64", () => {
     NOW,
   );
   const row = lanes.running[0].runs[0].jobs[0];
-  assertEquals(row.pool, "mac-x64");
+  assertEquals(row.pool, "mac-amd64");
   assertEquals(row.helper, true);
   assertStringIncludes(row.runner ?? "", "gh-intel-helper-");
 });

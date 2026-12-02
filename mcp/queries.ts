@@ -11,8 +11,12 @@ import {
   type AgentSnapshot,
   capText,
 } from "../lib/agent-snapshot.ts";
-import type { FleetEvent } from "../lib/events.ts";
+import { type FleetEvent, inProblems } from "../lib/events.ts";
 import { healthIsPaused, poolStatus } from "../lib/pool-status.ts";
+import { healthProblems } from "../lib/health-watch.ts";
+import { repoGlob, repoMatches } from "../lib/repo-glob.ts";
+
+export { repoGlob, repoMatches };
 
 /** Fleet counts as running while it wrote the snapshot this recently. */
 export const RUNNING_WITHIN_MS = 2 * 60_000;
@@ -162,11 +166,87 @@ function optStrings(a: Args, k: string): string[] | undefined {
   return v as string[];
 }
 
-/** `owner/name`, or `name` for any owner. Case-insensitive. */
-export function repoMatches(filter: string, repo: string): boolean {
-  const f = filter.toLowerCase();
-  const r = repo.toLowerCase();
-  return r === f || r.endsWith(`/${f}`);
+/** Repos to keep (`null`: any) and to leave out. */
+export interface RepoFilter {
+  readonly include: readonly string[] | null;
+  readonly exclude: readonly string[];
+}
+
+/** Whether a repo passes: one include pattern matches (when any), no exclude pattern does. */
+export function repoPasses(f: RepoFilter, repo: string): boolean {
+  if (f.include && !f.include.some((p) => repoGlob(p, repo))) return false;
+  return !f.exclude.some((p) => repoGlob(p, repo));
+}
+
+/** A string or a list of strings (each also split on commas): `undefined` when absent. */
+function optPatterns(a: Args, k: string): string[] | undefined {
+  const v = a[k];
+  if (v === undefined || v === null) return undefined;
+  const list = typeof v === "string" ? [v] : v;
+  if (
+    !Array.isArray(list) || list.length > 50 ||
+    !list.every((s) => typeof s === "string" && s.length <= 200)
+  ) {
+    throw new ArgError(`${k} must be a string or an array of strings`);
+  }
+  const out = (list as string[]).flatMap((s) => s.split(",")).map((s) => s.trim()).filter(Boolean);
+  return out.length ? out : undefined;
+}
+
+/** `repo` (patterns to keep) and `exclude_repo` (patterns to leave out). */
+export function repoFilterArgs(a: Args): RepoFilter {
+  return { include: optPatterns(a, "repo") ?? null, exclude: optPatterns(a, "exclude_repo") ?? [] };
+}
+
+/** An owner tag (the `owner` a session passed to the ci server's ci_dispatch). */
+function optOwner(a: Args): string | undefined {
+  const v = optString(a, "owner");
+  if (v !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,63}$/.test(v)) {
+    throw new ArgError("owner must be an agent id (letters, digits and ._:@/-, at most 64)");
+  }
+  return v;
+}
+
+/**
+ * `since`: an ISO time, or a duration back from now (`90s`, `30m`, `2h`, `1d`). Epoch ms, or
+ * `undefined` when absent.
+ */
+export function sinceArg(a: Args, now: number): number | undefined {
+  const v = optString(a, "since");
+  if (v === undefined) return undefined;
+  const d = /^(\d{1,6})\s*([smhd])$/.exec(v.trim());
+  if (d) return now - Number(d[1]) * { s: 1000, m: 60_000, h: 3600_000, d: 86400_000 }[d[2]]!;
+  const t = Date.parse(v);
+  if (!Number.isFinite(t)) throw new ArgError("since must be an ISO time or a duration (30m, 2h)");
+  return t;
+}
+
+/** A scheduler slot running a job (the slot files / pool-state.json), for the attribution. */
+export interface SlotRef {
+  readonly pool: string;
+  readonly slot: number;
+  /** The runner's registered name (the slot's `runner` file), when readable. */
+  readonly runner: string | null;
+}
+
+/** What the answers join from beside the snapshot. */
+export interface QueryContext {
+  /** Run id → the `ci` owner (the ledger; the snapshot's own `owner` fields count too). */
+  readonly owners?: ReadonlyMap<number, string>;
+  /** Job id → the scheduler slot running it. */
+  readonly slots?: ReadonlyMap<number, SlotRef>;
+  /** Pool → the machine it runs on (machines.json). */
+  readonly poolHosts?: ReadonlyMap<string, string>;
+}
+
+/** A run's `ci` owner: the context's (the ledger), else the snapshot's, else `null`. */
+export function ownerOfRun(
+  snap: AgentSnapshot | null,
+  ctx: QueryContext,
+  runId: number | null | undefined,
+): string | null {
+  if (runId === null || runId === undefined) return null;
+  return ctx.owners?.get(runId) ?? snap?.runs.find((r) => r.run_id === runId)?.owner ?? null;
 }
 
 /** A run or job status filter: a GitHub status, or `active` for anything not completed. */
@@ -265,6 +345,12 @@ export function statusResult(
     },
     pools,
     hosts: snap.hosts,
+    // What fleet_watch_health reports: the pool / host / fleet problems now, worst first.
+    health_problems: healthProblems(snap, now, {
+      starts,
+      stale: fresh.stale ? fresh.warning : null,
+    })
+      .map((p) => ({ key: p.key, sev: p.sev, text: p.text })),
     alerts: snap.alerts.slice(0, 5),
     watchdog,
     hooks_spool: hooksSpool,
@@ -364,6 +450,27 @@ export function poolHealthResult(
 
 // ---- fleet_runs / fleet_jobs ----
 
+/** Seconds from an ISO time to `now` (GitHub's clock), or `null`. */
+const ageS = (iso: string | null | undefined, now: number): number | null => {
+  if (!iso) return null;
+  const t = Date.parse(iso);
+  return Number.isFinite(t) ? Math.max(0, Math.round((now - t) / 1000)) : null;
+};
+
+/** GitHub's now: Fleet's clock plus GitHub's offset. */
+const githubNow = (snap: AgentSnapshot | null, now: number) =>
+  now + (typeof snap?.clock_offset_ms === "number" ? snap.clock_offset_ms : 0);
+
+/** The newest of a run's or job's times (epoch ms), for `since`. */
+function latest(...isos: (string | null | undefined)[]): number {
+  let t = -Infinity;
+  for (const iso of isos) {
+    const v = iso ? Date.parse(iso) : NaN;
+    if (Number.isFinite(v) && v > t) t = v;
+  }
+  return t;
+}
+
 /** A run with its jobs' counts. */
 function runWithCounts(run: AgentRun, jobs: readonly AgentJob[]) {
   const mine = jobs.filter((j) => j.run_id === run.run_id);
@@ -384,57 +491,229 @@ function runWithCounts(run: AgentRun, jobs: readonly AgentJob[]) {
   };
 }
 
-/** fleet_runs's answer. */
-export function runsResult(snap: AgentSnapshot | null, now: number, args: Args) {
-  const repo = optString(args, "repo");
+/** Runs: the default page size, and at most. */
+export const RUNS_DEFAULT_LIMIT = 30;
+/** Jobs: the default page size, and at most. */
+export const JOBS_DEFAULT_LIMIT = 50;
+
+/** fleet_runs's answer: compact rows unless `verbose`. */
+export function runsResult(
+  snap: AgentSnapshot | null,
+  now: number,
+  args: Args,
+  ctx: QueryContext = {},
+) {
+  const repos = repoFilterArgs(args);
   const branch = optString(args, "branch");
   const sha = optString(args, "sha");
   const status = optString(args, "status");
-  const limit = optInt(args, "limit", 1, 200) ?? 50;
+  const owner = optOwner(args);
+  const runIds = optIds(args, "run_ids");
+  const since = sinceArg(args, now);
+  const verbose = args.verbose === true;
+  const limit = optInt(args, "limit", 1, 200) ?? RUNS_DEFAULT_LIMIT;
   const fresh = freshness(snap, now);
+  const ghNow = githubNow(snap, now);
   const all = (snap?.runs ?? []).filter((r) =>
-    (!repo || repoMatches(repo, r.repo)) &&
+    repoPasses(repos, r.repo) &&
+    (!runIds || runIds.includes(r.run_id)) &&
     (!branch || r.branch === branch) &&
     (!sha || r.sha.toLowerCase().startsWith(sha.toLowerCase())) &&
-    (!status || statusMatches(status, r.status))
+    (!status || statusMatches(status, r.status)) &&
+    (!owner || ownerOfRun(snap, ctx, r.run_id) === owner) &&
+    (since === undefined || latest(r.created_at, r.started_at, r.completed_at) >= since)
   );
+  const jobs = snap?.jobs ?? [];
+  const rows = all.slice(0, limit).map((r) => {
+    const full = runWithCounts(r, jobs);
+    const own = ownerOfRun(snap, ctx, r.run_id);
+    if (verbose) return own && !full.owner ? { ...full, owner: own } : full;
+    return {
+      repo: r.repo,
+      run_id: r.run_id,
+      workflow: r.workflow,
+      branch: r.branch,
+      sha: r.sha.slice(0, 12),
+      event: r.event,
+      status: r.status,
+      conclusion: r.conclusion,
+      age_s: ageS(r.created_at, ghNow),
+      ...(own ? { owner: own } : {}),
+      ...(r.untrusted ? { untrusted: true } : {}),
+      jobs: full.jobs,
+    };
+  });
   return {
     ...fresh,
     total: all.length,
     truncated: all.length > limit,
-    runs: all.slice(0, limit).map((r) => runWithCounts(r, snap?.jobs ?? [])),
+    ...(all.length > limit
+      ? {
+        hint: `${
+          all.length - limit
+        } more: narrow with repo / branch / status / since, or raise limit`,
+      }
+      : {}),
+    runs: rows,
   };
 }
 
-/** A job for an answer: steps only for a failed job, or when asked for one run's jobs. */
-function jobOut(j: AgentJob, steps: boolean) {
-  if (steps || isFailed(j.conclusion)) return j;
-  const { steps: _omit, ...rest } = j;
+/** Runner name → the job GitHub reports running on it (the in-progress jobs' own word). */
+export function runnersTaken(jobs: readonly AgentJob[]): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const j of jobs) {
+    if (j.status === "in_progress" && j.runner_name) out.set(j.runner_name, j.job_id);
+  }
+  return out;
+}
+
+/**
+ * A job with its runner attributed. GitHub's runner name, when it has one, is the truth (the slot
+ * number is added when the scheduler's slot agrees). A job GitHub reports running with no runner
+ * yet takes the runner scheduler's slot that names it (its pool, slot and runner;
+ * `attribution: "scheduler"`), unless GitHub already has that slot's runner on another job (the
+ * scheduler names the job it launched the slot for; GitHub may give the runner another job with
+ * the same label). A self-hosted job running with no runner known anywhere keeps the pool its labels
+ * guess (`attribution: "labels"`). `host` is the machine its pool runs on.
+ */
+export function attributeJob(
+  j: AgentJob,
+  ctx: QueryContext,
+  taken: ReadonlyMap<string, number> = new Map(),
+) {
+  const slot = ctx.slots?.get(j.job_id) ?? null;
+  let pool = j.pool;
+  let runner = j.runner_name;
+  let slotNo: number | null = null;
+  let attribution: "scheduler" | "labels" | null = null;
+  if (runner) {
+    if (slot && slot.runner === runner) slotNo = slot.slot;
+  } else if (
+    j.status === "in_progress" && slot &&
+    (slot.runner === null || (taken.get(slot.runner) ?? j.job_id) === j.job_id)
+  ) {
+    attribution = "scheduler";
+    pool = slot.pool;
+    runner = slot.runner;
+    slotNo = slot.slot;
+  } else if (j.status === "in_progress" && pool && pool !== "github") {
+    attribution = "labels";
+  }
+  const host = pool && pool !== "github" ? ctx.poolHosts?.get(pool) ?? null : null;
+  return { pool, runner, host, slot: slotNo, attribution };
+}
+
+/** A job's compact row: who, where, how long. */
+function jobRow(
+  j: AgentJob,
+  ctx: QueryContext,
+  taken: ReadonlyMap<string, number>,
+  ghNow: number,
+  owner: string | null,
+) {
+  const a = attributeJob(j, ctx, taken);
+  const ages = j.status === "completed"
+    ? {
+      took_s: j.started_at && j.completed_at
+        ? Math.max(0, Math.round((Date.parse(j.completed_at) - Date.parse(j.started_at)) / 1000))
+        : null,
+      finished_ago_s: ageS(j.completed_at, ghNow),
+    }
+    : j.status === "in_progress"
+    ? {
+      running_s: ageS(j.started_at, ghNow),
+      ...(typeof j.estimate_ms === "number" && j.estimate_ms > 0
+        ? { estimate_s: Math.round(j.estimate_ms / 1000) }
+        : {}),
+    }
+    : { queued_s: ageS(j.created_at, ghNow) };
+  return {
+    repo: j.repo,
+    run_id: j.run_id,
+    job_id: j.job_id,
+    name: j.name,
+    status: j.status,
+    conclusion: j.conclusion,
+    pool: a.pool,
+    host: a.host,
+    runner: a.runner,
+    ...(a.slot !== null ? { slot: a.slot } : {}),
+    ...(a.attribution ? { attribution: a.attribution } : {}),
+    ...ages,
+    ...(isFailed(j.conclusion) ? { failed_step: j.failed_step } : {}),
+    ...(owner ? { owner } : {}),
+    ...(j.untrusted ? { untrusted: true } : {}),
+  };
+}
+
+/** A job for a verbose answer: steps only for a failed job, or when asked for one run's jobs. */
+function jobOut(
+  j: AgentJob,
+  steps: boolean,
+  ctx: QueryContext,
+  taken: ReadonlyMap<string, number>,
+) {
+  const a = attributeJob(j, ctx, taken);
+  const attributed = {
+    ...j,
+    pool: a.pool,
+    runner_name: a.runner,
+    host: a.host,
+    ...(a.slot !== null ? { slot: a.slot } : {}),
+    ...(a.attribution ? { attribution: a.attribution } : {}),
+  };
+  if (steps || isFailed(j.conclusion)) return attributed;
+  const { steps: _omit, ...rest } = attributed;
   return rest;
 }
 
-/** fleet_jobs's answer. */
-export function jobsResult(snap: AgentSnapshot | null, now: number, args: Args) {
+/** fleet_jobs's answer: compact rows unless `verbose`. */
+export function jobsResult(
+  snap: AgentSnapshot | null,
+  now: number,
+  args: Args,
+  ctx: QueryContext = {},
+) {
   const runId = optInt(args, "run_id", 1, Number.MAX_SAFE_INTEGER);
-  const repo = optString(args, "repo");
+  const runIds = optIds(args, "run_ids");
+  const repos = repoFilterArgs(args);
   const status = optString(args, "status");
   const conclusion = optString(args, "conclusion");
   const pool = optString(args, "pool");
-  const limit = optInt(args, "limit", 1, 500) ?? 100;
+  const branch = optString(args, "branch");
+  const owner = optOwner(args);
+  const since = sinceArg(args, now);
+  const verbose = args.verbose === true;
+  const limit = optInt(args, "limit", 1, 500) ?? JOBS_DEFAULT_LIMIT;
   const fresh = freshness(snap, now);
+  const ghNow = githubNow(snap, now);
+  const taken = runnersTaken(snap?.jobs ?? []);
   const all = (snap?.jobs ?? []).filter((j) =>
     (runId === undefined || j.run_id === runId) &&
-    (!repo || repoMatches(repo, j.repo)) &&
+    (!runIds || runIds.includes(j.run_id)) &&
+    repoPasses(repos, j.repo) &&
     (!status || statusMatches(status, j.status)) &&
     (!conclusion ||
       (conclusion === "failed" ? isFailed(j.conclusion) : j.conclusion === conclusion)) &&
-    (!pool || j.pool === pool)
+    (!pool || attributeJob(j, ctx, taken).pool === pool) &&
+    (!branch || j.branch === branch) &&
+    (!owner || (j.owner ?? ownerOfRun(snap, ctx, j.run_id)) === owner) &&
+    (since === undefined || latest(j.created_at, j.started_at, j.completed_at) >= since)
   );
+  const page = all.slice(0, limit);
   return {
     ...fresh,
     total: all.length,
     truncated: all.length > limit,
-    jobs: all.slice(0, limit).map((j) => jobOut(j, runId !== undefined)),
+    ...(all.length > limit
+      ? {
+        hint: `${all.length - limit} more: narrow with run_ids / repo / status / pool / since, ` +
+          "or raise limit",
+      }
+      : {}),
+    jobs: verbose
+      ? page.map((j) => jobOut(j, runId !== undefined || runIds !== undefined, ctx, taken))
+      : page.map((j) => jobRow(j, ctx, taken, ghNow, j.owner ?? ownerOfRun(snap, ctx, j.run_id))),
   };
 }
 
@@ -465,21 +744,71 @@ export function eventIds(e: FleetEvent): { run: number | null; job: number | nul
   };
 }
 
+/** Which events an answer, a wait or a stream keeps. */
+export interface EventFilter {
+  /** Kinds (`null`: any); `problems` keeps every warn / bad event besides. */
+  readonly kinds: readonly string[] | null;
+  readonly problems: boolean;
+  readonly repos: RepoFilter;
+  readonly owner: string | null;
+  readonly pool: string | null;
+}
+
+/** The event filter's arguments: `kinds`, `repo`, `exclude_repo`, `owner`, `pool`. */
+export function eventFilterArgs(a: Args): EventFilter {
+  const raw = optStrings(a, "kinds");
+  const problems = raw?.includes("problems") ?? false;
+  const kinds = raw ? raw.filter((k) => k !== "problems") : null;
+  return {
+    kinds: kinds && (kinds.length || problems) ? kinds : null,
+    problems,
+    repos: repoFilterArgs(a),
+    owner: optOwner(a) ?? null,
+    pool: optString(a, "pool") ?? null,
+  };
+}
+
+/** An event's `ci` owner: its own field, else its run's. */
+export function eventOwner(
+  e: FleetEvent,
+  snap: AgentSnapshot | null,
+  ctx: QueryContext,
+): string | null {
+  return e.owner ?? ownerOfRun(snap, ctx, eventIds(e).run);
+}
+
+/** Whether an event passes a filter. */
+export function eventPasses(
+  f: EventFilter,
+  e: FleetEvent,
+  snap: AgentSnapshot | null,
+  ctx: QueryContext,
+): boolean {
+  if (f.kinds && !(f.kinds.includes(e.kind) || (f.problems && inProblems(e)))) return false;
+  if (!f.kinds && f.problems && !inProblems(e)) return false;
+  if (!repoPasses(f.repos, e.repo)) return false;
+  if (f.pool && (e.pool ?? /^pool (\S+)$/.exec(e.workflow)?.[1] ?? null) !== f.pool) return false;
+  if (f.owner && eventOwner(e, snap, ctx) !== f.owner) return false;
+  return true;
+}
+
+/** fleet_events's default page. */
+export const EVENTS_DEFAULT_LIMIT = 50;
+
 /** fleet_events's answer: page forward from `since_seq` with `next_seq`. */
 export function eventsResult(
   snap: AgentSnapshot | null,
   events: readonly FleetEvent[],
   now: number,
   args: Args,
+  ctx: QueryContext = {},
 ) {
   const since = optInt(args, "since_seq", 0, Number.MAX_SAFE_INTEGER);
-  const kinds = optStrings(args, "kinds");
-  const repo = optString(args, "repo");
-  const limit = optInt(args, "limit", 1, 500) ?? 100;
+  const filter = eventFilterArgs(args);
+  const limit = optInt(args, "limit", 1, 500) ?? EVENTS_DEFAULT_LIMIT;
   const last = events.at(-1)?.seq ?? 0;
   const first = events[0]?.seq ?? 0;
-  const match = (e: FleetEvent) =>
-    (!kinds || kinds.includes(e.kind)) && (!repo || repoMatches(repo, e.repo));
+  const match = (e: FleetEvent) => eventPasses(filter, e, snap, ctx);
   let out: FleetEvent[];
   let next: number;
   let more = false;
@@ -516,6 +845,33 @@ export interface WaitArgs {
   readonly jobIds: readonly number[];
   readonly until: WaitUntil;
   readonly timeoutS: number;
+  /**
+   * `repo` / `exclude_repo` / `owner`: which events count for `first_event`; for `any_failure` /
+   * `completed` without ids, which active runs are waited for (resolved at the start).
+   */
+  readonly filter?: EventFilter;
+}
+
+/** Whether a wait's filter narrows anything (repo, exclude_repo or owner). */
+export function filterNarrows(f: EventFilter | undefined): boolean {
+  return !!f && (f.repos.include !== null || f.repos.exclude.length > 0 || f.owner !== null);
+}
+
+/**
+ * The active runs a wait without ids covers: those its filter keeps (repo / exclude_repo / owner),
+ * not completed. Empty when the filter narrows nothing.
+ */
+export function waitRunsFor(
+  snap: AgentSnapshot | null,
+  w: WaitArgs,
+  ctx: QueryContext = {},
+): number[] {
+  const f = w.filter;
+  if (!f || !filterNarrows(f)) return [];
+  return (snap?.runs ?? []).filter((r) =>
+    r.status !== "completed" && repoPasses(f.repos, r.repo) &&
+    (!f.owner || ownerOfRun(snap, ctx, r.run_id) === f.owner)
+  ).map((r) => r.run_id);
 }
 
 /** Check fleet_wait's arguments. */
@@ -532,13 +888,24 @@ export function waitArgs(args: Args): WaitArgs {
   if (until === "idle" && (runIds.length > 0 || jobIds.length > 0)) {
     throw new ArgError(`until "idle" watches runner pools (pools), not run_ids / job_ids`);
   }
+  const filter = {
+    kinds: null,
+    problems: false,
+    repos: repoFilterArgs(args),
+    owner: optOwner(args) ?? null,
+    pool: null,
+  };
   if (
-    until !== "first_event" && until !== "idle" && runIds.length === 0 && jobIds.length === 0
+    until !== "first_event" && until !== "idle" && runIds.length === 0 && jobIds.length === 0 &&
+    !filterNarrows(filter)
   ) {
-    throw new ArgError(`until "${until}" needs run_ids or job_ids`);
+    throw new ArgError(`until "${until}" needs run_ids, job_ids, or owner / repo to pick the runs`);
+  }
+  if (until === "idle" && filterNarrows(filter)) {
+    throw new ArgError(`until "idle" watches runner pools (pools), not repos or owners`);
   }
   const timeoutS = optInt(args, "timeout_s", 1, MAX_WAIT_S) ?? DEFAULT_WAIT_S;
-  return { runIds, jobIds, until, timeoutS };
+  return { runIds, jobIds, until, timeoutS, filter };
 }
 
 /** Why fleet_wait returned. */
@@ -568,11 +935,12 @@ export function waitTrigger(
   snap: AgentSnapshot | null,
   events: readonly FleetEvent[],
   w: WaitArgs,
+  ctx: QueryContext = {},
 ): WaitTrigger | null {
   // The idle condition needs time: mcp/fleet-mcp.ts waits on it with an IdleTracker (mcp/idle.ts).
   if (w.until === "idle") return null;
   if (w.until === "first_event") {
-    return events.some((e) => eventMatches(e, w)) ? "event" : null;
+    return events.some((e) => eventMatches(e, w, snap, ctx)) ? "event" : null;
   }
   const t = targets(snap, w);
   if (
@@ -587,7 +955,13 @@ export function waitTrigger(
   return done ? "completed" : null;
 }
 
-function eventMatches(e: FleetEvent, w: WaitArgs): boolean {
+function eventMatches(
+  e: FleetEvent,
+  w: WaitArgs,
+  snap: AgentSnapshot | null,
+  ctx: QueryContext,
+): boolean {
+  if (w.filter && filterNarrows(w.filter) && !eventPasses(w.filter, e, snap, ctx)) return false;
   if (w.runIds.length === 0 && w.jobIds.length === 0) return true;
   const ids = eventIds(e);
   return (ids.run !== null && w.runIds.includes(ids.run)) ||
@@ -603,6 +977,7 @@ export function waitResult(
   now: number,
   waitedMs: number,
   lastSeq: number,
+  ctx: QueryContext = {},
 ) {
   const t = targets(snap, w);
   const job = (j: AgentJob) => ({
@@ -616,7 +991,7 @@ export function waitResult(
       : {}),
     html_url: j.html_url,
   });
-  const matching = events.filter((e) => eventMatches(e, w));
+  const matching = events.filter((e) => eventMatches(e, w, snap, ctx));
   return {
     triggered,
     waited_s: Math.round(waitedMs / 1000),
@@ -628,6 +1003,7 @@ export function waitResult(
       .filter((j) => w.jobIds.includes(j.job_id) || j.conclusion !== "success")
       .map(job),
     jobs_succeeded: t.jobs.filter((j) => j.conclusion === "success").length,
+    ...(w.runIds.length ? { run_ids: w.runIds } : {}),
     events: matching.slice(-50).map(eventOut),
     // The cursor for fleet_events from here.
     next_seq: lastSeq,

@@ -92,6 +92,10 @@ export interface AgentRun {
   /** The run's `updated_at` once it completed (GitHub has no `completed_at` on a run). */
   readonly completed_at: string | null;
   readonly html_url: string;
+  /** The agent that dispatched or re-ran it through the `ci` server (its ledger), when one did. */
+  readonly owner?: string;
+  /** That dispatch's purpose (`pre-test`, `release-gate`, …). */
+  readonly purpose?: string;
 }
 
 /** One job. */
@@ -117,13 +121,20 @@ export interface AgentJob {
   readonly html_url: string | null;
   readonly labels: readonly string[];
   readonly runner_name: string | null;
-  /** The pool's short name (`mac-arm`), `github`, or `null` when nothing says. */
+  /** The pool's short name (`mac-aarch64`), `github`, or `null` when nothing says. */
   readonly pool: string | null;
   readonly steps: readonly AgentStep[];
   /** For a failed job: the step that failed, when the job lists its steps. */
   readonly failed_step: AgentText | null;
   /** For a failed job: the first failure annotation's first line (≤ 300), when Fleet read it. */
   readonly failure_annotation: AgentText | null;
+  /** The run's `ci` owner, when an agent dispatched or re-ran it through the `ci` server. */
+  readonly owner?: string;
+  /**
+   * A running job's estimated length (ms): the median of the same job's recent successful runs on
+   * its pool (else any pool), as the window's `/ ~2h`. Absent without enough history.
+   */
+  readonly estimate_ms?: number;
 }
 
 /** One pool card, as the window shows it. */
@@ -182,6 +193,10 @@ export interface AgentPoolStart {
     readonly slot: number;
     readonly phase: string;
     readonly since: string | null;
+    /** The job the slot runs, when the scheduler names it (absent in older files). */
+    readonly job?:
+      | { readonly repo: string; readonly run_id: number; readonly job_id: number }
+      | null;
   }[];
 }
 
@@ -256,6 +271,8 @@ export interface AgentSnapshotInput {
   readonly hosts: Readonly<Record<string, HostHealth>>;
   readonly runs: readonly KnownRun[];
   readonly annotations: ReadonlyMap<number, string>;
+  /** Run id → the agent that dispatched / re-ran it through the `ci` server (its ledger). */
+  readonly ciOwners?: ReadonlyMap<number, { readonly owner: string; readonly purpose: string }>;
 }
 
 const iso = (ms: number | null | undefined): string | null =>
@@ -281,7 +298,12 @@ export function agentStart(st: PoolStart): AgentPoolStart {
       name: capText(j.name, AGENT_NAME_MAX),
       queued_at: iso(j.queuedAt),
     })),
-    slot_states: st.slotStates.map((x) => ({ slot: x.slot, phase: x.phase, since: iso(x.since) })),
+    slot_states: st.slotStates.map((x) => ({
+      slot: x.slot,
+      phase: x.phase,
+      since: iso(x.since),
+      ...(x.job ? { job: { repo: x.job.repo, run_id: x.job.runId, job_id: x.job.jobId } } : {}),
+    })),
   };
 }
 
@@ -311,7 +333,14 @@ function provenanceOf(repo: string, run: GhRun) {
   };
 }
 
-function agentRun(repo: string, run: GhRun): AgentRun {
+/** The run's `ci` owner fields, when its ledger names one. */
+type Owners = AgentSnapshotInput["ciOwners"];
+function ownerOf(owners: Owners, runId: number) {
+  const o = owners?.get(runId);
+  return o ? { owner: name(o.owner), purpose: capText(o.purpose, 40) } : null;
+}
+
+function agentRun(repo: string, run: GhRun, owners?: Owners): AgentRun {
   const done = run.status === "completed";
   const prov = provenanceOf(repo, run);
   return {
@@ -329,6 +358,7 @@ function agentRun(repo: string, run: GhRun): AgentRun {
     started_at: run.run_started_at ?? null,
     completed_at: done ? run.updated_at ?? null : null,
     html_url: run.html_url,
+    ...ownerOf(owners, run.id),
   };
 }
 
@@ -337,6 +367,8 @@ function agentJob(
   run: GhRun,
   job: GhJob,
   annotations: ReadonlyMap<number, string>,
+  owners?: Owners,
+  estimates?: ReadonlyMap<number, number>,
 ): AgentJob {
   const failed = job.status === "completed" && FAILED.has(job.conclusion ?? "");
   const prov = provenanceOf(repo, run);
@@ -367,12 +399,28 @@ function agentJob(
     })),
     failed_step: step === null ? null : agentText(step, AGENT_NAME_MAX, prov.untrusted),
     failure_annotation: note === null ? null : agentText(note, AGENT_NOTE_MAX, prov.untrusted),
+    ...(owners?.get(job.run_id) ? { owner: name(owners.get(job.run_id)!.owner) } : {}),
+    ...(job.status === "in_progress" && estimates?.has(job.id)
+      ? { estimate_ms: Math.round(estimates.get(job.id)!) }
+      : {}),
   };
+}
+
+/** The running rows' estimates, by job id (the window's `usualMs`). */
+function runningEstimates(s: Snapshot): Map<number, number> {
+  const out = new Map<number, number>();
+  for (const g of s.running) {
+    for (const r of g.runs) {
+      for (const j of r.jobs) if (j.usualMs !== null && j.usualMs > 0) out.set(j.id, j.usualMs);
+    }
+  }
+  return out;
 }
 
 /** Build the file's content (`written_at` is `now`). */
 export function buildAgentSnapshot(input: AgentSnapshotInput): AgentSnapshot {
   const s = input.snapshot;
+  const estimates = runningEstimates(s);
   const runs = [...input.runs].sort((a, b) =>
     Date.parse(b.run.created_at) - Date.parse(a.run.created_at) || b.run.id - a.run.id
   );
@@ -439,7 +487,9 @@ export function buildAgentSnapshot(input: AgentSnapshotInput): AgentSnapshot {
     })),
     event_seq: s.eventSeq,
     clock_offset_ms: s.clockOffsetMs ?? 0,
-    runs: runs.map((r) => agentRun(r.repo, r.run)),
-    jobs: runs.flatMap((r) => r.jobs.map((j) => agentJob(r.repo, r.run, j, input.annotations))),
+    runs: runs.map((r) => agentRun(r.repo, r.run, input.ciOwners)),
+    jobs: runs.flatMap((r) =>
+      r.jobs.map((j) => agentJob(r.repo, r.run, j, input.annotations, input.ciOwners, estimates))
+    ),
   };
 }

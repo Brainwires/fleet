@@ -83,8 +83,8 @@ Deno.test("scheduler files: a change reaches the pool cards at once, with no Git
   let local: unknown = {
     checked_at_epoch: (NOW - 100_000) / 1000,
     pools: {
-      "win-x64": { healthy: false, reason: "the Windows guest unreachable", since_epoch: 1 },
-      "linux-x64": { healthy: true },
+      "win-amd64": { healthy: false, reason: "the Windows guest unreachable", since_epoch: 1 },
+      "linux-amd64": { healthy: true },
     },
   };
   const agents: AgentSnapshot[] = [];
@@ -108,7 +108,7 @@ Deno.test("scheduler files: a change reaches the pool cards at once, with no Git
   });
   await svc.start();
   await clock.settle();
-  const card = () => svc.snapshot().pools.find((p) => p.id === "win-x64");
+  const card = () => svc.snapshot().pools.find((p) => p.id === "win-amd64");
   assertEquals(card()?.state, "unhealthy");
   svc.onChange(() => changes++);
 
@@ -116,7 +116,7 @@ Deno.test("scheduler files: a change reaches the pool cards at once, with no Git
   await clock.advanceTo(NOW + 5_000);
   local = {
     checked_at_epoch: (NOW + 5_000) / 1000,
-    pools: { "win-x64": { healthy: true }, "linux-x64": { healthy: true } },
+    pools: { "win-amd64": { healthy: true }, "linux-amd64": { healthy: true } },
   };
   const requests = seen.length;
   await svc.localStateChanged();

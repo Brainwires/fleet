@@ -624,6 +624,16 @@ function StatusLine({ snapshot, now }: { snapshot: Snapshot; now: number }) {
     : "";
   return (
     <div class="status">
+      {snapshot.demo
+        ? (
+          <span
+            class="status-demo"
+            title="Built-in demo data (FLEET_DEMO=1): no GitHub token, no network; controls send nothing."
+          >
+            demo data
+          </span>
+        )
+        : null}
       {p.backoffUntil !== null
         ? (
           <span class="status-bad">

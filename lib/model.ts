@@ -16,7 +16,7 @@ export interface JobRow {
   readonly url: string | null;
   readonly lane: Lane;
   readonly target: JobTarget;
-  /** The pool's short name (`mac-arm`, an unknown pool label as is), or `github`. */
+  /** The pool's short name (`mac-aarch64`, an unknown pool label as is), or `github`. */
   readonly pool: string;
   /** The runner's name while running. */
   readonly runner: string | null;
@@ -229,6 +229,8 @@ export interface Snapshot {
    * within a second. `lastChangeAt`: when a change last reached the snapshot. Absent: not set up.
    */
   readonly watch?: { readonly on: boolean; readonly lastChangeAt: number | null };
+  /** Built-in demo data (FLEET_DEMO=1, lib/demo.ts), not GitHub's: the status line says so. */
+  readonly demo?: boolean;
 }
 
 /** The `fleet` extension's event: the snapshot changed. */

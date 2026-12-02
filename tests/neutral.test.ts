@@ -1,6 +1,8 @@
 // Fleet under settings that aren't the fixtures' org: the owners' repos (an org's and a user's),
 // pools grouped from the org's runners with no health variable read, a user owner's repos with no
-// runner request, the snapshot naming the owners, and the MCP server's optional paths. No network.
+// runner request, the snapshot naming the owners, and the MCP server's optional paths; and no file
+// of the repo names one particular setup (hosts, home folders, private repos, LAN / tailnet
+// addresses). No network.
 
 import { assert, assertEquals, assertFalse } from "@std/assert";
 import { withSettings } from "./fixture-settings.ts";
@@ -124,23 +126,99 @@ Deno.test("neutral: no owners and nothing pinned polls nothing", async () => {
   });
 });
 
-Deno.test("mcp: the spool, the health file and the logs folder are optional", () => {
+Deno.test("mcp: the spool, the health file, the logs and runners folders are optional", () => {
   assertEquals(pathsFromArgs(["--data-dir", "/d"]), {
     dataDir: "/d",
     hooksDir: null,
     healthFile: null,
     logsDir: null,
+    runnersDir: null,
   });
   assertEquals(pathsFromArgs(["--data-dir=/d", "--hooks-dir", "/h", "--health-file", "/f"]), {
     dataDir: "/d",
     hooksDir: "/h",
     healthFile: "/f",
     logsDir: null,
+    runnersDir: null,
   });
   assertEquals(pathsFromArgs(["--data-dir", "/d", "--logs-dir", "/l"]), {
     dataDir: "/d",
     hooksDir: null,
     healthFile: null,
     logsDir: "/l",
+    runnersDir: null,
   });
+});
+
+// ---- nobody's infrastructure anywhere in the repo ----
+
+/** What names one particular setup: never in a file of this public repo (this file excepted). */
+const FORBIDDEN: readonly RegExp[] = [
+  /nightness/,
+  /biscuits/i,
+  /denext-internal/i,
+  /ops\/runners/,
+  /\b192\.168\.\d{1,3}\.\d{1,3}\b/,
+  // The tailnet range, 100.64.0.0/10.
+  /\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/,
+  /\.ts\.net\b/i,
+];
+
+/** Never read: build output, caches, local-only notes, VCS internals. */
+const SKIP_DIRS = new Set([".git", "out", "dist", ".deno", ".denext", "plans", "node_modules"]);
+const SKIP_FILES = new Set(["CLAUDE.md"]);
+const SELF = "tests/neutral.test.ts";
+const isLicense = (path: string) => /(^|\/)LICENSE[^/]*$/.test(path);
+
+const ROOT = new URL("../", import.meta.url);
+
+/** The repo's files, relative: git's tracked and not-ignored ones, else a walk of the tree. */
+async function repoFiles(): Promise<string[]> {
+  try {
+    const out = await new Deno.Command("git", {
+      args: ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+      cwd: ROOT,
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (out.success) {
+      return [...new Set(new TextDecoder().decode(out.stdout).split("\0").filter(Boolean))];
+    }
+  } catch {
+    // No git here (or not allowed to run it): walk the tree instead.
+  }
+  const files: string[] = [];
+  const walk = async (rel: string) => {
+    for await (const e of Deno.readDir(new URL(rel || ".", ROOT))) {
+      const path = rel + e.name;
+      if (e.isDirectory) {
+        if (!SKIP_DIRS.has(e.name)) await walk(`${path}/`);
+      } else if (e.isFile && !SKIP_FILES.has(path)) files.push(path);
+    }
+  };
+  await walk("");
+  return files;
+}
+
+Deno.test("neutral: no file of the repo names one particular setup", async () => {
+  const files = (await repoFiles()).filter((f) =>
+    f !== SELF && !isLicense(f) && !SKIP_FILES.has(f) && !SKIP_DIRS.has(f.split("/")[0])
+  );
+  assert(files.length > 50, `only ${files.length} files found`);
+  const hits: string[] = [];
+  for (const f of files) {
+    let bytes: Uint8Array;
+    try {
+      bytes = await Deno.readFile(new URL(f, ROOT));
+    } catch {
+      continue; // deleted in the working tree, or not a file
+    }
+    if (bytes.subarray(0, 8000).includes(0)) continue; // binary
+    const text = new TextDecoder().decode(bytes);
+    for (const re of FORBIDDEN) {
+      const m = re.exec(text);
+      if (m) hits.push(`${f}: ${m[0]}`);
+    }
+  }
+  assertEquals(hits, []);
 });

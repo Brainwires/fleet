@@ -217,7 +217,11 @@ Deno.test("check and revert: the helper's own check; revert asks, then --revert 
   assertFalse(bad.ok);
 });
 
-Deno.test("token file: made 0600 with 32+ token characters, kept when valid, remade when not", async () => {
+// POSIX file modes and /bin programs: the scheduler helpers run on macOS and Linux only.
+Deno.test({
+  name: "token file: made 0600 with 32+ token characters, kept when valid, remade when not",
+  ignore: Deno.build.os === "windows",
+}, async () => {
   const dir = await Deno.makeTempDir();
   try {
     const path = `${dir}/${CONFIG_TOKEN_FILE}`;
@@ -244,7 +248,11 @@ Deno.test("token file: made 0600 with 32+ token characters, kept when valid, rem
   }
 });
 
-Deno.test("helper run: stdout as JSON apart from stderr; stdin only when given", async () => {
+// POSIX file modes and /bin programs: the scheduler helpers run on macOS and Linux only.
+Deno.test({
+  name: "helper run: stdout as JSON apart from stderr; stdin only when given",
+  ignore: Deno.build.os === "windows",
+}, async () => {
   const r = await runProgramJson("/bin/cat", [], '{"ok":true}');
   assertEquals(r.code, 0);
   assertEquals(r.json, { ok: true });

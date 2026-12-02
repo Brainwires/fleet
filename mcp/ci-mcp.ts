@@ -1,21 +1,23 @@
-// The `ci` MCP server: the one contract agents use to touch GitHub Actions (plans/fleet/
-// ci-dispatch-contract.md, phases 1 and 2). Reads come from Fleet's cache first (snapshot.json) and
+// The `ci` MCP server: the one contract agents use to touch GitHub Actions
+// (docs/ci-dispatch-contract.md). Reads come from Fleet's cache first (snapshot.json) and
 // GitHub for the rest; mutations are guarded (a dispatch only on the SHA the caller pushed, never a
 // release gate on a [skip ci] head, never a ref the runner allowlist refuses, an identical in-flight
 // dispatch answered with its run; a re-run re-runs the runner picker so routing is fresh, never a
 // protected run's passing jobs; a cancel never on a protected branch nor another agent's run without
-// superseded_by), and each is written to the audit log (`ci-audit.log` beside the scheduler's health
-// file), which Fleet turns into an event and shows on the run's card.
+// superseded_by), and each is written to the audit log (`ci-audit.log` in the runner scheduler's
+// folder with `--runners-dir`, else in Fleet's data folder), which Fleet turns into an event and
+// shows on the run's card. Dispatch, re-run and cancel work without a scheduler; its extras (slot
+// files, the allowlist, tunables, a shared budget, flake-hunt markers) apply when given.
 //
 // Nothing blocks: every tool answers within 60 s, except ci_wait (at most 300 s, then
 // `still_running`). ci_watch returns a watch id at once; its outcome (the first failure, or
 // completion) arrives as an MCP `notifications/message` (logger `ci`) and as a Fleet event
 // (`ci-notices.jsonl`), which fleet-stream delivers to the owner's monitor.
 //
-//   deno run --no-config --no-prompt --allow-read=<data dir>,<runners dir>,<allowlist>,<tunables>,<gh> \
+//   deno run --no-config --no-prompt --allow-read=<data dir>[,<runners dir>,<allowlist>,<tunables>],<gh> \
 //     --allow-write=<the four ledger files> --allow-net=api.github.com,<log hosts> --allow-run=<gh> \
 //     --allow-env=GH_TOKEN,GITHUB_TOKEN mcp/ci-mcp.ts --data-dir <data dir> \
-//     --runners-dir <runners dir> [--allowlist <file>] [--tunables <file>] \
+//     [--runners-dir <runners dir>] [--allowlist <file>] [--tunables <file>] \
 //     [--shared-budget <name>:<pool,pool>:<KEY|N>]
 //
 // (`deno run --no-config mcp/ci-mcp.ts <the same flags> --print-command` prints that line, with every
@@ -30,13 +32,15 @@ import {
   rpcRequest,
   serveLines,
 } from "./stdio.ts";
-import { APP_ID } from "../lib/agent-files.ts";
 import { LOG_HOSTS } from "../lib/github.ts";
-import { ArgError, optInt, optStr, ownerArg } from "./ci-guards.ts";
+import { fleetDataDir, grantedEnv } from "../lib/data-dir.ts";
+import { GH_PATHS } from "../lib/deno-host.ts";
+import { ArgError, type FullGate, optInt, optStr, ownerArg, parseFullGate } from "./ci-guards.ts";
 import { ciGitHub, GitHubError } from "./ci-github.ts";
 import { CI_AUDIT_FILE, CI_NOTICES_FILE } from "../lib/ci-ledger.ts";
 import {
   type CiDeps,
+  ciLedgerDirOf,
   type CiPaths,
   CiTools,
   fileDeps,
@@ -78,8 +82,10 @@ export const TOOLS = [
       "One workflow run now (live from GitHub): status, conclusion, protected branch or not, its " +
       "owner and purpose when dispatched through ci_dispatch, job counts, and every job with its " +
       "runner, pool, queue wait, duration, picker flag, and for a failed job the failed step and " +
-      "its check-run annotations (failures first, ≤ 5) — usually enough without the log. " +
-      UNTRUSTED_NOTE,
+      "its check-run annotations (failures first, ≤ 5) — usually enough without the log. USE IT " +
+      "once per question about one run (it calls GitHub); for lists use fleet_runs / fleet_jobs " +
+      "(Fleet's cache), and to wait use ci_watch / ci_wait / fleet_wait — never call it in a " +
+      "loop. " + UNTRUSTED_NOTE,
     inputSchema: {
       type: "object",
       properties: { run_id: { type: "integer" }, repo: repoProp },
@@ -96,7 +102,9 @@ export const TOOLS = [
       "(default 40, ≤ 200), numbered. A job that did not succeed also gets `failed_tests`: the " +
       "failed test names its log shows (cargo / Deno test, TAP, FAIL lines; ≤ 100), so the names " +
       "need no grep. GitHub serves a job's log only once the job completes: " +
-      "before that the answer says `available: false` and when it will be. " + UNTRUSTED_NOTE,
+      "before that the answer says `available: false` and when it will be. USE IT after a " +
+      "failure (ci_status / fleet_jobs name the failed job); use grep rather than a large tail. " +
+      "Never `gh run view --log` instead. " + UNTRUSTED_NOTE,
     inputSchema: {
       type: "object",
       properties: {
@@ -119,7 +127,8 @@ export const TOOLS = [
       "pool health, slots, busy, free, queued and the oldest queue wait; GitHub-hosted families " +
       "(macos / ubuntu / windows) with running / queued counts and `saturated` (a job queued ≥ 3 " +
       "min: GitHub's concurrency cap); a machine's shared VM budget when configured; the " +
-      "scheduler's health. Check `stale` first.",
+      "scheduler's health. Check `stale` first. USE IT before dispatching to pick a moment or a " +
+      "pool; to be told when capacity frees up, use fleet_watch_idle, not a loop on this.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
@@ -131,7 +140,9 @@ export const TOOLS = [
       "(notifications/message, logger `ci`) and as a Fleet event addressed to `owner` (text " +
       "`ci[<owner>] watch <id>: …`, kind `action`, on the event stream / fleet_events). Watches " +
       `live in this server process, at most ${MAX_WATCHES}, for expires_in_s (default 6 h, ≤ 24 h). ` +
-      "Use ci_wait with the watch id for a bounded check.",
+      "Use ci_wait with the watch id for a bounded check. USE IT right after ci_dispatch / " +
+      "ci_rerun (their answer's `next` says how). Never write a watch loop, a sleep loop or " +
+      "`gh run watch` instead; a session that ends drops its watches.",
     inputSchema: {
       type: "object",
       properties: {
@@ -152,7 +163,8 @@ export const TOOLS = [
       `Wait for runs (or a watch) at most timeout_s (default ${DEFAULT_WAIT_S}, ≤ ${MAX_WAIT_S}): ` +
       "returns `triggered: failure | completed` with the runs' state, or `still_running` when the " +
       "time is up — then do other work, or prefer ci_watch. The only ci tool that may take over " +
-      "60 s.",
+      "60 s. Don't call it back to back to wait for hours: ci_watch (or fleet_wait, up to 30 " +
+      "min per call) is for that.",
     inputSchema: {
       type: "object",
       properties: {
@@ -173,9 +185,14 @@ export const TOOLS = [
       "the runner scheduler's allowlist would refuse the ref on any pool — the " +
       "answer names the prefixes accepted (unlisted_ref_ok: true only for a workflow that can't " +
       "reach the narrow pools); refused for purpose `release-gate` when the head commit carries " +
-      "[skip ci]. An identical dispatch (repo, workflow, ref, SHA, inputs) still in flight is " +
-      "answered with its run id (`deduped: true`) instead of a new run. Records owner and purpose " +
-      "(audit log, a Fleet event, the run's card). Returns the run id.",
+      "[skip ci]; a full test gate (the server's --full-gate list) is refused unless a clean " +
+      "flake hunt passed on that exact commit (a targeted run, inputs.only, is allowed). An " +
+      "identical dispatch (repo, workflow, ref, SHA, inputs) still in flight is answered with its " +
+      "run id (`deduped: true`) instead of a new run. Records owner and purpose (audit log, a " +
+      "Fleet event, the run's card). Returns `run_id` / `run_ids` (GitHub names the run, else it " +
+      "is found by SHA within a bounded wait) and `next`: watch it with ci_watch at once. ALWAYS " +
+      "dispatch through this, never `gh workflow run`; pass the same `owner` everywhere so " +
+      "fleet_events / fleet-stream `--owner` show only your work.",
     inputSchema: {
       type: "object",
       properties: {
@@ -201,7 +218,8 @@ export const TOOLS = [
       "every job that needs it with routing computed afresh (a job stranded on a saturated GitHub " +
       "family can move to our pools); the answer counts the passing jobs that re-run. On a " +
       "protected branch passing jobs are never re-run: reroute is skipped and a passing job id is " +
-      "refused. Audited like every mutation.",
+      "refused. A full-gate run (see ci_dispatch) re-runs only on a commit the flake hunt passed. " +
+      "Audited like every mutation. Use it, never `gh run rerun`; then ci_watch the run.",
     inputSchema: {
       type: "object",
       properties: {
@@ -232,7 +250,8 @@ export const TOOLS = [
       "Cancel a run, guarded: refused on a protected branch (the repo's default branch and " +
       "Fleet's protected-branch rules), and refused for a run another agent dispatched unless " +
       "`superseded_by` names the run that replaces it. `reason` is required and logged (audit log " +
-      "and a Fleet event).",
+      "and a Fleet event). Never cancel a default-branch run (it is refused); never `gh run " +
+      "cancel` around this.",
     inputSchema: {
       type: "object",
       properties: {
@@ -240,6 +259,13 @@ export const TOOLS = [
         repo: repoProp,
         reason: { type: "string" },
         superseded_by: { type: "integer" },
+        force: {
+          type: "boolean",
+          description:
+            "GitHub's force-cancel, for a run whose jobs kept running after a cancel (jobs " +
+            "under an always() condition). Refused unless a plain ci_cancel of this run went " +
+            "through first.",
+        },
         owner: ownerProp,
       },
       required: ["run_id", "reason", "owner"],
@@ -612,9 +638,20 @@ function serveStdio(tools: CiTools, options: CiServerOptions = {}): Promise<void
   return serveLines({ handle: server.handle, close: server.close });
 }
 
-const USAGE = "usage: ci-mcp.ts --data-dir <Fleet data dir> --runners-dir <runner scheduler dir> " +
+const USAGE =
+  "usage: ci-mcp.ts [--data-dir <Fleet data dir>] [--runners-dir <runner scheduler dir>] " +
   "[--allowlist <allowlist.json>] [--tunables <file>] [--shared-budget <name>:<pool,pool>:<KEY|N>] " +
-  "[--print-command]";
+  "[--full-gate <owner/name>:<workflow file>]... [--print-command]";
+
+/** Every value of a repeatable flag. */
+function flags(args: readonly string[], name: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === name && args[i + 1] !== undefined) out.push(args[++i]);
+    else if (args[i].startsWith(`${name}=`)) out.push(args[i].slice(name.length + 1));
+  }
+  return out;
+}
 
 /** A flag's value (`--flag v` or `--flag=v`). */
 function flag(args: readonly string[], name: string): string | undefined {
@@ -638,52 +675,66 @@ export function parseSharedBudget(v: string | undefined): SharedBudget | null | 
 }
 
 /**
- * The paths from the arguments (`--data-dir` defaults to macOS's data folder when HOME is
- * granted). Without `--runners-dir` the reads work and every mutation is refused (no audit log).
+ * The paths from the arguments (`--data-dir` defaults to this OS's Fleet data folder, from the
+ * environment variables already granted). Without `--runners-dir` every tool works: the ledger
+ * lives in the data folder and the scheduler's extras are left out.
  */
 export function ciPathsFromArgs(args: readonly string[]): CiPaths | string {
-  let home: string | undefined;
-  if (Deno.permissions.querySync({ name: "env", variable: "HOME" }).state === "granted") {
-    home = Deno.env.get("HOME");
-  }
-  const dataDir = flag(args, "--data-dir") ??
-    (home ? `${home}/Library/Application Support/${APP_ID}` : undefined);
+  const dataDir = flag(args, "--data-dir") ?? fleetDataDir(Deno.build.os, grantedEnv);
   if (!dataDir) return USAGE;
   const shared = parseSharedBudget(flag(args, "--shared-budget"));
   if (typeof shared === "string") return shared;
+  const fullGates: FullGate[] = [];
+  for (const v of flags(args, "--full-gate")) {
+    const g = parseFullGate(v);
+    if (typeof g === "string") return `${g}\n${USAGE}`;
+    fullGates.push(g);
+  }
   return {
     dataDir,
     runnersDir: flag(args, "--runners-dir") ?? null,
     allowlist: flag(args, "--allowlist") ?? null,
     tunables: flag(args, "--tunables") ?? null,
     shared,
+    fullGates,
   };
 }
 
-/** The gh paths `gh auth token` may run from (read for the stat, run for the token). */
-const GH_BINS = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"];
+/**
+ * The gh paths `gh auth token` may run from on `os` (read for the stat, run for the token): the
+ * same per-OS list the token lookup tries (lib/deno-host.ts).
+ */
+export function ghBins(os: string = Deno.build.os): readonly string[] {
+  return GH_PATHS[os] ?? [];
+}
 
 /**
  * The least-privilege command that runs this server for `paths`, for an MCP client's config:
- * reads only its files, writes only the ledger files, talks only to GitHub's API and log hosts,
- * runs only gh.
+ * reads only its files, writes only the ledger files (in the runner scheduler's folder, else in
+ * the data folder), talks only to GitHub's API and log hosts, runs only gh.
  */
-export function serverCommand(paths: CiPaths, script: string): string[] {
-  const r = paths.runnersDir?.replace(/\/$/, "");
-  const reads = [paths.dataDir, r, paths.allowlist, paths.tunables, ...GH_BINS]
+export function serverCommand(
+  paths: CiPaths,
+  script: string,
+  os: string = Deno.build.os,
+): string[] {
+  const r = paths.runnersDir?.replace(/[\\/]+$/, "");
+  const gh = ghBins(os);
+  const reads = [paths.dataDir, r, paths.allowlist, paths.tunables, ...gh]
     .filter((x): x is string => !!x);
-  const writes = r
-    ? [CI_AUDIT_FILE, CI_NOTICES_FILE].flatMap((f) => [`${r}/${f}`, `${r}/${f}.1`])
-    : [];
+  const ledger = ciLedgerDirOf(paths);
+  const sep = ledger.endsWith("/") || ledger.endsWith("\\") ? "" : "/";
+  const writes = [CI_AUDIT_FILE, CI_NOTICES_FILE]
+    .flatMap((f) => [`${ledger}${sep}${f}`, `${ledger}${sep}${f}.1`]);
   const out = [
     "deno",
     "run",
     "--no-config",
     "--no-prompt",
     `--allow-read=${reads.join(",")}`,
-    ...(writes.length ? [`--allow-write=${writes.join(",")}`] : []),
+    `--allow-write=${writes.join(",")}`,
     `--allow-net=${NET_HOSTS.join(",")}`,
-    `--allow-run=${GH_BINS.join(",")}`,
+    ...(gh.length ? [`--allow-run=${gh.join(",")}`] : []),
     "--allow-env=GH_TOKEN,GITHUB_TOKEN",
     script,
     "--data-dir",
@@ -698,6 +749,7 @@ export function serverCommand(paths: CiPaths, script: string): string[] {
       `${paths.shared.name}:${paths.shared.pools.join(",")}:${paths.shared.max}`,
     );
   }
+  for (const g of paths.fullGates ?? []) out.push("--full-gate", `${g.repo}:${g.workflow}`);
   return out;
 }
 

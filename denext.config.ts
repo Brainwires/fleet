@@ -1,9 +1,5 @@
 import type { DenextConfig } from "denext/server";
-import { ALL_GH_PATHS } from "./lib/deno-host.ts";
-import { SECURITY_BIN } from "./lib/deno-hooks.ts";
-import { LOG_HOSTS } from "./lib/github.ts";
-import { internalGrants } from "./lib/build-grants.ts";
-import { LSREGISTER, OPEN_BIN } from "./lib/notifier.ts";
+import { desktopGrants, internalGrants } from "./lib/build-grants.ts";
 import { INITIAL_MENU } from "./lib/tray-driver.ts";
 
 // Fleet: GitHub Actions jobs and self-hosted runner pools, live. One window plus a tray icon. The
@@ -15,7 +11,7 @@ import { INITIAL_MENU } from "./lib/tray-driver.ts";
 // (`fleet-local-config.json`, or $FLEET_LOCAL_CONFIG) calls for: the runner scheduler's pool
 // commands and a webhook spool outside the data folder (lib/build-grants.ts). It refuses to build
 // without that config, so an internal build never silently ships without its controls.
-const INTERNAL = internalGrants();
+const GRANTS = desktopGrants(internalGrants());
 
 export default {
   desktop: {
@@ -79,16 +75,17 @@ export default {
       // URL fetched without the token; the pool detail's "View log"). The webhook receiver listens
       // on loopback, inside the loopback listen grant every desktop app has.
       // An internal build adds the machines service's address (its local config's).
-      netConnect: ["api.github.com", ...LOG_HOSTS, ...INTERNAL.net],
+      // lib/build-grants.ts desktopGrants holds the lists, so a test checks what a release build bakes.
+      netConnect: [...GRANTS.netConnect],
       // `gh auth token`, a webhook secret from the macOS login keychain, and for the embedded Fleet
       // Notifier (lib/notifier.ts) LaunchServices' lsregister and `open` (its permission instance),
       // by absolute path only; an internal build adds the runner scheduler's pool commands.
-      run: [...ALL_GH_PATHS, SECURITY_BIN, LSREGISTER, OPEN_BIN, ...INTERNAL.run],
+      run: [...GRANTS.run],
       // The settings, state, event log and webhook spool: the app's own data folder only
       // ($DENO_DESKTOP_DATA on the pinned runtime). No GitHub token is ever written there (the
       // runner settings' caller token, runner-config.token, is: mode 0600, only for the scheduler's
       // configuration helper). An internal build adds a spool folder its local config puts outside it.
-      write: ["$APPDATA", ...INTERNAL.write],
+      write: [...GRANTS.write],
     },
   },
 } satisfies DenextConfig;

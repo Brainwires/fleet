@@ -44,13 +44,13 @@ const job = (over: Partial<GhJob>): GhJob => ({
 // ---- pools and classification ----
 
 Deno.test("pools: labels and runner names map to the short pool names", () => {
-  assertEquals(poolFromLabels(["self-hosted", "denext-macos-arm64"]), "mac-arm");
-  assertEquals(poolFromLabels(["self-hosted", "denext-windows-x64"]), "win-x64");
+  assertEquals(poolFromLabels(["self-hosted", "denext-macos-arm64"]), "mac-aarch64");
+  assertEquals(poolFromLabels(["self-hosted", "denext-windows-x64"]), "win-amd64");
   assertEquals(poolFromLabels(["ubuntu-latest"]), null);
   assertEquals(poolFromLabels(["self-hosted", "denext-new-pool"]), "denext-new-pool");
-  assertEquals(poolFromRunnerName("denext-linux-x64-2204-1-17944"), "linux-x64-2204");
-  assertEquals(poolFromRunnerName("denext-linux-x64-docker-1-17944"), "linux-x64-docker");
-  assertEquals(poolFromRunnerName("denext-linux-x64-3-17944"), "linux-x64");
+  assertEquals(poolFromRunnerName("denext-linux-amd64-2204-1-17944"), "linux-amd64-2204");
+  assertEquals(poolFromRunnerName("denext-linux-amd64-docker-1-17944"), "linux-amd64-docker");
+  assertEquals(poolFromRunnerName("denext-linux-amd64-3-17944"), "linux-amd64");
   assertEquals(poolFromRunnerName("GitHub Actions 1000057773"), null);
 });
 
@@ -58,10 +58,10 @@ Deno.test("classify: the four kinds, and completed jobs drop out", () => {
   assertEquals(
     classifyJob(job({
       status: "in_progress",
-      labels: ["self-hosted", "denext-linux-x64-docker"],
-      runner_name: "denext-linux-x64-docker-1-1",
+      labels: ["self-hosted", "denext-linux-amd64-docker"],
+      runner_name: "denext-linux-amd64-docker-1-1",
     })),
-    { lane: "running", target: "pool", pool: "linux-x64-docker" },
+    { lane: "running", target: "pool", pool: "linux-amd64-docker" },
   );
   assertEquals(
     classifyJob(
@@ -71,7 +71,7 @@ Deno.test("classify: the four kinds, and completed jobs drop out", () => {
   );
   assertEquals(
     classifyJob(job({ status: "queued", labels: ["self-hosted", "denext-macos-x64"] })),
-    { lane: "queued", target: "pool", pool: "mac-x64" },
+    { lane: "queued", target: "pool", pool: "mac-amd64" },
   );
   assertEquals(
     classifyJob(job({ status: "waiting", labels: ["self-hosted"] })),
@@ -84,17 +84,17 @@ Deno.test("classify: the four kinds, and completed jobs drop out", () => {
   assertEquals(classifyJob(job({ status: "completed", conclusion: "success" })), null);
   // A runner name of ours wins over a missing label (a job picked by runner group).
   assertEquals(
-    classifyJob(job({ status: "in_progress", labels: [], runner_name: "denext-mac-arm-2-17" })),
-    { lane: "running", target: "pool", pool: "mac-arm" },
+    classifyJob(job({ status: "in_progress", labels: [], runner_name: "denext-mac-aarch64-2-17" })),
+    { lane: "running", target: "pool", pool: "mac-aarch64" },
   );
 });
 
 Deno.test("classify: the recorded CI run's jobs", () => {
   const jobs = fixture<GhJobList>("denext-ci-jobs.json").jobs;
   const by = Object.fromEntries(jobs.map((j) => [j.name, classifyJob(j)]));
-  assertEquals(by["coverage"], { lane: "running", target: "pool", pool: "linux-x64-docker" });
-  assertEquals(by["windows-tests"], { lane: "running", target: "pool", pool: "win-x64" });
-  assertEquals(by["next-compat"], { lane: "queued", target: "pool", pool: "linux-x64" });
+  assertEquals(by["coverage"], { lane: "running", target: "pool", pool: "linux-amd64-docker" });
+  assertEquals(by["windows-tests"], { lane: "running", target: "pool", pool: "win-amd64" });
+  assertEquals(by["next-compat"], { lane: "queued", target: "pool", pool: "linux-amd64" });
   assertEquals(by["macos-tests"], null);
 });
 
@@ -216,7 +216,7 @@ Deno.test("health: a good variable parses; pools by label, alerts newest first, 
     "the Windows guest on host-b unreachable",
   );
   assertEquals(h.doc.pools["denext-macos-x64"].paused, true);
-  assertEquals(h.doc.alerts[0].pool, "win-x64");
+  assertEquals(h.doc.alerts[0].pool, "win-amd64");
   assertEquals(h.doc.checkedAt, 1794418000 * 1000);
 });
 
@@ -344,13 +344,13 @@ Deno.test("poller: one round builds the snapshot from the fixtures", async () =>
   const s = p.snapshot();
   assertEquals(s.summary.running, 2);
   assertEquals(s.summary.queued, 3);
-  // win-x64 is unhealthy in the health fixture: the tray goes red.
+  // win-amd64 is unhealthy in the health fixture: the tray goes red.
   assertEquals(s.summary.severity, "alert");
-  assert(s.summary.reasons.some((x) => x.startsWith("win-x64 unhealthy")));
-  const win = s.pools.find((x) => x.id === "win-x64")!;
+  assert(s.summary.reasons.some((x) => x.startsWith("win-amd64 unhealthy")));
+  const win = s.pools.find((x) => x.id === "win-amd64")!;
   assertEquals([win.state, win.busy, win.slots], ["unhealthy", 1, 1]);
-  assertEquals(s.pools.find((x) => x.id === "mac-x64")!.state, "paused");
-  const linux = s.pools.find((x) => x.id === "linux-x64")!;
+  assertEquals(s.pools.find((x) => x.id === "mac-amd64")!.state, "paused");
+  const linux = s.pools.find((x) => x.id === "linux-amd64")!;
   assertEquals([linux.queued, linux.slots], [3, 3]);
   assertEquals(linux.oldestQueuedSince, Date.parse("2026-11-11T16:42:54Z"));
   assertEquals(s.pools.at(-1)!.id, "github");
@@ -390,7 +390,7 @@ Deno.test("poller: the second round is all 304s, and a finished run gets one las
       conclusion: "success",
       started_at: j.started_at ?? "2026-11-11T17:31:00Z",
       completed_at: "2026-11-11T17:40:00Z",
-      runner_name: j.runner_name ?? "denext-linux-x64-1-9",
+      runner_name: j.runner_name ?? "denext-linux-amd64-1-9",
     }
   );
   routes["/repos/Brainwires/denext/actions/runs?status=in_progress&per_page=100"] = {
@@ -425,7 +425,7 @@ Deno.test("poller: a missing health variable and refused runners endpoint degrad
   assertEquals(s.health.message, "pool health unavailable");
   assert(s.pools.filter((x) => x.id !== "github").every((x) => x.state === "unknown"));
   // Busy falls back to our running jobs.
-  assertEquals(s.pools.find((x) => x.id === "win-x64")!.busy, 1);
+  assertEquals(s.pools.find((x) => x.id === "win-amd64")!.busy, 1);
   // The refused runners endpoint isn't asked again next round.
   t += 15_000;
   const n = seen.filter((x) => x.url.includes("/runners")).length;
@@ -484,8 +484,8 @@ Deno.test("notifications: pool unhealthy, queued over 15 min, default-branch fai
   const startedAt = NOW - 5 * 60_000;
   const first = pendingNotifications(p.snapshot(), seen, startedAt);
   const titles = first.map((n) => n.title);
-  assert(titles.includes("Pool win-x64 is unhealthy"));
-  // linux-x64 has every slot busy in the fixture: its long waits are capacity waits, no notice.
+  assert(titles.includes("Pool win-amd64 is unhealthy"));
+  // linux-amd64 has every slot busy in the fixture: its long waits are capacity waits, no notice.
   assertEquals(titles.filter((t) => t === "Job queued over 15 min").length, 0);
   assert(titles.includes("denext development: job failed"));
   // macos-tests failed at 16:49, before Fleet started: no notice.
@@ -504,7 +504,7 @@ Deno.test("notifications: many late jobs at once become one notice; stale health
     url: null,
     lane: "queued" as const,
     target: "pool" as const,
-    pool: "mac-arm",
+    pool: "mac-aarch64",
     runner: null,
     since: NOW - 20 * 60_000,
     usualMs: null,
@@ -513,8 +513,8 @@ Deno.test("notifications: many late jobs at once become one notice; stale health
     ...emptySnap(),
     health: { state: "stale", checkedAt: NOW - 3600_000, message: "" },
     pools: [{
-      id: "win-x64",
-      title: "win-x64",
+      id: "win-amd64",
+      title: "win-amd64",
       label: "denext-windows-x64",
       slots: 1,
       busy: 0,
@@ -761,8 +761,8 @@ Deno.test("cleanToken: trims and rejects junk", () => {
 // ---- capacity waits: a long queue on a full pool is not a fault ----
 
 const card = (over: Partial<PoolCard>): PoolCard => ({
-  id: "mac-x64",
-  title: "mac-x64",
+  id: "mac-amd64",
+  title: "mac-amd64",
   label: "denext-macos-x64",
   slots: 1,
   busy: 1,
@@ -782,7 +782,7 @@ function capacityCase(pool: PoolCard) {
     url: null,
     lane: "queued" as const,
     target: "pool" as const,
-    pool: "mac-x64",
+    pool: "mac-amd64",
     runner: null,
     since: NOW - 48 * 60_000,
     usualMs: null,
@@ -836,10 +836,10 @@ function sharedHostCase(busyA: number, busyB: number) {
     slots: 3,
     ...(host ? { host } : {}),
   });
-  setPools([mk("linux-x64", "host-a"), mk("linux-arm", "host-a"), mk("mac")]);
+  setPools([mk("linux-amd64", "host-a"), mk("linux-arm", "host-a"), mk("mac")]);
   try {
     const cards = poolCards([], [], { state: "unavailable", message: "" } as never, null);
-    const a = cards.find((c) => c.id === "linux-x64")!;
+    const a = cards.find((c) => c.id === "linux-amd64")!;
     const b = cards.find((c) => c.id === "linux-arm")!;
     return {
       a: { ...a, state: "ok" as const, busy: busyA, queued: 1 },

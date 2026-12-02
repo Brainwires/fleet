@@ -10,9 +10,9 @@
       "html_url": "https://github.com/Brainwires/denext/actions/runs/43059933092/job/130663329872",
       "labels": [
         "self-hosted",
-        "denext-linux-x64-docker"
+        "denext-linux-amd64-docker"
       ],
-      "runner_name": "denext-linux-x64-docker-1-1794415456",
+      "runner_name": "denext-linux-amd64-docker-1-1794415456",
       "runner_group_name": "denext-macos",
       "created_at": "2026-11-11T16:42:53Z",
       "started_at": "2026-11-11T16:44:21Z",
@@ -29,9 +29,9 @@
       "html_url": "https://github.com/Brainwires/denext/actions/runs/43059933092/job/130663330409",
       "labels": [
         "self-hosted",
-        "denext-linux-x64"
+        "denext-linux-amd64"
       ],
-      "runner_name": "denext-linux-x64-1-1794415916",
+      "runner_name": "denext-linux-amd64-1-1794415916",
       "runner_group_name": "denext-macos",
       "created_at": "2026-11-11T16:42:54Z",
       "started_at": "2026-11-11T16:52:01Z",
@@ -66,9 +66,9 @@
       "html_url": "https://github.com/Brainwires/denext/actions/runs/43059933092/job/130663330440",
       "labels": [
         "self-hosted",
-        "denext-linux-x64"
+        "denext-linux-amd64"
       ],
-      "runner_name": "denext-linux-x64-2-1794416880",
+      "runner_name": "denext-linux-amd64-2-1794416880",
       "runner_group_name": "denext-macos",
       "created_at": "2026-11-11T16:42:54Z",
       "started_at": "2026-11-11T17:08:07Z",
@@ -85,9 +85,9 @@
       "html_url": "https://github.com/Brainwires/denext/actions/runs/43059933092/job/130663330446",
       "labels": [
         "self-hosted",
-        "denext-linux-x64"
+        "denext-linux-amd64"
       ],
-      "runner_name": "denext-linux-x64-2-1794416658",
+      "runner_name": "denext-linux-amd64-2-1794416658",
       "runner_group_name": "denext-macos",
       "created_at": "2026-11-11T16:42:54Z",
       "started_at": "2026-11-11T17:04:25Z",
@@ -104,9 +104,9 @@
       "html_url": "https://github.com/Brainwires/denext/actions/runs/43059933092/job/130663330580",
       "labels": [
         "self-hosted",
-        "denext-linux-x64"
+        "denext-linux-amd64"
       ],
-      "runner_name": "denext-linux-x64-2-1794417642",
+      "runner_name": "denext-linux-amd64-2-1794417642",
       "runner_group_name": "denext-macos",
       "created_at": "2026-11-11T16:42:54Z",
       "started_at": "2026-11-11T17:20:49Z",
@@ -123,7 +123,7 @@
       "html_url": "https://github.com/Brainwires/denext/actions/runs/43059933092/job/130663330628",
       "labels": [
         "self-hosted",
-        "denext-linux-x64"
+        "denext-linux-amd64"
       ],
       "runner_name": null,
       "runner_group_name": null,
@@ -142,7 +142,7 @@
       "html_url": "https://github.com/Brainwires/denext/actions/runs/43059933092/job/130663330660",
       "labels": [
         "self-hosted",
-        "denext-linux-x64"
+        "denext-linux-amd64"
       ],
       "runner_name": null,
       "runner_group_name": null,
@@ -163,7 +163,7 @@
         "self-hosted",
         "denext-macos-arm64"
       ],
-      "runner_name": "denext-mac-arm-2-1794415653",
+      "runner_name": "denext-mac-aarch64-2-1794415653",
       "runner_group_name": "denext-macos",
       "created_at": "2026-11-11T16:42:54Z",
       "started_at": "2026-11-11T16:47:42Z",
@@ -180,7 +180,7 @@
       "html_url": "https://github.com/Brainwires/denext/actions/runs/43059933092/job/130663330829",
       "labels": [
         "self-hosted",
-        "denext-linux-x64"
+        "denext-linux-amd64"
       ],
       "runner_name": null,
       "runner_group_name": null,
@@ -219,7 +219,7 @@
         "self-hosted",
         "denext-windows-x64"
       ],
-      "runner_name": "denext-win-x64-1-1794417763",
+      "runner_name": "denext-win-amd64-1-1794417763",
       "runner_group_name": "denext-macos",
       "created_at": "2026-11-11T17:21:06Z",
       "started_at": "2026-11-11T17:23:10Z",

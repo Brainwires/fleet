@@ -24,7 +24,7 @@ import {
   saveState,
   saveZoom,
 } from "../lib/deno-host.ts";
-import { createZoomStore, ZOOM_EVENT, type ZoomStore } from "../lib/zoom.ts";
+import { createZoomStore, ZOOM_DEFAULT, ZOOM_EVENT, type ZoomStore } from "../lib/zoom.ts";
 import { CHANGED_EVENT, type Snapshot } from "../lib/model.ts";
 import type { FleetEvent } from "../lib/events.ts";
 import { createStream, type FleetStream, replayFrom, statusMessage } from "../lib/stream.ts";
@@ -34,7 +34,7 @@ import {
   type StreamListener,
   writeStreamState,
 } from "../lib/deno-stream.ts";
-import { createFleetService, type FleetService } from "../lib/service.ts";
+import { createFleetService, type FleetService, type ServiceDeps } from "../lib/service.ts";
 import {
   type ControlDeps,
   listWorkflows,
@@ -42,7 +42,7 @@ import {
   runPoolControl,
 } from "../lib/control-runner.ts";
 import { home, localHealthReader, localPoolPaths, runProgram } from "../lib/deno-pools.ts";
-import { ciLedgerDir, ciLedgerReader } from "../lib/ci-ledger.ts";
+import { ciLedgerDir, ciLedgersReader } from "../lib/ci-ledger.ts";
 import {
   ensureConfigToken,
   localConfigHelper,
@@ -85,6 +85,7 @@ import type { PoolPaths } from "../lib/controls.ts";
 import { asRange } from "../lib/pool-detail.ts";
 import { createJobLogs, type JobLogs } from "../lib/logs.ts";
 import { launcherForJob, listLauncherLogs, poolLogLines, runnerLogView } from "../lib/deno-logs.ts";
+import { demoFixture, demoMachinesStream, demoServiceDeps, launchMode } from "../lib/demo.ts";
 
 let service: FleetService | undefined;
 let jobLogs: JobLogs | undefined;
@@ -95,14 +96,22 @@ let zoom: ZoomStore | undefined;
 let machines: MachinesStream | undefined;
 /** The pool commands the settings configure here (the runner scheduler integration), or `null`. */
 const pools = (): PoolPaths | null => localPoolPaths(settings().integrations.runnerScheduler);
-/** Test builds: controls show their dialogs and send nothing (set in the environment at launch). */
-const DRY_RUN = (() => {
+/**
+ * How this launch runs, from the environment at launch (lib/demo.ts): FLEET_CONTROLS_DRY_RUN=1
+ * (test builds: controls show their dialogs and send nothing), FLEET_DEMO=1 (built-in demo data:
+ * no token, no network, nothing written to the data folder, controls dry-run;
+ * FLEET_DEMO_SCREEN=machines opens the Machines screen).
+ */
+const MODE = launchMode((name) => {
   try {
-    return Deno.env.get("FLEET_CONTROLS_DRY_RUN") === "1";
+    return Deno.env.get(name);
   } catch {
-    return false;
+    return undefined;
   }
-})();
+});
+const DRY_RUN = MODE.dryRun;
+/** Demo mode (desktop.ts shows the window at launch in it). */
+export const DEMO = MODE.demo;
 const waiting: ((s: FleetService) => void)[] = [];
 
 /** Start the service once the extension's host (secure store, data folder) is known. */
@@ -110,9 +119,10 @@ function start(host: DesktopExtensionHost): void {
   if (service) return;
   extHost = host;
   const dir = host.appSupportDir;
+  // Demo mode keeps the zoom in memory: nothing goes to the data folder.
   zoom = createZoomStore({
-    load: () => loadZoom(dir),
-    save: (pct) => saveZoom(dir, pct),
+    load: () => (MODE.writesDataDir ? loadZoom(dir) : Promise.resolve(ZOOM_DEFAULT)),
+    save: (pct) => (MODE.writesDataDir ? saveZoom(dir, pct) : Promise.resolve()),
     onChange: (pct) => {
       try {
         host.emit(ZOOM_EVENT, { zoom: pct });
@@ -121,10 +131,37 @@ function start(host: DesktopExtensionHost): void {
       }
     },
   });
+  // Demo mode: the built-in fixture behind the same service (lib/demo.ts), for this launch's clock.
+  const demo = MODE.demo ? demoFixture(Date.now()) : null;
   // The embedded Fleet Notifier, registered with LaunchServices once per build (a ditto install
   // doesn't), then asked for its notification permission (the prompt shows at Fleet's launch).
-  void registerNotifierHelper(dir);
-  service = createFleetService({
+  if (MODE.interactiveSetup) void registerNotifierHelper(dir);
+  service = createFleetService(demo ? demoServiceDeps(demo) : hostDeps(host, dir));
+  jobLogs = createJobLogs({ github: () => service?.github() ?? null });
+  service.onChange(() => {
+    try {
+      host.emit(CHANGED_EVENT, null);
+    } catch {
+      // No page subscribed yet: events are replayed, nothing to do.
+    }
+  });
+  for (const fn of waiting.splice(0)) fn(service);
+  service.start().catch((err) => console.error("fleet: start failed:", errName(err)));
+  // Demo mode: no webhooks, event stream, scheduler files or machines service (the fixture's).
+  if (demo) machines = demoMachinesStream(demo);
+  else startLive(service, host, dir);
+  host.onAppQuit(async () => {
+    machines?.stop();
+    clearTimeout(machinesPending);
+    stopSpool?.();
+    stateWatch?.stop();
+    await Promise.all([receiver?.stop(), service?.flushHistory(), streamListener?.stop()]);
+  });
+}
+
+/** The service's machine access: the token lookup, the data folder, notifications, the scheduler. */
+function hostDeps(host: DesktopExtensionHost, dir: string): ServiceDeps {
+  return {
     ghToken: () => ghToken(),
     secrets: host.secureStore,
     notify: (n) => postNotification(n),
@@ -161,36 +198,37 @@ function start(host: DesktopExtensionHost): void {
     loadHistory: () => loadHistory(dir),
     saveHistory: (doc) => saveHistory(dir, doc),
     readJournal: () => readJournal(dir),
-    // The `ci` MCP server's ledger beside the scheduler's health file: events and run owners.
-    readCiLedger: ciLedgerReader(() =>
-      ciLedgerDir(settings().integrations.runnerScheduler?.localHealthFile, home())
-    ),
-  });
-  jobLogs = createJobLogs({ github: () => service?.github() ?? null });
-  service.onChange(() => {
-    try {
-      host.emit(CHANGED_EVENT, null);
-    } catch {
-      // No page subscribed yet: events are replayed, nothing to do.
-    }
-  });
-  for (const fn of waiting.splice(0)) fn(service);
-  service.start().catch((err) => console.error("fleet: start failed:", errName(err)));
+    // The `ci` MCP server's ledger: beside the scheduler's health file, or in the data folder
+    // (a ci server started without the scheduler's folder): events and run owners.
+    readCiLedger: ciLedgersReader(() => [
+      ciLedgerDir(settings().integrations.runnerScheduler?.localHealthFile, home()),
+      dir,
+    ]),
+  };
+}
+
+/** The machines stream's pending write of the agents' file (cleared on quit). */
+let machinesPending: ReturnType<typeof setTimeout> | undefined;
+
+/**
+ * What a normal launch runs beside the service: webhooks, the event stream, the scheduler's state
+ * files and the machines stream.
+ */
+function startLive(service: FleetService, host: DesktopExtensionHost, dir: string): void {
   // Webhooks follow the startup settings (a change applies at the next launch).
-  void service.settingsReady().then(() => startHooks(service!, dir), () => {});
+  void service.settingsReady().then(() => startHooks(service, dir), () => {});
   // The loopback event stream follows the startup settings too.
-  void service.settingsReady().then(() => startStream(service!, dir), () => {});
+  void service.settingsReady().then(() => startStream(service, dir), () => {});
   // The runner scheduler's state files, watched: the pool cards follow each of its ticks within a
   // second (no poll, no GitHub request). Re-armed when the settings change its paths.
   void service.settingsReady().then(() => {
-    startStateWatch(service!);
-    service!.onSettings(() => startStateWatch(service!));
+    startStateWatch(service);
+    service.onSettings(() => startStateWatch(service));
   }, () => {});
   // Machines (hardware telemetry per machine): the stream follows the settings as they are now, so
   // setting the integration up needs no restart. The page is told of each change; agents read
   // `machines.json`, rewritten at most every 10 s.
   let machinesSaved = 0;
-  let machinesPending: ReturnType<typeof setTimeout> | undefined;
   const saveMachines = (view: MachinesView) => {
     machinesSaved = Date.now();
     void saveAgentMachines(dir, agentMachines(view, Date.now())).catch(() => {});
@@ -229,13 +267,6 @@ function start(host: DesktopExtensionHost): void {
       if (wait <= 0) saveMachines(view);
       else machinesPending = setTimeout(() => saveMachines(machines!.view()), wait);
     },
-  });
-  host.onAppQuit(async () => {
-    machines?.stop();
-    clearTimeout(machinesPending);
-    stopSpool?.();
-    stateWatch?.stop();
-    await Promise.all([receiver?.stop(), service?.flushHistory(), streamListener?.stop()]);
   });
 }
 
@@ -396,6 +427,11 @@ function svc(): FleetService {
   return service;
 }
 
+/** The page's snapshot: the service's, marked in demo mode (the status line says so). */
+function pageSnapshot(s: FleetService): Snapshot {
+  return MODE.demo ? { ...s.snapshot(), demo: true } : s.snapshot();
+}
+
 /** The controls' machine access: the token's client, the OS dialog, the event log, pool scripts. */
 function controlDeps(): ControlDeps {
   const s = svc();
@@ -495,7 +531,7 @@ export default defineDesktopExtension({
         const s = svc();
         const v = obj(raw).visible;
         if (typeof v === "boolean") s.visibility(v);
-        return s.snapshot();
+        return pageSnapshot(s);
       },
     },
     /** The event log after `after` (the page keeps its own copy and asks for what's new). */
@@ -515,7 +551,7 @@ export default defineDesktopExtension({
       timeoutMs: 120_000,
       handler: async () => {
         await svc().refresh();
-        return svc().snapshot();
+        return pageSnapshot(svc());
       },
     },
     /** A pasted token: checked against GitHub, then kept in the extension's own secure store. */
@@ -533,7 +569,9 @@ export default defineDesktopExtension({
           watchdog: !!p?.watchdog,
           config: localConfigHelper(settings().integrations.runnerScheduler) !== null,
           routing: localRoutingHelper(settings().integrations.runnerScheduler) !== null,
-          machines: (settings().integrations.machines ?? null) !== null,
+          machines: MODE.demo || (settings().integrations.machines ?? null) !== null,
+          // Demo mode's first screen (FLEET_DEMO_SCREEN), for the screenshots.
+          ...(MODE.demo && MODE.screen !== "main" ? { screen: MODE.screen } : {}),
         };
       },
     },

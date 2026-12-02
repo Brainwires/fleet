@@ -21,7 +21,7 @@ export interface PoolHealth {
 export interface HostHealth extends PoolHealth {
   /** The runs-on label (`null` when the source doesn't say). */
   readonly label: string | null;
-  /** The runner-name prefix (`acme-win-x64-b-`), `null` when the source doesn't say. */
+  /** The runner-name prefix (`acme-win-amd64-b-`), `null` when the source doesn't say. */
   readonly runnerPrefix: string | null;
   /** Whether the pool can START jobs and why not (the scheduler's pool-state file); absent without one. */
   readonly start?: PoolStart | null;
@@ -42,7 +42,7 @@ export interface PoolHealthDoc {
   readonly checkedAt: number;
   /** By runs-on label. */
   readonly pools: Readonly<Record<string, PoolHealth>>;
-  /** By pool name (`win-x64-pc`), in the watchdog's order; empty from an older watchdog. */
+  /** By pool name (`win-amd64-pc`), in the watchdog's order; empty from an older watchdog. */
   readonly hosts: Readonly<Record<string, HostHealth>>;
   readonly alerts: readonly HealthAlert[];
 }

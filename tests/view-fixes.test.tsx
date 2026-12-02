@@ -87,7 +87,7 @@ const ev = (seq: number): FleetEvent => ({
   repo: "Brainwires/denext",
   workflow: "CI",
   job: `job ${seq}`,
-  text: "queued for linux-x64",
+  text: "queued for linux-amd64",
   url: null,
 });
 

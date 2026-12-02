@@ -238,8 +238,8 @@ const PREFS = { poolUnhealthy: true, queuedLong: true, protectedFailure: true };
 
 Deno.test("notify: with the watchdog notifying, a self-hosted pool's long wait is its alert alone", () => {
   const snap = snapWith([
-    row(1, "pool", "mac-arm"),
-    row(2, "pool", "linux-x64"),
+    row(1, "pool", "mac-aarch64"),
+    row(2, "pool", "linux-amd64"),
     row(3, "github", "github"),
   ]);
   const seen = new Map<string, number>();
@@ -251,7 +251,7 @@ Deno.test("notify: with the watchdog notifying, a self-hosted pool's long wait i
 });
 
 Deno.test("notify: without the watchdog notifying, Fleet posts every long wait as before", () => {
-  const snap = snapWith([row(1, "pool", "mac-arm"), row(3, "github", "github")]);
+  const snap = snapWith([row(1, "pool", "mac-aarch64"), row(3, "github", "github")]);
   assertEquals(
     pendingNotifications(snap, new Map(), NOW, PREFS).map((n) => n.key),
     ["queued:1", "queued:3"],
@@ -415,11 +415,11 @@ Deno.test({
         "--body",
         "B",
         "--id",
-        "stuck:mac-arm",
+        "stuck:mac-aarch64",
         "--dry-run",
       ]);
       assertEquals(ok.code, 0, ok.stderr);
-      assertEquals(JSON.parse(ok.stdout), { title: "T", body: "B", id: "stuck:mac-arm" });
+      assertEquals(JSON.parse(ok.stdout), { title: "T", body: "B", id: "stuck:mac-aarch64" });
       // Bad arguments exit 4 before anything is posted.
       for (
         const bad of [["--title", "T"], ["--title", "T", "--body", "B", "--bogus"], [

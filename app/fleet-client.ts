@@ -43,6 +43,8 @@ export interface FleetClient {
       config?: boolean;
       routing?: boolean;
       machines?: boolean;
+      /** Demo mode's first screen (FLEET_DEMO_SCREEN=machines). */
+      screen?: "machines";
     }
   >;
   /** Machines: each machine's newest reading, its pools and jobs, and the sparklines' trails. */

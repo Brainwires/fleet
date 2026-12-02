@@ -553,28 +553,33 @@ Deno.test("receiver: flags, or a settings file's webhooks; flags win; keychain o
 
 // ---- nobody's infrastructure in the defaults ----
 
-/** What identifies one particular setup: never in the defaults or the app's code. */
+/**
+ * What identifies one particular setup: never in the defaults or the app's code. (A character
+ * class splits the names tests/neutral.test.ts forbids anywhere in the repo, this file included.)
+ */
 const OURS = [
   /Brainwires/,
-  /denext-internal/,
+  /denext-[i]nternal/,
   /com\.brainwires\./,
   /\.denext-runners/,
   /gh-intel-helper/,
   /DENEXT_POOL_HEALTH/,
   /ci-hooks\.denext\.dev/,
   /denext-ci-hooks/,
-  /\bbiscuits\b/,
+  /\bbis[c]uits\b/,
   /\bbrain\b/,
   /\bmacbook\b/i,
   /\bpeachy\b/,
   /\bMac mini\b/,
   /\/Users\/[a-z]/,
-  /\bops\/runners\b/,
+  /\bops\/[r]unners\b/,
   /192\.168\./,
 ];
 
-/** The project's own home URL (a link to the docs), the one place its owner's name may appear. */
+/** The project's own home URL (a link to the docs), one of two places its owner's name may appear. */
 const HOME_URL = "https://github.com/Brainwires/fleet";
+/** A source file's copyright line, the other. */
+const COPYRIGHT = "// Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0.";
 
 /** The `.ts` / `.tsx` / `.json` files under `root` (relative to this file), at any depth. */
 async function sourcesUnder(root: string): Promise<string[]> {
@@ -610,7 +615,8 @@ Deno.test("defaults: no owner, no pools, no paths, nothing of any one setup", as
   ];
   for (const root of roots) files.push(...await sourcesUnder(root));
   for (const f of files) {
-    const src = (await Deno.readTextFile(new URL(f, import.meta.url))).replaceAll(HOME_URL, "");
+    const src = (await Deno.readTextFile(new URL(f, import.meta.url))).replaceAll(HOME_URL, "")
+      .replaceAll(COPYRIGHT, "");
     for (const re of OURS) assertFalse(re.test(src), `${f} matches ${re}`);
   }
 });

@@ -37,6 +37,7 @@ import { knownDefaultBranch, rememberDefaultBranches } from "./branches.ts";
 import { ownerLogins, repoWatched, settings } from "./settings.ts";
 import { buildSnapshot } from "./snapshot.ts";
 import { AGENT_FINISHED_KEEP_MS, type KnownRun } from "./agent-snapshot.ts";
+import type { JobEstimates } from "./estimate.ts";
 import { type HookDelivery, payloadRepo } from "./hooks.ts";
 
 /** One run as the event tracker sees it after a round: active, or just finished (final state). */
@@ -119,6 +120,11 @@ export interface PollerOptions {
    * the usage history (lib/history.ts) records each once.
    */
   readonly onJobCompleted?: (repo: string, run: GhRun, job: GhJob, pool: string) => void;
+  /**
+   * The usage history's job estimates (lib/estimate.ts), read on each lookup: the same job on the
+   * same pool, else on any pool, before the poller's own lengths.
+   */
+  readonly estimates?: () => JobEstimates | null;
 }
 
 /** Run `fn` over `items`, at most `n` at a time. */
@@ -142,6 +148,7 @@ export class Poller {
   readonly #publicOnly: boolean;
   readonly #localHealth?: (variable: HealthState) => Promise<HealthState>;
   readonly #onJobCompleted?: PollerOptions["onJobCompleted"];
+  readonly #estimates?: PollerOptions["estimates"];
   #auth: AuthState;
   #repos: GhRepo[] = [];
   #reposAt = -Infinity;
@@ -179,6 +186,7 @@ export class Poller {
     this.#publicOnly = options.publicOnly ?? false;
     this.#localHealth = options.localHealth;
     this.#onJobCompleted = options.onJobCompleted;
+    this.#estimates = options.estimates;
     for (const [k, v] of Object.entries(options.durations ?? {})) {
       if (Array.isArray(v)) this.#durations.set(k, v.filter((n) => typeof n === "number"));
     }
@@ -202,8 +210,13 @@ export class Poller {
     return this.#now() + this.#client.clockOffset();
   }
 
-  /** The usual length of a job. */
-  usual = (repo: string, workflow: string, job: string): number | null => {
+  /**
+   * The usual length of a job: the history's estimate (same pool, then any pool), else the median
+   * of its last successful runs the poller saw, else `null`.
+   */
+  usual = (repo: string, workflow: string, job: string, pool?: string | null): number | null => {
+    const est = this.#estimates?.()?.estimate(repo, workflow, job, pool);
+    if (est !== undefined && est !== null) return est;
     const d = this.#durations.get(durationKey(repo, workflow, job));
     return d && d.length >= MIN_SAMPLES ? median(d) : null;
   };

@@ -4,8 +4,10 @@
 // and a compact `status` heartbeat every N seconds so a quiet stream still shows liveness. The wire
 // messages and their line form are lib/stream-format.ts.
 //
-// Query: `kinds=` (event kinds, `hooks`, and `problems` = warn / bad events and stale webhooks),
-// `repo=` (`owner/name` or `name`), `pool=`, `branch=`, `since_seq=` (replay from the journal so a
+// Query: `kinds=` (event kinds, `hooks`, and `problems` = warn / bad events, health transitions
+// and stale webhooks), `repo=` (`owner/name` or `name`, `*` / `?` globs, comma-separated or
+// repeated), `exclude_repo=` (the same, left out), `owner=` (a `ci` owner tag: lines of the runs it
+// dispatched, and its ci lines), `pool=`, `branch=`, `since_seq=` (replay from the journal so a
 // reconnect misses nothing; SSE's `Last-Event-ID` does the same), `format=line` (one human-readable
 // line per message) or JSON (the default).
 //
@@ -17,9 +19,9 @@
 // Pure apart from the Web APIs: the events, the replay and the status come in as functions, so the
 // tests drive it with a fake clock and no app.
 
-import { type FleetEvent, isProblem } from "./events.ts";
+import { type FleetEvent, inProblems } from "./events.ts";
 import type { Snapshot } from "./model.ts";
-import { eventOut, repoMatches } from "../mcp/queries.ts";
+import { eventOut, repoGlob } from "../mcp/queries.ts";
 import {
   formatLine,
   type WireDropped,
@@ -41,6 +43,7 @@ export const STREAM_KINDS: readonly string[] = [
   "pool-health",
   "alert",
   "action",
+  "health",
   "hooks",
 ];
 
@@ -57,10 +60,19 @@ export interface StreamFilter {
   readonly kinds: ReadonlySet<string> | null;
   /** `problems` was asked for. */
   readonly problems: boolean;
+  /** Repo patterns to keep (`repo=`, comma-separated or repeated; `null`: any). */
   readonly repo: string | null;
+  /** Repo patterns to leave out (`exclude_repo=`). */
+  readonly excludeRepo?: string | null;
+  /** A `ci` owner tag: only lines that carry it. */
+  readonly owner?: string | null;
   readonly pool: string | null;
   readonly branch: string | null;
 }
+
+/** A filter's comma-separated (or repeated) repo patterns. */
+const patterns = (v: string | null | undefined): string[] =>
+  (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
 /** What a request asks for. */
 export interface StreamRequest {
@@ -86,9 +98,16 @@ export function parseStreamRequest(url: URL, lastEventId: string | null): Stream
     }
     if (kinds.size === 0) kinds = problems ? new Set() : null;
   }
-  for (const k of ["repo", "pool", "branch"]) {
-    const v = q.get(k);
-    if (v !== null && short(v) === null) return `${k} is too long`;
+  for (const k of ["repo", "pool", "branch", "exclude_repo", "owner"]) {
+    const all = q.getAll(k);
+    const parts = all.flatMap((v) => v.split(","));
+    if (parts.some((v) => short(v) === null) || all.join(",").length > 1000) {
+      return `${k} is too long`;
+    }
+  }
+  const owner = q.get("owner") || null;
+  if (owner !== null && !/^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,63}$/.test(owner)) {
+    return "owner must be an agent id";
   }
   const since = q.get("since_seq") ?? lastEventId;
   let sinceSeq: number | null = null;
@@ -102,7 +121,9 @@ export function parseStreamRequest(url: URL, lastEventId: string | null): Stream
     filter: {
       kinds,
       problems,
-      repo: q.get("repo") || null,
+      repo: q.getAll("repo").filter(Boolean).join(",") || null,
+      excludeRepo: q.getAll("exclude_repo").filter(Boolean).join(",") || null,
+      owner,
       pool: q.get("pool") || null,
       branch: q.get("branch") || null,
     },
@@ -128,15 +149,19 @@ export function eventPool(e: Pick<FleetEvent, "pool" | "workflow" | "text">): st
 export function matches(f: StreamFilter, m: WireMessage): boolean {
   if (m.type !== "event" && m.type !== "hooks") return true;
   if (m.type === "hooks") {
-    if (f.repo || f.pool || f.branch) return false;
+    if (f.repo || f.pool || f.branch || f.owner) return false;
     if (!f.kinds) return true;
     return f.kinds.has("hooks") || (f.problems && m.sev === "warn");
   }
-  if (f.repo && !repoMatches(f.repo, m.repo)) return false;
+  if (f.repo && !patterns(f.repo).some((p) => repoGlob(p, m.repo))) return false;
+  if (f.excludeRepo && patterns(f.excludeRepo).some((p) => repoGlob(p, m.repo))) return false;
+  if (f.owner && m.owner !== f.owner) return false;
   if (f.branch && m.branch !== f.branch) return false;
   if (f.pool && (m.pool ?? null)?.toLowerCase() !== f.pool.toLowerCase()) return false;
   if (!f.kinds) return true;
-  return f.kinds.has(m.kind) || (f.problems && isProblem({ sev: m.sev as FleetEvent["sev"] }));
+  return f.kinds.has(m.kind) ||
+    (f.problems &&
+      inProblems({ sev: m.sev as FleetEvent["sev"], kind: m.kind as FleetEvent["kind"] }));
 }
 
 /**

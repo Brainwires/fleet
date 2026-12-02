@@ -94,9 +94,9 @@ Deno.test("redact: a token-shaped string goes; SHAs, paths, names and numbers st
   const keep = [
     "commit 9fceb02d0ae598e95dc970b74767f19372d61af8 merged",
     "sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
-    "log /Users/me/Library/Logs/acme-runners/jobs/linux-x64-2204-1-1794551784.log",
+    "log /Users/me/Library/Logs/acme-runners/jobs/linux-amd64-2204-1-1794551784.log",
     "SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk",
-    "runner acme-mac-arm-1-1794552008 ran job 131734238900",
+    "runner acme-mac-aarch64-1-1794552008 ran job 131734238900",
     "2026-11-13T06:40:15.1234567Z Running job: cross-package (macos-to-windows)",
     "tokens: 12 jobs, passwords: none",
   ];
@@ -121,26 +121,26 @@ Deno.test("ansi: colours become runs, escapes are stripped", () => {
 
 const LAUNCHER = [
   "ACME_DISK_BEFORE_GB=92",
-  "2026-11-13 00:39:29 mac-arm: job start: slot 1, clone ci-1 of base",
+  "2026-11-13 00:39:29 mac-aarch64: job start: slot 1, clone ci-1 of base",
   "2026-11-13 06:40:15Z: Running job: cross-package (macos-to-windows)",
   "2026-11-13 06:41:30Z: Job cross-package (macos-to-windows) completed with result: Succeeded",
-  "2026-11-13 00:41:36 mac-arm: job finished rc=0 after 127s",
-  "2026-11-13 00:41:39 mac-arm: free disk on the host: 92 GB before, 91 GB after",
+  "2026-11-13 00:41:36 mac-aarch64: job finished rc=0 after 127s",
+  "2026-11-13 00:41:39 mac-aarch64: free disk on the host: 92 GB before, 91 GB after",
   "ACME_DISK_AFTER_GB=91",
   "ACME_RUNNER_RESULT rc=0",
 ].join("\n");
 
 const SCHED = [
-  "2026-11-13 00:39:20 scheduler: pool mac-arm slot 1: launcher started (pid 4) for acme/web run 43 job 131 (queued 2026-11-13T06:34:42Z); log /logs/jobs/mac-arm-1-1794551969.log",
-  "2026-11-13 00:41:35 scheduler: job done pool=mac-arm slot=1 repo=acme/web run=43 job=131 result=rc=0 duration=170s disk_before=92G disk_after=91G log=/logs/jobs/mac-arm-1-1794551969.log",
-  "2026-11-13 00:41:37 scheduler: pool mac-arm slot 1: acme-mac-arm-1-1794552008 ran job 131 build of acme/web",
-  "2026-11-13 00:42:00 scheduler: pool mac-arm-big: 0 vetted -> idle",
-  "2026-11-13 00:42:01 services: mac-arm/1: postgres up",
+  "2026-11-13 00:39:20 scheduler: pool mac-aarch64 slot 1: launcher started (pid 4) for acme/web run 43 job 131 (queued 2026-11-13T06:34:42Z); log /logs/jobs/mac-aarch64-1-1794551969.log",
+  "2026-11-13 00:41:35 scheduler: job done pool=mac-aarch64 slot=1 repo=acme/web run=43 job=131 result=rc=0 duration=170s disk_before=92G disk_after=91G log=/logs/jobs/mac-aarch64-1-1794551969.log",
+  "2026-11-13 00:41:37 scheduler: pool mac-aarch64 slot 1: acme-mac-aarch64-1-1794552008 ran job 131 build of acme/web",
+  "2026-11-13 00:42:00 scheduler: pool mac-aarch64-big: 0 vetted -> idle",
+  "2026-11-13 00:42:01 services: mac-aarch64/1: postgres up",
 ].join("\n");
 
 Deno.test("runner logs: a launcher log's name and what its text says", () => {
-  assertEquals(parseLauncherName("linux-x64-2204-3-1794551929.log"), {
-    pool: "linux-x64-2204",
+  assertEquals(parseLauncherName("linux-amd64-2204-3-1794551929.log"), {
+    pool: "linux-amd64-2204",
     slot: 3,
     epoch: 1794551929,
   });
@@ -168,20 +168,25 @@ Deno.test("runner logs: job done / launcher started / ran job lines index the lo
     done.durationMs,
     done.file,
   ], [
-    "mac-arm",
+    "mac-aarch64",
     1,
     "acme/web",
     43,
     131,
     0,
     170_000,
-    "mac-arm-1-1794551969.log",
+    "mac-aarch64-1-1794551969.log",
   ]);
   assertEquals(parseLauncherStarted(SCHED.split("\n")[0])?.jobId, 131);
   const idx = indexJobDone(SCHED.split("\n"));
-  const e = idx.get("mac-arm-1-1794551969.log")!;
-  assertEquals([e.rc, e.runner], [0, "acme-mac-arm-1-1794552008"]);
-  const entry = launcherLog("mac-arm-1-1794551969.log", { modifiedAt: 1, size: 2 }, LAUNCHER, e)!;
+  const e = idx.get("mac-aarch64-1-1794551969.log")!;
+  assertEquals([e.rc, e.runner], [0, "acme-mac-aarch64-1-1794552008"]);
+  const entry = launcherLog(
+    "mac-aarch64-1-1794551969.log",
+    { modifiedAt: 1, size: 2 },
+    LAUNCHER,
+    e,
+  )!;
   assertEquals([entry.jobId, entry.repo, entry.slot, entry.startedAt], [
     131,
     "acme/web",
@@ -192,10 +197,12 @@ Deno.test("runner logs: job done / launcher started / ran job lines index the lo
 
 Deno.test("runner logs: a pool's scheduler and alert lines, by whole pool name", () => {
   const lines = SCHED.split("\n");
-  assertEquals(lines.filter((l) => schedulerLineFor(l, "mac-arm")).length, 4);
-  assertEquals(lines.filter((l) => schedulerLineFor(l, "mac-arm-big")).length, 1);
-  assert(alertLineFor("2026-11-12T20:29:04-0600 mac-arm RECOVERED: ok", "mac-arm"));
-  assertFalse(alertLineFor("2026-11-12T20:29:04-0600 mac-arm-big 1 job(s) queued", "mac-arm"));
+  assertEquals(lines.filter((l) => schedulerLineFor(l, "mac-aarch64")).length, 4);
+  assertEquals(lines.filter((l) => schedulerLineFor(l, "mac-aarch64-big")).length, 1);
+  assert(alertLineFor("2026-11-12T20:29:04-0600 mac-aarch64 RECOVERED: ok", "mac-aarch64"));
+  assertFalse(
+    alertLineFor("2026-11-12T20:29:04-0600 mac-aarch64-big 1 job(s) queued", "mac-aarch64"),
+  );
   assertEquals(lineTime("2026-11-13T06:40:15Z: x"), Date.parse("2026-11-13T06:40:15Z"));
   assertEquals(lineTime("2026-11-12T20:29:04-0600 x"), Date.parse("2026-11-12T20:29:04-06:00"));
 });
@@ -220,13 +227,13 @@ Deno.test("job logs: ##[group] sections", () => {
 async function tempLogs(): Promise<string> {
   const dir = await Deno.makeTempDir({ prefix: "fleet-logs-" });
   await Deno.mkdir(`${dir}/jobs`);
-  await Deno.writeTextFile(`${dir}/jobs/mac-arm-1-1794551969.log`, LAUNCHER + "\n");
-  await Deno.writeTextFile(`${dir}/jobs/mac-arm-2-1794552371.log`, `start ${GHP}\nrunning\n`);
-  await Deno.writeTextFile(`${dir}/jobs/linux-x64-1-1794552000.log`, "linux\n");
+  await Deno.writeTextFile(`${dir}/jobs/mac-aarch64-1-1794551969.log`, LAUNCHER + "\n");
+  await Deno.writeTextFile(`${dir}/jobs/mac-aarch64-2-1794552371.log`, `start ${GHP}\nrunning\n`);
+  await Deno.writeTextFile(`${dir}/jobs/linux-amd64-1-1794552000.log`, "linux\n");
   await Deno.writeTextFile(`${dir}/scheduler.log`, SCHED + "\n");
   await Deno.writeTextFile(
     `${dir}/alerts.log`,
-    "2026-11-12T20:29:04-0600 mac-arm 1 job(s) queued\n2026-11-12T20:30:04-0600 linux-x64 x\n",
+    "2026-11-12T20:29:04-0600 mac-aarch64 1 job(s) queued\n2026-11-12T20:30:04-0600 linux-amd64 x\n",
   );
   return dir;
 }
@@ -270,16 +277,19 @@ Deno.test("reads: tail / after / before stay inside their window, whole redacted
 Deno.test("reads: only a pool's own launcher logs inside jobs/, no paths, no symlinks out", async () => {
   const dir = await tempLogs();
   try {
-    assert(await launcherPath(dir, "mac-arm", "mac-arm-1-1794551969.log"));
-    assertEquals(await launcherPath(dir, "linux-x64", "mac-arm-1-1794551969.log"), null);
-    assertEquals(await launcherPath(dir, "mac-arm", "../scheduler.log"), null);
-    assertEquals(await launcherPath(dir, "mac-arm", "jobs/mac-arm-1-1794551969.log"), null);
-    assertEquals(await launcherPath(dir, "mac-arm", "jobs\\mac-arm-1-1794551969.log"), null);
-    assertEquals(await launcherPath(dir, "mac-arm", "mac-arm-1-1794551969.log:x"), null);
+    assert(await launcherPath(dir, "mac-aarch64", "mac-aarch64-1-1794551969.log"));
+    assertEquals(await launcherPath(dir, "linux-amd64", "mac-aarch64-1-1794551969.log"), null);
+    assertEquals(await launcherPath(dir, "mac-aarch64", "../scheduler.log"), null);
+    assertEquals(await launcherPath(dir, "mac-aarch64", "jobs/mac-aarch64-1-1794551969.log"), null);
+    assertEquals(
+      await launcherPath(dir, "mac-aarch64", "jobs\\mac-aarch64-1-1794551969.log"),
+      null,
+    );
+    assertEquals(await launcherPath(dir, "mac-aarch64", "mac-aarch64-1-1794551969.log:x"), null);
     assertEquals(await launcherPath(dir, "mac:arm", "mac:arm-1-1794551969.log"), null);
     const outside = await Deno.makeTempFile();
-    await Deno.symlink(outside, `${dir}/jobs/mac-arm-9-1794550000.log`);
-    assertEquals(await launcherPath(dir, "mac-arm", "mac-arm-9-1794550000.log"), null);
+    await Deno.symlink(outside, `${dir}/jobs/mac-aarch64-9-1794550000.log`);
+    assertEquals(await launcherPath(dir, "mac-aarch64", "mac-aarch64-9-1794550000.log"), null);
     await Deno.remove(outside);
   } finally {
     await Deno.remove(dir, { recursive: true });
@@ -289,27 +299,30 @@ Deno.test("reads: only a pool's own launcher logs inside jobs/, no paths, no sym
 Deno.test("reads: a pool's launcher logs, its scheduler / alert lines, a job's log, the viewer", async () => {
   const dir = await tempLogs();
   try {
-    const list = await listLauncherLogs(dir, "mac-arm");
-    assertEquals(list.map((l) => l.file), ["mac-arm-2-1794552371.log", "mac-arm-1-1794551969.log"]);
+    const list = await listLauncherLogs(dir, "mac-aarch64");
+    assertEquals(list.map((l) => l.file), [
+      "mac-aarch64-2-1794552371.log",
+      "mac-aarch64-1-1794551969.log",
+    ]);
     assertEquals([list[1].rc, list[1].jobId, list[1].runner], [
       0,
       131,
-      "acme-mac-arm-1-1794552008",
+      "acme-mac-aarch64-1-1794552008",
     ]);
-    assertEquals((await poolLogLines(dir, "mac-arm", "scheduler")).lines.length, 4);
-    assertEquals((await poolLogLines(dir, "mac-arm", "alerts")).lines.length, 1);
+    assertEquals((await poolLogLines(dir, "mac-aarch64", "scheduler")).lines.length, 4);
+    assertEquals((await poolLogLines(dir, "mac-aarch64", "alerts")).lines.length, 1);
     assertEquals(await launcherForJob(dir, 131), {
-      pool: "mac-arm",
-      file: "mac-arm-1-1794551969.log",
+      pool: "mac-aarch64",
+      file: "mac-aarch64-1-1794551969.log",
     });
     assertEquals(await launcherForJob(dir, 999), null);
-    const live = await runnerLogView(dir, "mac-arm", "mac-arm-2-1794552371.log");
+    const live = await runnerLogView(dir, "mac-aarch64", "mac-aarch64-2-1794552371.log");
     assert(live?.live, "changed just now, no result yet");
     assertFalse(live!.lines.join("\n").includes(GHP));
-    const done = await runnerLogView(dir, "mac-arm", "mac-arm-1-1794551969.log");
+    const done = await runnerLogView(dir, "mac-aarch64", "mac-aarch64-1-1794551969.log");
     assertFalse(done!.live, "it has its result line");
-    assertEquals(await runnerLogView(dir, "linux-x64", "mac-arm-1-1794551969.log"), null);
-    assertEquals(await listLauncherLogs(`${dir}/missing`, "mac-arm"), []);
+    assertEquals(await runnerLogView(dir, "linux-amd64", "mac-aarch64-1-1794551969.log"), null);
+    assertEquals(await listLauncherLogs(`${dir}/missing`, "mac-aarch64"), []);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
