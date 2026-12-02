@@ -132,6 +132,11 @@ export interface SchedulerControls {
    * absent: not offered.
    */
   readonly routingHelper?: string;
+  /**
+   * The scheduler's host drain helper (`drain-host <host> --reason R --actor A`,
+   * `drain-host --resume <host> --actor A`): Drain host / Resume host. `""` / absent: not offered.
+   */
+  readonly drainHost?: string;
 }
 
 /**
@@ -605,6 +610,13 @@ export function validateSettings(raw: unknown): SettingsResult {
         validPath,
         "an absolute or ~/ path",
       );
+      const drainHost = r.str(
+        co.drainHost,
+        `${p}.controls.drainHost`,
+        "",
+        validPath,
+        "an absolute or ~/ path",
+      );
       if (pausePool) {
         controls = {
           pausePool,
@@ -612,6 +624,7 @@ export function validateSettings(raw: unknown): SettingsResult {
           launchdLabel,
           configHelper,
           ...(routingHelper ? { routingHelper } : {}),
+          ...(drainHost ? { drainHost } : {}),
         };
       }
     }

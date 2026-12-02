@@ -5,6 +5,7 @@
 import { useState } from "denext";
 import type { DispatchInput } from "../lib/controls.ts";
 import { shortRepo } from "../lib/format.ts";
+import { type HostState, releaseText, upgradePending } from "../lib/pool-state.ts";
 
 /** A GitHub control as the page asks for it. */
 export type ControlRequest =
@@ -25,11 +26,18 @@ export type PoolRequest =
   | { kind: "restart-scheduler" }
   | { kind: "watchdog-pass" };
 
+/** A host control as the page asks for it. */
+export type HostRequest =
+  | { kind: "drain"; host: string; reason?: string }
+  | { kind: "resume"; host: string };
+
 /** The control handlers the view gets (absent: no controls shown). */
 export interface ControlHandlers {
   readonly onControl: (c: ControlRequest) => void;
   /** Present only with the runner scheduler integration on this machine. */
   readonly onPool?: (c: PoolRequest) => void;
+  /** Present only when Drain host is offered (the runners API, or the scheduler's drain helper). */
+  readonly onHost?: (c: HostRequest) => void;
   /** Which scheduler-wide commands it offers (absent: both). */
   readonly scheduler?: { readonly restart: boolean; readonly watchdog: boolean };
   readonly onDispatch?: () => void;
@@ -108,6 +116,83 @@ export function PoolControls(
             </button>
           ))}
         </span>
+      </span>
+    );
+}
+
+/** A host's badges: draining (with its reason), its release (12 characters), upgrade pending. */
+export function HostBadges({ host }: { host: HostState }) {
+  const d = host.draining;
+  const why = d ? [d.reason, d.actor ? `by ${d.actor}` : ""].filter(Boolean).join(", ") : "";
+  return (
+    <span class="host-badges">
+      {d
+        ? (
+          <span class="chip chip-paused" title={why || "draining"}>
+            {d.reason ? `draining: ${d.reason}` : "draining"}
+          </span>
+        )
+        : null}
+      {host.release
+        ? (
+          <span class="chip chip-pool" title={`release ${host.release}`}>
+            {releaseText(host.release)}
+          </span>
+        )
+        : null}
+      {upgradePending(host)
+        ? (
+          <span class="chip chip-busy" title={`wanted: release ${host.releaseWanted}`}>
+            upgrade pending
+          </span>
+        )
+        : null}
+    </span>
+  );
+}
+
+/** A host's buttons: Drain host with an optional reason, or Resume host while it drains. */
+export function HostControls(
+  { host, draining, onHost }: {
+    host: string;
+    draining: boolean;
+    onHost: (c: HostRequest) => void;
+  },
+) {
+  const [reason, setReason] = useState("");
+  return draining
+    ? (
+      <span class="ctl-group">
+        <button
+          type="button"
+          class="ctl"
+          title={`Launch jobs on ${host}'s pools again`}
+          onClick={() => onHost({ kind: "resume", host })}
+        >
+          Resume host
+        </button>
+      </span>
+    )
+    : (
+      <span class="ctl-group">
+        <input
+          type="text"
+          class="ctl ctl-reason"
+          placeholder="reason (optional)"
+          aria-label={`Why drain ${host}`}
+          maxLength={300}
+          value={reason}
+          onInput={(e) => setReason((e.target as HTMLInputElement).value)}
+        />
+        <button
+          type="button"
+          class="ctl ctl-danger"
+          title={`Running jobs finish; nothing new launches on ${host}'s pools until you resume it`}
+          onClick={() =>
+            onHost({ kind: "drain", host, ...(reason.trim() ? { reason: reason.trim() } : {}) })}
+        >
+          Drain host
+        </button>
       </span>
     );
 }

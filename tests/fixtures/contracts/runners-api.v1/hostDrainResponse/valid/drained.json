@@ -1,0 +1,7 @@
+{
+  "ok": true,
+  "changed": true,
+  "message": "host linux-box draining; 2 jobs still running",
+  "since": 1795000000,
+  "running": 2
+}

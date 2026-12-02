@@ -1,0 +1,7 @@
+{
+  "ok": true,
+  "changed": false,
+  "message": "host linux-box was already draining",
+  "since": 1794999000,
+  "running": 0
+}

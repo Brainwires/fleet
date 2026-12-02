@@ -35,7 +35,7 @@ import {
   parseRoutingShow,
 } from "../lib/routing.ts";
 import { routingApiRequest } from "../lib/routing-runner.ts";
-import { poolApiRequest } from "../lib/controls.ts";
+import { apiHostTransport, hostApiRequest, poolApiRequest } from "../lib/controls.ts";
 import {
   API_ERRORS,
   type ApiRequest,
@@ -190,8 +190,21 @@ Deno.test("contracts: Fleet's parsers accept every valid pool-state, pool-health
   for (const f of set("pool-state.v1").valid) {
     const doc = parsePoolState(f.value);
     assert(doc, `${f.file}: parsePoolState refused it`);
-    const raw = f.value as { checked_at: number; pools: Record<string, unknown> };
+    const raw = f.value as {
+      checked_at: number;
+      pools: Record<string, { draining?: unknown }>;
+      hosts?: Record<string, { release: string | null; draining: unknown }>;
+    };
     assertEquals(Object.keys(doc.pools).sort(), Object.keys(raw.pools).sort(), f.file);
+    // The optional hosts and per-pool drains, read as published.
+    assertEquals(Object.keys(doc.hosts).sort(), Object.keys(raw.hosts ?? {}).sort(), f.file);
+    for (const [id, h] of Object.entries(raw.hosts ?? {})) {
+      assertEquals(doc.hosts[id].release, h.release, f.file);
+      assertEquals(doc.hosts[id].draining !== null, h.draining !== null, f.file);
+    }
+    for (const [id, p] of Object.entries(raw.pools)) {
+      assertEquals(doc.pools[id].draining != null, p.draining != null, `${f.file}: ${id}`);
+    }
     assertEquals(
       Object.keys(currentPoolStarts(doc, raw.checked_at * 1000)).length,
       Object.keys(raw.pools).length,
@@ -261,6 +274,16 @@ Deno.test("contracts: Fleet's parsers accept every valid runners API response", 
     assert(v, f.file);
     assertEquals(v.lines.length, (f.value as { lines: unknown[] }).lines.length, f.file);
   }
+  for (const d of ["hostDrainResponse", "hostResumeResponse"]) {
+    for (const f of api(d)) {
+      const t = apiHostTransport({
+        request: () => Promise.resolve({ status: 200, json: f.value, error: null }),
+      });
+      const r = await t.drainHost("linux-box", "", "fleet-jo");
+      assertEquals(r.code, "ok", f.file);
+      assertEquals(r.changed, (f.value as { changed: boolean }).changed, f.file);
+    }
+  }
   for (const f of api("error")) {
     const e = (f.value as { error: { code: string; message: string } }).error;
     const status = API_ERRORS.find((x) => x.code === e.code)!.status;
@@ -315,6 +338,16 @@ Deno.test("contracts: the requests Fleet builds conform to the request schemas",
   const resume = poolApiRequest({ kind: "resume", pool: "win-amd64" });
   assert(resume.ok);
   check(resume.request, "resumeRequest");
+  check(
+    hostApiRequest({ kind: "drain", host: "linux-box", reason: "kernel upgrade" }),
+    "hostDrainRequest",
+  );
+  check(hostApiRequest({ kind: "drain", host: "linux-box" }), "hostDrainRequest");
+  check(
+    hostApiRequest({ kind: "drain", host: "linux-box", reason: "x".repeat(500) }),
+    "hostDrainRequest",
+  );
+  check(hostApiRequest({ kind: "resume", host: "linux-box" }), "resumeRequest");
 });
 
 Deno.test("contracts: the error-code table in the doc is the one Fleet maps", async () => {

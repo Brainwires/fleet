@@ -23,6 +23,8 @@ import {
   type Trail,
 } from "../lib/machines.ts";
 import { type RoutingApi, RoutingForm } from "./routing-form.tsx";
+import { HostBadges } from "./controls.tsx";
+import type { HostState } from "../lib/pool-state.ts";
 
 /** What the screen needs from the backend. */
 export interface MachinesApi {
@@ -37,6 +39,18 @@ export interface MachinesViewProps {
   readonly routing: RoutingApi | null;
   readonly initialTab?: "machines" | "routing";
   readonly onBack: () => void;
+  /** The scheduler's hosts (pool-state `hosts`), for each machine's drain and release badges. */
+  readonly hosts?: Readonly<Record<string, HostState>>;
+}
+
+/** The scheduler's host a machine is: the same id, else the host that runs one of its pools. */
+export function machineHost(
+  m: Machine,
+  hosts: Readonly<Record<string, HostState>> | undefined,
+): HostState | null {
+  if (!hosts) return null;
+  return hosts[m.id] ??
+    Object.values(hosts).find((h) => m.pools.some((p) => h.pools.includes(p.name))) ?? null;
 }
 
 type Span = "live" | MachineRange;
@@ -378,6 +392,7 @@ function MachineCard(
     now: number;
     span: Span;
     history: MachineSeries | { error: string } | null | undefined;
+    host?: HostState | null;
   },
 ) {
   const { m, trail, now } = props;
@@ -399,6 +414,7 @@ function MachineCard(
         >
           {m.online ? "live" : "offline"}
         </span>
+        {props.host ? <HostBadges host={props.host} /> : null}
         <span
           class="muted small m-info"
           title={info
@@ -759,6 +775,7 @@ export function MachinesView(props: MachinesViewProps) {
                         now={now}
                         span={span}
                         history={span === "live" ? undefined : histories[`${span}:${m.id}`]}
+                        host={machineHost(m, props.hosts)}
                       />
                     ))}
                   </div>

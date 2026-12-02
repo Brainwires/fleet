@@ -87,6 +87,42 @@
         }
       }
     },
+    "hostDrainRequest": {
+      "description": "POST /api/v1/hosts/{host}/drain. A drain never expires; POST /api/v1/hosts/{host}/resume (body: resumeRequest, {}) ends it.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "reason": { "type": "string", "maxLength": 300 } }
+    },
+    "hostDrainResponse": {
+      "description": "The answer to a host drain; changed: false when the host was already draining.",
+      "type": "object",
+      "required": ["ok", "changed", "message", "since", "running"],
+      "properties": {
+        "ok": { "const": true },
+        "changed": { "type": "boolean" },
+        "message": { "type": "string", "maxLength": 300 },
+        "since": {
+          "description": "Epoch seconds the drain began (the earlier drain's when changed is false).",
+          "type": "integer",
+          "minimum": 0
+        },
+        "running": {
+          "description": "Jobs still running on the host's pools (they finish).",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "hostResumeResponse": {
+      "description": "The answer to a host resume; changed: false when the host wasn't draining.",
+      "type": "object",
+      "required": ["ok", "changed", "message"],
+      "properties": {
+        "ok": { "const": true },
+        "changed": { "type": "boolean" },
+        "message": { "type": "string", "maxLength": 300 }
+      }
+    },
     "configSet": {
       "description": "The values to change, KEY: whole number as a string.",
       "type": "object",

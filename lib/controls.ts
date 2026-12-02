@@ -17,11 +17,14 @@
 // - Pool commands run only exact absolute paths with argv built here (no shell, no free text but a
 //   sanitized reason), for known pools only; nothing restarts a VM or deletes anything. With the
 //   runners API (settings `integrations.runners`) the same checks build its request instead.
+// - Host drain / resume take a host id (no leading `-`, so it can't read as a flag) and a sanitized
+//   reason; the scheduler refuses an unknown host (exit 2 / `404 not_found`).
 
 import { PR_EVENTS } from "./classify.ts";
 import { currentPools } from "./pools.ts";
 import { duplicateDispatchPolicy, protectingRule } from "./branches.ts";
 import { type BranchRule, expandHome, repoWatched, type SchedulerControls } from "./settings.ts";
+import { ACTOR_RE, API_PREFIX, exitCodeFor, type RunnersClient } from "./runners-api.ts";
 
 /** A GitHub control. */
 export type GitHubControl =
@@ -416,6 +419,8 @@ export interface PoolPaths {
   readonly launchdLabel: string;
   /** The configuration helper (`""`: no runner settings offered). */
   readonly configHelper: string;
+  /** The host drain helper (`""`: no Drain host offered). */
+  readonly drainHost: string;
 }
 
 /** launchd's control tool. */
@@ -430,13 +435,15 @@ export function poolPaths(
   const pausePool = expandHome(controls.pausePool, home);
   const watchdog = controls.watchdog ? expandHome(controls.watchdog, home) : "";
   const configHelper = controls.configHelper ? expandHome(controls.configHelper, home) : "";
-  if (!pausePool || watchdog === null || configHelper === null) return null;
+  const drainHost = controls.drainHost ? expandHome(controls.drainHost, home) : "";
+  if (!pausePool || watchdog === null || configHelper === null || drainHost === null) return null;
   return {
     pausePool,
     watchdog,
     launchctl: LAUNCHCTL,
     launchdLabel: controls.launchdLabel,
     configHelper,
+    drainHost,
   };
 }
 
@@ -600,5 +607,154 @@ export function poolPrograms(paths: PoolPaths): string[] {
     ...(paths.watchdog ? [paths.watchdog] : []),
     ...(paths.launchdLabel ? [paths.launchctl] : []),
     ...(paths.configHelper ? [paths.configHelper] : []),
+    ...(paths.drainHost ? [paths.drainHost] : []),
   ];
+}
+
+// ---- host controls: drain and resume (docs/contracts/runners-api.md, Hosts) ----
+
+/** A host control. */
+export type HostControl =
+  | { kind: "drain"; host: string; reason?: string }
+  | { kind: "resume"; host: string };
+
+/** A host id: the scheduler's (pool-state `hosts`), never one that reads as a flag. */
+export const HOST_ID = /^[A-Za-z0-9_][\w.+-]{0,99}$/;
+
+/** A drain's reason, sanitized (letters, digits, ` .,:-`, at most 300 characters); `fleet` if none. */
+export function drainReason(reason: string | undefined): string {
+  const r = (reason ?? "").replace(/[^\w .,:-]/g, "").replace(/\s+/g, " ").trim().slice(0, 300);
+  return r || "fleet";
+}
+
+/** An actor for the helper's `--actor` and the API's header; `fleet` when it isn't one. */
+const actorOf = (actor: string) => (ACTOR_RE.test(actor) ? actor : "fleet");
+
+/** The dialog a host control shows (the same for both transports), or why it is refused. */
+export function hostDialog(
+  c: HostControl,
+): { ok: true; message: string; confirmLabel: string } | { ok: false; message: string } {
+  if (!HOST_ID.test(c.host)) {
+    return { ok: false, message: `"${dialogText(c.host, 40)}" isn't a host` };
+  }
+  return c.kind === "drain"
+    ? {
+      ok: true,
+      message:
+        `Drain host ${c.host}? Running jobs finish; nothing new launches on any of its pools until you resume it. A drain doesn't expire.`,
+      confirmLabel: "Drain host",
+    }
+    : {
+      ok: true,
+      message:
+        `Resume host ${c.host}? Launches start again on its pools on the scheduler's next tick.`,
+      confirmLabel: "Resume host",
+    };
+}
+
+/** The drain helper's argv for a host control (no shell; the host checked by the caller). */
+export function hostArgs(c: HostControl, actor: string): string[] {
+  return c.kind === "drain"
+    ? [c.host, "--reason", drainReason(c.reason), "--actor", actorOf(actor)]
+    : ["--resume", c.host, "--actor", actorOf(actor)];
+}
+
+/** A host control as a runners API request (the actor goes in its header). */
+export function hostApiRequest(
+  c: HostControl,
+): { method: "POST"; path: string; body: Readonly<Record<string, unknown>> } {
+  const path = `${API_PREFIX}/hosts/${encodeURIComponent(c.host)}/${c.kind}`;
+  return c.kind === "drain"
+    ? { method: "POST", path, body: { reason: drainReason(c.reason) } }
+    : { method: "POST", path, body: {} };
+}
+
+/** What a host drain or resume came to, the same for both transports. */
+export interface HostOutcome {
+  /** `ok`: done or already so (`changed: false`); `not_found`: an unknown host; else it failed. */
+  readonly code: "ok" | "not_found" | "failed";
+  readonly changed: boolean;
+  /** The scheduler's words (first line, at most 200 characters). */
+  readonly message: string;
+  /** The helper's exit code (the API's error mapped to it; -1: no answer). */
+  readonly exit: number;
+  /** A drain's start (epoch ms) and the jobs still running, when the API says. */
+  readonly since?: number;
+  readonly running?: number;
+}
+
+/** The two host controls over one transport. */
+export interface HostTransport {
+  drainHost(host: string, reason: string, actor: string): Promise<HostOutcome>;
+  resumeHost(host: string, actor: string): Promise<HostOutcome>;
+}
+
+const firstLine = (s: string) =>
+  s.split("\n").map((l) => l.trim()).filter(Boolean)[0]?.slice(0, 200) ?? "";
+
+/**
+ * A drain helper's exit as an outcome: 0 done, 2 an unknown host (`not_found`), 3 already in that
+ * state (`changed: false`), anything else a failure.
+ */
+export function hostExitOutcome(code: number, out: string): HostOutcome {
+  const message = firstLine(out);
+  if (code === 0) return { code: "ok", changed: true, message, exit: 0 };
+  if (code === 3) return { code: "ok", changed: false, message, exit: 3 };
+  if (code === 2) return { code: "not_found", changed: false, message, exit: 2 };
+  return { code: "failed", changed: false, message, exit: code };
+}
+
+/** The exec transport: the drain helper, by exact path with argv (no shell). */
+export function execHostTransport(
+  program: string,
+  run: (program: string, args: readonly string[]) => Promise<{ code: number; out: string }>,
+): HostTransport {
+  const go = async (c: HostControl, actor: string) => {
+    const r = await run(program, hostArgs(c, actor));
+    return hostExitOutcome(r.code, r.out);
+  };
+  return {
+    drainHost: (host, reason, actor) => go({ kind: "drain", host, reason }, actor),
+    resumeHost: (host, actor) => go({ kind: "resume", host }, actor),
+  };
+}
+
+/** The HTTP transport: `POST /api/v1/hosts/{host}/drain | resume` (integrations.runners). */
+export function apiHostTransport(client: RunnersClient): HostTransport {
+  const go = async (c: HostControl, actor: string): Promise<HostOutcome> => {
+    const res = await client.request({ ...hostApiRequest(c), actor: actorOf(actor) });
+    const j = typeof res.json === "object" && res.json !== null
+      ? res.json as Record<string, unknown>
+      : {};
+    if (res.error) {
+      const message = firstLine(res.error.message);
+      if (res.error.code === "not_found") {
+        return { code: "not_found", changed: false, message, exit: 2 };
+      }
+      return {
+        code: "failed",
+        changed: false,
+        message,
+        exit: res.status === 0 || res.error.code === "bad_response"
+          ? -1
+          : exitCodeFor(res.error.code, res.status),
+      };
+    }
+    const changed = j.changed !== false;
+    const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+    const since = num(j.since);
+    const running = num(j.running);
+    return {
+      code: "ok",
+      changed,
+      message: firstLine(typeof j.message === "string" ? j.message : ""),
+      exit: changed ? 0 : 3,
+      ...(since !== undefined ? { since: since * 1000 } : {}),
+      ...(running !== undefined ? { running } : {}),
+    };
+  };
+  return {
+    drainHost: (host, reason, actor) => go({ kind: "drain", host, reason }, actor),
+    resumeHost: (host, actor) => go({ kind: "resume", host }, actor),
+  };
 }

@@ -32,7 +32,22 @@ Guardrails, as code in `lib/controls.ts` (unit-tested):
 - a re-run on `rel/*` warns that a failed attempt on a release commit blocks its tag;
 - pool commands run exact absolute paths with argv built in code (no shell, no free text), for known
   pools only; nothing restarts a VM or deletes anything;
+- host controls take a host id that can't read as a flag (no leading `-`) and a sanitized reason;
 - every action and every refusal goes to the event log, marked "you".
+
+## Host drain
+
+Drain host and Resume host, on a pool detail screen's host line, with the runners API
+(`integrations.runners`) or the scheduler's drain helper
+(`integrations.runnerScheduler.controls.drainHost`). A drain takes the whole host out of service:
+jobs running there finish, and nothing new launches on any of its pools until it is resumed. It
+never expires (a pause lasts at most 180 s), so it suits maintenance that takes as long as it takes.
+Drain takes an optional reason (the field beside the button; letters, digits and `.,:-`, at most 300
+characters, else `fleet`), asks in the OS dialog, then runs `drain-host <host> --reason R --actor A`
+or `POST /api/v1/hosts/<host>/drain`; Resume runs `drain-host --resume <host> --actor A` or
+`POST /api/v1/hosts/<host>/resume`. An unknown host is refused by the scheduler; a host already in
+that state is said plainly ("It was already draining."). The contract is
+[docs/contracts/runners-api.md](contracts/runners-api.md#hosts).
 
 ## Dry-run mode
 

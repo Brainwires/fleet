@@ -13,9 +13,9 @@ unscoped `--allow-sys` that the secure store, notifications and start at login n
 
 **An internal build** (`FLEET_INTERNAL=1`, `denext task desktop:package:internal`) also bakes what
 the build machine's `fleet-local-config.json` (or `$FLEET_LOCAL_CONFIG`) calls for: the runner
-scheduler integration's programs (`pausePool`, `watchdog`, the configuration and routing helpers,
-`/bin/launchctl` with a `launchdLabel`), a webhook spool outside the data folder, and a connection
-to the machines service's address (`lib/build-grants.ts`). It fails without a readable, valid local
-config. A release build bakes none of it: no ops paths, no launchctl, nothing of the builder's home.
-An internal build rewrites `.deno-desktop/config.json` with those grants: restore it
+scheduler integration's programs (`pausePool`, `watchdog`, the configuration, routing and drain
+helpers, `/bin/launchctl` with a `launchdLabel`), a webhook spool outside the data folder, and a
+connection to the machines service's address (`lib/build-grants.ts`). It fails without a readable,
+valid local config. A release build bakes none of it: no ops paths, no launchctl, nothing of the
+builder's home. An internal build rewrites `.deno-desktop/config.json` with those grants: restore it
 (`git checkout .deno-desktop/config.json`) rather than commit it.

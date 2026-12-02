@@ -1,0 +1,15 @@
+{
+  "checked_at": 1795000000,
+  "pools": {},
+  "hosts": {
+    "linux-box": {
+      "pools": [],
+      "release": null,
+      "release_wanted": null,
+      "draining": {
+        "since": 1794999000,
+        "reason": "kernel upgrade"
+      }
+    }
+  }
+}

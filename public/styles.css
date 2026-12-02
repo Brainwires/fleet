@@ -1041,6 +1041,18 @@ a:hover {
 .done-when .ctl {
   margin-left: 6px;
 }
+/* Drain host's optional reason, beside its button. */
+.ctl-reason {
+  width: 14em;
+  cursor: text;
+}
+/* A host's draining / release / upgrade pending chips. */
+.host-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  vertical-align: middle;
+}
 /* Pause and its duration on one row: the durations a joined segmented group. */
 .pool .ctl-group {
   margin: 2px 0 0;

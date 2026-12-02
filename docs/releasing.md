@@ -23,9 +23,10 @@ deno run -A scripts/release.ts X.Y.Z --dry-run   # checks and prints the plan
 deno run -A scripts/release.ts X.Y.Z --push
 ```
 
-It sets the version in `deno.json`, `claude-plugin/.claude-plugin/plugin.json` and both marketplace
-files (`.claude-plugin/marketplace.json` and `claude-plugin/.claude-plugin/marketplace.json`),
-renames the Unreleased section to `## [X.Y.Z] - YYYY-MM-DD` under a new, empty Unreleased, commits
+It sets the version in `deno.json`, both MCP servers' `SERVER_VERSION` (`mcp/fleet-mcp.ts`,
+`mcp/ci-mcp.ts`), `claude-plugin/.claude-plugin/plugin.json` and both marketplace files
+(`.claude-plugin/marketplace.json` and `claude-plugin/.claude-plugin/marketplace.json`), renames the
+Unreleased section to `## [X.Y.Z] - YYYY-MM-DD` under a new, empty Unreleased, commits
 `release: vX.Y.Z` and tags `vX.Y.Z`. It refuses a dirty tree, another branch, an existing tag or an
 empty Unreleased section. Without `--push` it stops before pushing and prints the push command.
 

@@ -49,7 +49,7 @@ import {
 } from "./ci-tools.ts";
 import { UNTRUSTED_NOTE } from "./fleet-mcp.ts";
 
-const SERVER_VERSION = "0.1.0";
+const SERVER_VERSION = "0.1.1";
 
 /** Every tool but ci_wait answers within this (the contract says 60 s). */
 const TOOL_DEADLINE_MS = 55_000;

@@ -1,0 +1,14 @@
+{
+  "checked_at": 1795000000,
+  "pools": {
+    "linux-amd64": {
+      "state": "blocked",
+      "code": "ram",
+      "reason": "waiting for RAM",
+      "draining": {
+        "by": "host",
+        "since": 1794999000
+      }
+    }
+  }
+}

@@ -4,13 +4,18 @@
 // scripts), so the tests run it with fakes; nothing here runs before the user confirmed.
 
 import {
+  apiHostTransport,
   checkDispatch,
   checkInputs,
   checkRunControl,
   type ControlCheck,
   controlRequest,
   type DispatchInput,
+  execHostTransport,
   type GitHubControl,
+  type HostControl,
+  hostDialog,
+  type HostTransport,
   parseDispatchInputs,
   poolApiRequest,
   poolCommand,
@@ -439,4 +444,82 @@ export async function runPoolControl(deps: ControlDeps, raw: unknown): Promise<C
       ok: false,
       message: `${cmd.confirmLabel} failed (exit ${r.code}).${first ? ` ${first}` : ""}`,
     };
+}
+
+/** Parse the page's host control (drain / resume). */
+export function parseHostControl(raw: unknown): HostControl | null {
+  const r = obj(raw);
+  const host = typeof r.host === "string" ? r.host : "";
+  switch (r.kind) {
+    case "drain":
+      return {
+        kind: "drain",
+        host,
+        ...(typeof r.reason === "string" ? { reason: r.reason } : {}),
+      };
+    case "resume":
+      return { kind: "resume", host };
+  }
+  return null;
+}
+
+/** The host controls' transport: the runners API when configured, else the drain helper here. */
+export function hostTransport(deps: ControlDeps): HostTransport | null {
+  if (deps.runners) return apiHostTransport(deps.runners);
+  if (deps.poolPaths?.drainHost && deps.runProgram) {
+    return execHostTransport(deps.poolPaths.drainHost, deps.runProgram);
+  }
+  return null;
+}
+
+/** Run a host control (drain / resume): the guardrails, the OS dialog, then its transport. */
+export async function runHostControl(deps: ControlDeps, raw: unknown): Promise<ControlResult> {
+  const transport = hostTransport(deps);
+  if (!transport) {
+    return {
+      ok: false,
+      message: "Host controls need the runners API or the scheduler's drain helper here.",
+    };
+  }
+  const c = parseHostControl(raw);
+  if (!c) return { ok: false, message: "That host control isn't valid." };
+  const dialog = hostDialog(c);
+  if (!dialog.ok) return { ok: false, refused: true, message: dialog.message };
+  const yes = await deps.confirm({
+    title: "Fleet",
+    message: dialog.message,
+    ...(deps.dryRun ? { detail: DRY_RUN } : {}),
+    buttons: [dialog.confirmLabel, "Don't"],
+    defaultId: 1,
+    cancelId: 1,
+    kind: "warning",
+  });
+  if (yes !== 0) return { ok: false, cancelled: true, message: "Not done." };
+  if (deps.dryRun) return { ok: false, message: DRY_DONE };
+  const actor = deps.actor ?? "fleet";
+  const r = c.kind === "drain"
+    ? await transport.drainHost(c.host, c.reason ?? "", actor)
+    : await transport.resumeHost(c.host, actor);
+  const said = r.code === "not_found" ? `unknown host ${c.host}` : r.message;
+  const how = r.code === "ok" ? (r.changed ? "done" : "no change") : `exit ${r.exit}`;
+  await deps.log({
+    repo: "",
+    workflow: `host ${c.host}`,
+    job: null,
+    url: null,
+    sev: r.code === "ok" ? "info" : "bad",
+    kind: "action",
+    text: `${dialog.confirmLabel.toLowerCase()}: ${how}${said ? ` (${said})` : ""}`,
+  });
+  if (r.code !== "ok") {
+    return {
+      ok: false,
+      message: `${dialog.confirmLabel} failed (exit ${r.exit}).${said ? ` ${said}` : ""}`,
+    };
+  }
+  const already = c.kind === "drain" ? "It was already draining." : "It wasn't draining.";
+  return {
+    ok: true,
+    message: `${dialog.confirmLabel}: ${r.changed ? "done." : already}${said ? ` ${said}` : ""}`,
+  };
 }

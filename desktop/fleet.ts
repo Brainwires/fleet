@@ -39,6 +39,7 @@ import {
   type ControlDeps,
   listWorkflows,
   runControl,
+  runHostControl,
   runPoolControl,
 } from "../lib/control-runner.ts";
 import { home, localHealthReader, localPoolPaths, runProgram } from "../lib/deno-pools.ts";
@@ -634,6 +635,8 @@ export default defineDesktopExtension({
           pools: api !== null || p !== null,
           restart: !!p?.launchdLabel,
           watchdog: !!p?.watchdog,
+          // Drain host / Resume host: the API, else the scheduler's drain helper.
+          drain: api !== null || !!p?.drainHost,
           config: api !== null ||
             localConfigHelper(settings().integrations.runnerScheduler) !== null,
           routing: api !== null ||
@@ -701,6 +704,11 @@ export default defineDesktopExtension({
     poolControl: {
       timeoutMs: false,
       handler: (raw: unknown) => runPoolControl(controlDeps(), raw),
+    },
+    /** A host control (drain / resume): guardrails, the OS dialog, the runners API or the helper. */
+    hostControl: {
+      timeoutMs: false,
+      handler: (raw: unknown) => runHostControl(controlDeps(), raw),
     },
     /** Runner settings: the helper's schema, the live values and the newest changes. */
     configLoad: {

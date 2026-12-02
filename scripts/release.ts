@@ -5,10 +5,10 @@
  *
  *   deno run -A scripts/release.ts <x.y.z> [--dry-run] [--push]
  *
- * On a clean master: sets the version in deno.json, the plugin's manifest and both marketplace
- * files; rolls CHANGELOG.md's Unreleased section into `[x.y.z] - YYYY-MM-DD` under a new, empty
- * Unreleased; commits "release: vX.Y.Z" and tags vX.Y.Z (annotated). Pushes master and the tag
- * only with --push; the tag's push starts the release workflow (.github/workflows/release.yml).
+ * On a clean master: sets the version in deno.json, both MCP servers (`SERVER_VERSION`), the
+ * plugin's manifest and both marketplace files; rolls CHANGELOG.md's Unreleased section into
+ * `[x.y.z] - YYYY-MM-DD` under a new, empty Unreleased; commits "release: vX.Y.Z" and tags vX.Y.Z
+ * (annotated). Pushes master and the tag only with --push; the tag's push starts the release workflow (.github/workflows/release.yml).
  * --dry-run checks and prints what it would do, and changes nothing.
  */
 
@@ -21,6 +21,8 @@ const VERSIONED = [
   "claude-plugin/.claude-plugin/marketplace.json",
   ".claude-plugin/marketplace.json",
 ];
+// The MCP servers report the release in `initialize` (serverInfo.version).
+const SERVERS = ["mcp/fleet-mcp.ts", "mcp/ci-mcp.ts"];
 const CHANGELOG = "CHANGELOG.md";
 
 const args = Deno.args.filter((a) => !a.startsWith("--"));
@@ -57,6 +59,14 @@ function setVersion(file: string, text: string): string {
   return text.replace(re, `$1${version}$2`);
 }
 
+/** The server source with its one `SERVER_VERSION = "…"` set to `version`. */
+function setServerVersion(file: string, text: string): string {
+  const re = /(SERVER_VERSION = ")[^"]*(")/g;
+  const n = text.match(re)?.length ?? 0;
+  if (n !== 1) throw new Error(`${file}: ${n} SERVER_VERSION constants, expected exactly 1`);
+  return text.replace(re, `$1${version}$2`);
+}
+
 // Preconditions.
 const branch = await git("rev-parse", "--abbrev-ref", "HEAD");
 if (branch !== "master") die(`on ${branch}, not master`);
@@ -67,6 +77,9 @@ if (await git("tag", "--list", tag)) die(`tag ${tag} already exists`);
 const changes = new Map<string, string>();
 for (const f of VERSIONED) {
   changes.set(f, setVersion(f, await Deno.readTextFile(new URL(f, ROOT))));
+}
+for (const f of SERVERS) {
+  changes.set(f, setServerVersion(f, await Deno.readTextFile(new URL(f, ROOT))));
 }
 const today = new Date().toLocaleDateString("en-CA"); // YYYY-MM-DD, local time
 try {
