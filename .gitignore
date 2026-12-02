@@ -12,3 +12,8 @@ dist/
 !.deno-desktop/config.json
 # deno task coverage output.
 coverage/
+
+# Local edit backups
+*.bak
+*.bak-*
+.bak-*/

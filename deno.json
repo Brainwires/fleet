@@ -70,7 +70,11 @@
     "out/",
     "dist/",
     ".denext/",
-    "scripts/"
+    "scripts/",
+    "plans/",
+    "CLAUDE.md",
+    "**/*.bak*",
+    "mcp/.bak-*/"
   ],
   "desktop": {
     "app": {
