@@ -41,3 +41,9 @@ The first release.
 - **`fleet-stream`.** A command-line client of Fleet's loopback event stream: one line per event,
   filtered by kind, repo, owner, pool or branch, reconnecting without gaps; made for an agent's
   monitor.
+- **Runner contracts and the runners API.** Versioned contracts and JSON Schemas for what Fleet
+  exchanges with a runner side (state, pool controls, routing, runner settings, logs, events, pool
+  health, the webhook spool and the ci ledger), with conformance fixtures; `integrations.runners`
+  lets Fleet drive a runners service over HTTP instead of local helper programs.
+- **Demo mode.** `FLEET_DEMO=1` runs Fleet on built-in data with no token and no network; the
+  screenshots come from it.
