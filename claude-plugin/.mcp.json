@@ -1,0 +1,30 @@
+{
+  "mcpServers": {
+    "fleet": {
+      "command": "deno",
+      "args": [
+        "run",
+        "--no-config",
+        "--no-prompt",
+        "--allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR",
+        "--allow-read",
+        "--allow-run=deno",
+        "${CLAUDE_PLUGIN_ROOT}/scripts/fleet-mcp-launch.ts",
+        "fleet"
+      ]
+    },
+    "ci": {
+      "command": "deno",
+      "args": [
+        "run",
+        "--no-config",
+        "--no-prompt",
+        "--allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR",
+        "--allow-read",
+        "--allow-run=deno",
+        "${CLAUDE_PLUGIN_ROOT}/scripts/fleet-mcp-launch.ts",
+        "ci"
+      ]
+    }
+  }
+}

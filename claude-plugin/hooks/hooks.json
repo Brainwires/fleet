@@ -1,0 +1,76 @@
+{
+  "description": "fleet: keeps the session looking at the self-hosted runner pools. SessionStart (startup, resume, compact) adds the pools' state and the instruction to arm fleet_watch_idle; PostToolUse on Monitor, ScheduleWakeup and the fleet / ci MCP tools names pools idle 15+ min, at most every 10 min; Stop blocks once per idle episode when a pool has been idle 30+ min (never while a Stop hook is already active). Reads Fleet's snapshot.json (else the runner scheduler's pool-state.json); silent when Fleet isn't installed, the data is over 10 min old, or on any error. Turn it off with FLEET_NUDGE=0, or per mode in claude-plugin.json in Fleet's data folder.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "deno",
+            "args": [
+              "run",
+              "--no-config",
+              "--no-prompt",
+              "--allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR,FLEET_NUDGE",
+              "--allow-read",
+              "--allow-write=${CLAUDE_PLUGIN_DATA}",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/fleet-nudge.ts",
+              "--context",
+              "--memo",
+              "${CLAUDE_PLUGIN_DATA}/nudge.json"
+            ],
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Monitor|ScheduleWakeup|mcp__plugin_fleet_fleet__.*|mcp__plugin_fleet_ci__.*|mcp__fleet__.*|mcp__ci__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "deno",
+            "args": [
+              "run",
+              "--no-config",
+              "--no-prompt",
+              "--allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR,FLEET_NUDGE",
+              "--allow-read",
+              "--allow-write=${CLAUDE_PLUGIN_DATA}",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/fleet-nudge.ts",
+              "--post-tool",
+              "--memo",
+              "${CLAUDE_PLUGIN_DATA}/nudge.json"
+            ],
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "deno",
+            "args": [
+              "run",
+              "--no-config",
+              "--no-prompt",
+              "--allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR,FLEET_NUDGE",
+              "--allow-read",
+              "--allow-write=${CLAUDE_PLUGIN_DATA}",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/fleet-nudge.ts",
+              "--stop",
+              "--memo",
+              "${CLAUDE_PLUGIN_DATA}/nudge.json"
+            ],
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
