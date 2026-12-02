@@ -1,0 +1,91 @@
+<!-- Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0. -->
+
+# Releasing Fleet
+
+A release is a tag `vX.Y.Z` on `master` and a GitHub Release with the installers for every platform,
+the Claude Code plugin archive, a `SHA256SUMS` file and the version's CHANGELOG.md notes. It takes
+four steps; nothing is published until the last one.
+
+| Step | Where            | What                                                                               |
+| ---- | ---------------- | ---------------------------------------------------------------------------------- |
+| 1    | a clean `master` | `scripts/release.ts`: version bump, changelog roll, release commit and tag         |
+| 2    | GitHub Actions   | `.github/workflows/release.yml`: checks, Windows and Linux builds, a draft release |
+| 3    | a Mac            | `scripts/release-macos.sh`: the signed, notarized .dmg, added to the draft         |
+| 4    | GitHub           | review the draft and publish it                                                    |
+
+## 1. Cut the release commit and tag
+
+Write the release's notes under `## [Unreleased]` in CHANGELOG.md and merge them to `master`. Then,
+on a clean `master`:
+
+```sh
+deno run -A scripts/release.ts X.Y.Z --dry-run   # checks and prints the plan
+deno run -A scripts/release.ts X.Y.Z --push
+```
+
+It sets the version in `deno.json`, `claude-plugin/.claude-plugin/plugin.json` and both marketplace
+files (`.claude-plugin/marketplace.json` and `claude-plugin/.claude-plugin/marketplace.json`),
+renames the Unreleased section to `## [X.Y.Z] - YYYY-MM-DD` under a new, empty Unreleased, commits
+`release: vX.Y.Z` and tags `vX.Y.Z`. It refuses a dirty tree, another branch, an existing tag or an
+empty Unreleased section. Without `--push` it stops before pushing and prints the push command.
+
+## 2. The release workflow
+
+Pushing the tag starts `.github/workflows/release.yml`, on GitHub-hosted runners:
+
+1. checks that the tag matches `deno.json`'s version and that CHANGELOG.md has the version's
+   section;
+2. runs the same checks as CI (format, lint, tests) on macOS, Windows and Linux;
+3. builds the Windows `.zip` and the Linux `.tar.gz` and `.deb` (release builds: only the
+   permissions every install needs are baked in);
+4. bundles the plugin's MCP servers (`scripts/bundle-mcp.ts`) and packs the plugin archive
+   `fleet-plugin-X.Y.Z.zip`;
+5. creates a **draft** release for the tag with those files, a `SHA256SUMS` file and the version's
+   CHANGELOG.md section as its notes (`scripts/changelog.ts`).
+
+Re-running the workflow updates the draft's files and notes; it never touches a published release.
+
+## 3. The macOS .dmg
+
+macOS builds are signed with a Developer ID and notarized, so they are built on a Mac by hand, after
+the draft exists. From a clean checkout of the tag:
+
+```sh
+git checkout vX.Y.Z
+export DENEXT_CODESIGN_IDENTITY="Developer ID Application: <Name> (<TEAMID>)"
+export DENEXT_NOTARY_PROFILE="<notarytool keychain profile>"
+scripts/release-macos.sh vX.Y.Z --dry-run   # prints every step
+scripts/release-macos.sh vX.Y.Z
+```
+
+The notary profile is one made once with `xcrun notarytool store-credentials`; the script passes its
+name to `notarytool` and reads no credentials itself. The script:
+
+1. builds the app (`denext task desktop:package`, a release build), signed and notarized;
+2. signs the `.dmg`, notarizes it (`xcrun notarytool submit --wait`) and staples the ticket;
+3. verifies it (`spctl` with the primary-signature context, `xcrun stapler validate`);
+4. adds the `.dmg`'s SHA-256 to the draft's `SHA256SUMS`;
+5. uploads the `.dmg` and `SHA256SUMS` to the draft.
+
+It needs `denext`, `gh` (signed in, with write access to the repository), `codesign`, `xcrun` and
+`spctl`, and it never publishes the release.
+
+## 4. Publish
+
+Open the draft on GitHub and check its files (the `.dmg`, the Windows `.zip`, the Linux `.tar.gz`
+and `.deb`, the plugin archive, `SHA256SUMS`) and its notes. Then publish it, on the page or with:
+
+```sh
+gh release edit vX.Y.Z --draft=false
+```
+
+## Release builds and internal builds
+
+A release build bakes only what every install needs: network access to GitHub's API and the hosts
+its job logs download from, the GitHub CLI and the system programs the app uses (by absolute path),
+and writes to its own data folder. It never runs a runner scheduler's programs.
+
+An internal build (`denext task desktop:package:internal`, `FLEET_INTERNAL=1`) adds the grants a
+build machine's local config asks for: its runner scheduler's commands, a webhook spool outside the
+data folder and its machines service. It is never used for a release; `release-macos.sh` clears
+`FLEET_INTERNAL`, and the workflow never sets it. The grants are listed in `lib/build-grants.ts`.

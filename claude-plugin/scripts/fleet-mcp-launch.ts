@@ -15,7 +15,10 @@
 // reads two settings files and nothing else, writes nothing and has no network.
 //
 // It runs from a Fleet checkout: the plugin loads in place from the marketplace added from
-// `<checkout>/claude-plugin`, and the servers are `<checkout>/mcp/`.
+// `<checkout>/claude-plugin` (or from GitHub, which clones the repo), and the servers are
+// `<checkout>/mcp/`. A release's plugin archive also carries each server bundled into one file in
+// `claude-plugin/dist/` (scripts/bundle-mcp.ts); when that is there it is started instead
+// (server-script.ts), with the same grants.
 
 import {
   chooseSettings,
@@ -31,9 +34,10 @@ import {
   SETTINGS_FILE,
   streamArgs,
 } from "./paths.ts";
+import { resolveServer, serverCandidates } from "./server-script.ts";
 
-/** The program each mode starts, in `<checkout>/mcp/`. */
-const SCRIPTS = { fleet: "fleet-mcp.ts", ci: "ci-mcp.ts", stream: "fleet-stream.ts" } as const;
+/** The ci server's module: its parser and least-privilege command (from the source or bundle). */
+type CiModule = typeof import("../../mcp/ci-mcp.ts");
 
 const OS = Deno.build.os;
 
@@ -81,13 +85,17 @@ async function main(): Promise<void> {
   );
   const cfg = parsePluginConfig(readJson(`${dataDir}${sep}${PLUGIN_CONFIG_FILE}`), home);
   const paths = machinePaths(dataDir, settings, home, OS, cfg);
-  const script = fileUrlPath(new URL(`../../mcp/${SCRIPTS[which]}`, import.meta.url), OS);
-  if (!exists(script)) {
+  const server = resolveServer(which, import.meta.url, OS, exists);
+  if (!server) {
+    const tried = serverCandidates(which, import.meta.url).map((u) => fileUrlPath(u, OS));
     fail(
-      `${script} is missing: the plugin runs from a Fleet checkout ` +
-        "(claude plugin marketplace add <checkout>/claude-plugin)",
+      `the ${which} server is missing (looked for ${tried.join(" and ")}): the plugin runs from ` +
+        "a Fleet checkout or release archive. Install it with `claude plugin marketplace add " +
+        "Brainwires/fleet` then `claude plugin install fleet@brainwires-fleet`, or from a " +
+        "checkout with `claude plugin marketplace add <checkout>/claude-plugin`",
     );
   }
+  const script = server.path;
 
   let argv: string[];
   if (which === "fleet") {
@@ -95,8 +103,11 @@ async function main(): Promise<void> {
   } else if (which === "stream") {
     argv = ["deno", ...streamArgs(paths, script, Deno.args.slice(1))];
   } else {
-    // The ci server's own parser and least-privilege command (imported only for `ci`).
-    const ci = await import("../../mcp/ci-mcp.ts");
+    // The ci server's own parser and least-privilege command (imported only for `ci`), from the
+    // same file the server runs from: the bundle exports them too.
+    const ci: CiModule = server.bundled
+      ? await import(server.url.href)
+      : await import("../../mcp/ci-mcp.ts");
     const parsed = ci.ciPathsFromArgs(ciServerFlags(paths, cfg.ci));
     if (typeof parsed === "string") fail(`${PLUGIN_CONFIG_FILE}: ${parsed}`);
     argv = ci.serverCommand(parsed, script);
