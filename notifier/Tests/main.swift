@@ -28,12 +28,12 @@ check(parseCommand(["--help"]), .help, "--help")
 // A full post, both spellings.
 check(
   parseCommand([
-    "--title", "Pool mac-arm", "--body", "queued 16m", "--subtitle", "watchdog", "--id",
-    "stuck:mac-arm", "--url", "fleet://alerts/stuck",
+    "--title", "Pool mac-aarch64", "--body", "queued 16m", "--subtitle", "watchdog", "--id",
+    "stuck:mac-aarch64", "--url", "fleet://alerts/stuck",
   ]),
   .post(
     PostRequest(
-      title: "Pool mac-arm", body: "queued 16m", subtitle: "watchdog", id: "stuck:mac-arm",
+      title: "Pool mac-aarch64", body: "queued 16m", subtitle: "watchdog", id: "stuck:mac-aarch64",
       url: "fleet://alerts/stuck")),
   "every option")
 check(

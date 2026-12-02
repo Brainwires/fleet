@@ -16,7 +16,7 @@ export interface JobRow {
   readonly url: string | null;
   readonly lane: Lane;
   readonly target: JobTarget;
-  /** The pool's short name (`mac-arm`, an unknown pool label as is), or `github`. */
+  /** The pool's short name (`mac-aarch64`, an unknown pool label as is), or `github`. */
   readonly pool: string;
   /** The runner's name while running. */
   readonly runner: string | null;

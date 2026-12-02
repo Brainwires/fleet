@@ -62,27 +62,27 @@ Deno.test("view: counts, pools, lanes, alerts and finished jobs from the fixture
     <FleetView snapshot={snap} now={NOW} onOpen={(u) => opened.push(u)} onRefresh={() => {}} />,
   );
   const html = screen.html();
-  // The summary: 2 running, 3 queued, red because win-x64 is unhealthy.
+  // The summary: 2 running, 3 queued, red because win-amd64 is unhealthy.
   assertStringIncludes(html, "sev-alert");
   assertEquals(one(screen.container, ".count-run .num")?.textContent, "2");
   assertEquals(one(screen.container, ".count-q .num")?.textContent, "3");
-  // One card per pool (per host: win-x64 and win-x64-pc share a label) plus GitHub-hosted.
+  // One card per pool (per host: win-amd64 and win-amd64-pc share a label) plus GitHub-hosted.
   const names = all(screen.container, ".pool-name").map((n) => n.textContent);
   assertEquals(names, [
-    "mac-arm",
-    "mac-x64",
-    "linux-x64",
-    "linux-x64-2204",
-    "linux-x64-docker",
-    "win-arm64",
-    "win-x64",
-    "win-x64-pc",
+    "mac-aarch64",
+    "mac-amd64",
+    "linux-amd64",
+    "linux-amd64-2204",
+    "linux-amd64-docker",
+    "win-aarch64",
+    "win-amd64",
+    "win-amd64-pc",
     "GitHub-hosted",
   ]);
   assertStringIncludes(html, "pool pool-unhealthy");
   assertStringIncludes(html, "the Windows guest on host-b unreachable");
   assertStringIncludes(html, "pool pool-paused");
-  // linux-x64: 3 slots, 3 busy pips; its oldest queued job waited 47 min.
+  // linux-amd64: 3 slots, 3 busy pips; its oldest queued job waited 47 min.
   const linux = all(screen.container, ".pool")[2];
   assertEquals(all(linux, ".pip").length, 3);
   assertEquals(all(linux, ".pip-on").length, 3);
@@ -90,10 +90,10 @@ Deno.test("view: counts, pools, lanes, alerts and finished jobs from the fixture
   // Lanes: the running jobs with their pools and ticking times.
   const lanes = all(screen.container, ".lane");
   assertStringIncludes(lanes[0].textContent ?? "", "coverage");
-  assertStringIncludes(lanes[0].textContent ?? "", "linux-x64-docker");
+  assertStringIncludes(lanes[0].textContent ?? "", "linux-amd64-docker");
   assertStringIncludes(lanes[0].textContent ?? "", "45m 39s");
   assertStringIncludes(lanes[0].textContent ?? "", "train/4.17");
-  // Queued: deno's two runs waiting for jobs, and denext's late jobs flagged. linux-x64 has every
+  // Queued: deno's two runs waiting for jobs, and denext's late jobs flagged. linux-amd64 has every
   // slot busy, so its long waits are capacity waits (amber), not faults.
   assertStringIncludes(lanes[1].textContent ?? "", "queued, no jobs yet");
   assertEquals(all(lanes[1], ".job-queued-long").length, 0);
@@ -194,7 +194,7 @@ const EVENTS: FleetEvent[] = [
     repo: "Brainwires/denext",
     workflow: "CI",
     job: "check",
-    text: "queued for linux-x64",
+    text: "queued for linux-amd64",
     url: "https://github.com/Brainwires/denext/actions/runs/1/job/11",
     branch: "development",
   },
@@ -226,9 +226,9 @@ const EVENTS: FleetEvent[] = [
     sev: "warn",
     kind: "pool-health",
     repo: "",
-    workflow: "pool win-x64",
+    workflow: "pool win-amd64",
     job: null,
-    text: "win-x64 paused",
+    text: "win-amd64 paused",
     url: null,
   },
 ];
@@ -259,7 +259,7 @@ Deno.test("event log: lines with a glyph mark, filters, search, and links out", 
   await screen.fireEvent.click(problemsBtn);
   assertEquals(lines().map((l) => one(l, ".ev-text")?.textContent), [
     'finished: failure at step "Run tests"',
-    "win-x64 paused",
+    "win-amd64 paused",
   ]);
   await screen.fireEvent.click(allBtn);
   // By repo.
@@ -395,7 +395,7 @@ Deno.test("view: a self-hosted card opens its busy runners on demand", async () 
   );
   const card = () =>
     all(screen.container, ".pool").find((p) =>
-      one(p, ".pool-name")?.textContent === "linux-x64-docker"
+      one(p, ".pool-name")?.textContent === "linux-amd64-docker"
     )!;
   // Compact by default: the load is a toggle, no runner rows.
   const toggle = one(card(), ".pool-toggle")!;
@@ -404,7 +404,7 @@ Deno.test("view: a self-hosted card opens its busy runners on demand", async () 
   assertFalse((card().getAttribute("class") ?? "").includes("pool-open"));
   // A pool with nothing running has no toggle.
   const macX64 = all(screen.container, ".pool").find((p) =>
-    one(p, ".pool-name")?.textContent === "mac-x64"
+    one(p, ".pool-name")?.textContent === "mac-amd64"
   )!;
   assertEquals(one(macX64, ".pool-toggle"), undefined);
   await screen.fireEvent.click(toggle);
@@ -413,7 +413,7 @@ Deno.test("view: a self-hosted card opens its busy runners on demand", async () 
   assertEquals(rows.length, 1);
   assertEquals(
     one(rows[0], ".runner-name")?.getAttribute("title"),
-    "denext-linux-x64-docker-1-1794415456",
+    "denext-linux-amd64-docker-1-1794415456",
   );
   assertStringIncludes(one(rows[0], ".runner-job")!.textContent, "coverage");
   await screen.fireEvent.click(one(card(), ".pool-toggle")!);
@@ -488,7 +488,7 @@ Deno.test("view: a pool's pause durations are one compact segmented group", asyn
   assertEquals(durs[0].getAttribute("title"), "Pause for 60 seconds");
   await screen.fireEvent.click(durs[1]);
   await screen.fireEvent.click(all(card, ".ctl")[0]);
-  assertEquals(asked, [{ kind: "pause", pool: "mac-arm", seconds: 120 }]);
+  assertEquals(asked, [{ kind: "pause", pool: "mac-aarch64", seconds: 120 }]);
   // The GitHub panel has no pool controls.
   assertEquals(one(one(screen.container, ".pool-github")!, ".ctl"), undefined);
   await screen.unmount();
@@ -508,9 +508,9 @@ Deno.test("event log: a start reads short, the runner trimmed apart with a toolt
       ...base,
       seq: 11,
       kind: "started",
-      text: "started on mac-arm on denext-mac-arm-1-1794415653",
+      text: "started on mac-aarch64 on denext-mac-aarch64-1-1794415653",
     },
-    { ...base, seq: 12, kind: "started", text: "started on linux-x64" },
+    { ...base, seq: 12, kind: "started", text: "started on linux-amd64" },
   ];
   const screen = await render(
     <FleetView
@@ -524,13 +524,13 @@ Deno.test("event log: a start reads short, the runner trimmed apart with a toolt
   const texts = all(one(screen.container, ".log")!, ".ev-text");
   assertEquals(texts.map((t) => t.textContent), [
     "started · GitHub #1000058781",
-    "started · mac-arm · denext-mac-arm-1-1794415653",
-    "started · linux-x64",
+    "started · mac-aarch64 · denext-mac-aarch64-1-1794415653",
+    "started · linux-amd64",
   ]);
   assertEquals(one(texts[0], ".ev-runner")?.getAttribute("title"), "GitHub Actions 1000058781");
   assertEquals(
     one(texts[1], ".ev-runner")?.getAttribute("title"),
-    "denext-mac-arm-1-1794415653",
+    "denext-mac-aarch64-1-1794415653",
   );
   assertEquals(texts[0].getAttribute("title"), events[0].text);
   // The job column keeps its full text as a title.
@@ -540,14 +540,17 @@ Deno.test("event log: a start reads short, the runner trimmed apart with a toolt
 
 Deno.test("format: shortRunner, githubImage and eventText", () => {
   assertEquals(shortRunner("GitHub Actions 1000058781"), "#1000058781");
-  assertEquals(shortRunner("denext-mac-arm-1-17944"), "denext-mac-arm-1-17944");
+  assertEquals(shortRunner("denext-mac-aarch64-1-17944"), "denext-mac-aarch64-1-17944");
   assertEquals(githubImage(["macos-15-intel"]), "macos-15-intel");
-  assertEquals(githubImage(["self-hosted", "denext-linux-x64"]), null);
+  assertEquals(githubImage(["self-hosted", "denext-linux-amd64"]), null);
   assertEquals(githubImage(undefined), null);
   assertEquals(eventText("started on GitHub-hosted on GitHub Actions 7"), {
     text: "started · GitHub",
     runner: "GitHub Actions 7",
   });
-  assertEquals(eventText("started on linux-x64"), { text: "started · linux-x64", runner: null });
+  assertEquals(eventText("started on linux-amd64"), {
+    text: "started · linux-amd64",
+    runner: null,
+  });
   assertEquals(eventText("finished: success"), { text: "finished: success", runner: null });
 });

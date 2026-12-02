@@ -11,6 +11,7 @@ import {
   CI_NOTICES_FILE,
   ciEvent,
   ciLedgerDir,
+  ciLedgersReader,
   ciLedgerTail,
   type CiRecord,
   ownershipOf,
@@ -116,35 +117,35 @@ const ALLOWLIST = {
   any_ref_events: ["push", "workflow_dispatch", "pull_request"],
   refs: ["development", "train/*", "fix/*", "feat/*", "pretest/*"],
   tags: true,
-  widened_labels: ["denext-linux-x64", "denext-macos-arm64"],
+  widened_labels: ["denext-linux-amd64", "denext-macos-arm64"],
 };
 
 const HEALTH = {
   checked_at_epoch: Math.floor((NOW - 30_000) / 1000),
   scheduler: { healthy: true, reason: "ok" },
   pools: {
-    "mac-arm": {
+    "mac-aarch64": {
       healthy: true,
       reason: "ok",
       label: "denext-macos-arm64",
       slots: 2,
-      runner_prefix: "denext-mac-arm-",
+      runner_prefix: "denext-mac-aarch64-",
       labels: ["denext-macos-arm64"],
     },
-    "linux-x64": {
+    "linux-amd64": {
       healthy: true,
       reason: "ok",
-      label: "denext-linux-x64",
+      label: "denext-linux-amd64",
       slots: 3,
-      runner_prefix: "denext-linux-x64-",
-      labels: ["denext-linux-x64"],
+      runner_prefix: "denext-linux-amd64-",
+      labels: ["denext-linux-amd64"],
     },
-    "win-arm64": {
+    "win-aarch64": {
       healthy: true,
       reason: "ok",
       label: "denext-windows-arm64",
       slots: 2,
-      runner_prefix: "denext-win-arm64-",
+      runner_prefix: "denext-win-aarch64-",
       labels: ["denext-windows-arm64"],
     },
   },
@@ -153,7 +154,7 @@ const HEALTH = {
 function env(routes: Record<string, Answer> = {}, snap: AgentSnapshot | null = null): Env {
   const files = new Map<string, string>();
   files.set("/ops/allowlist.json", JSON.stringify(ALLOWLIST));
-  files.set("/ops/tunables.conf", "RAM_BUDGET_GB=16\nMINI_VM_MAX=2\n");
+  files.set("/ops/tunables.conf", "RAM_BUDGET_GB=16\nSHARED_VM_MAX=2\n");
   files.set(`${RUNNERS}/health.json`, JSON.stringify(HEALTH));
   if (snap) files.set(`${DATA}/snapshot.json`, JSON.stringify(snap));
   const clock = { t: NOW };
@@ -164,7 +165,7 @@ function env(routes: Record<string, Answer> = {}, snap: AgentSnapshot | null = n
       runnersDir: RUNNERS,
       allowlist: "/ops/allowlist.json",
       tunables: "/ops/tunables.conf",
-      shared: { name: "mini", pools: ["mac-arm", "win-arm64"], max: "MINI_VM_MAX" },
+      shared: { name: "mac-box", pools: ["mac-aarch64", "win-aarch64"], max: "SHARED_VM_MAX" },
     },
     github: gh,
     now: () => clock.t,
@@ -212,8 +213,8 @@ const ghJob = (id: number, runId: number, over: Partial<GhJob> = {}): GhJob => (
   name: `job-${id}`,
   status: "completed",
   conclusion: "success",
-  labels: ["self-hosted", "denext-linux-x64"],
-  runner_name: "denext-linux-x64-2-17",
+  labels: ["self-hosted", "denext-linux-amd64"],
+  runner_name: "denext-linux-amd64-2-17",
   created_at: ISO(NOW - 9 * 60_000),
   started_at: ISO(NOW - 8 * 60_000),
   completed_at: ISO(NOW - 2 * 60_000),
@@ -270,7 +271,7 @@ Deno.test("guards: [skip ci] markers, picker jobs", () => {
 
 Deno.test("guards: the allowlist pre-check names what every pool accepts", () => {
   const allow = parseAllowlist(ALLOWLIST)!;
-  const labels = ["denext-macos-arm64", "denext-linux-x64", "denext-windows-arm64"];
+  const labels = ["denext-macos-arm64", "denext-linux-amd64", "denext-windows-arm64"];
   assertEquals(vetDispatchRef(allow, REPO, "fix/x", "main", false, labels).served, "all");
   assertEquals(vetDispatchRef(allow, REPO, "main", "main", false, labels).served, "all");
   assertEquals(vetDispatchRef(allow, REPO, "v1.2.3", "main", true, labels).served, "all");
@@ -575,20 +576,39 @@ Deno.test("ci_cancel: another agent's run only with superseded_by; the reason is
   );
 });
 
-Deno.test("mutations need the runner folder for their audit line", async () => {
-  const e = env(dispatchRoutes());
+Deno.test("without a runner scheduler: mutations work, guarded and audited in the data folder", async () => {
+  const e = env(dispatchRoutes({
+    [`/repos/${REPO}/actions/runs/777`]: () => ghRun(777),
+    [jobsRoute(777)]: { jobs: [] },
+  }));
   const tools = new CiTools({
     ...e.tools.deps,
-    paths: { ...e.tools.deps.paths, runnersDir: null },
+    paths: { dataDir: DATA, runnersDir: null, allowlist: null, tunables: null, shared: null },
   });
-  let msg = "";
-  try {
-    await (tools as unknown as LooseTools).dispatch(dispatchArgs());
-  } catch (err) {
-    msg = (err as Error).message;
-  }
-  assertStringIncludes(msg, "--runners-dir");
-  assertEquals(e.gh.posts.length, 0);
+  assertEquals(tools.ledgerDir(), DATA);
+  const r = await (tools as unknown as LooseTools).dispatch(dispatchArgs());
+  assertEquals([r.ok, r.run_id], [true, 777]);
+  assertEquals(r.allowlist?.checked, false, "no allowlist: not checked, not refused");
+  assertEquals(e.gh.posts.length, 1);
+  // The audit line is in the data folder, nothing in a runner folder.
+  const audit = (e.files.get(`${DATA}/${CI_AUDIT_FILE}`) ?? "").split("\n").filter(Boolean)
+    .map((l) => parseCiLine(l)!);
+  assertEquals(audit.length, 1);
+  assert(audit[0].kind === "audit" && audit[0].ok && audit[0].op === "dispatch");
+  assertEquals(audit[0].run_id, 777);
+  assertFalse([...e.files.keys()].some((k) => k.startsWith(`${RUNNERS}/ci-`)));
+  // Ownership reads it back from there: another agent's cancel needs superseded_by.
+  assertEquals((await tools.ownership()).get(777)?.owner, "agent-7");
+  // A guard still refuses (a ref GitHub doesn't have), and the refusal is audited there too.
+  const missing = await (tools as unknown as LooseTools).dispatch(
+    dispatchArgs({ ref: "fix/nothing" }),
+  );
+  assertEquals(missing.ok, false);
+  assertEquals(e.gh.posts.length, 1, "nothing more dispatched");
+  assertEquals(
+    (e.files.get(`${DATA}/${CI_AUDIT_FILE}`) ?? "").split("\n").filter(Boolean).length,
+    2,
+  );
 });
 
 // ---- reads ----
@@ -602,7 +622,7 @@ Deno.test("ci_status: jobs with runner, pool, queue wait, failed step and annota
         ghJob(2, 700, {
           name: "macos-tests",
           conclusion: "failure",
-          runner_name: "denext-mac-arm-1-99",
+          runner_name: "denext-mac-aarch64-1-99",
           labels: ["self-hosted", "denext-macos-arm64"],
           steps: [
             { name: "Checkout", status: "completed", conclusion: "success" },
@@ -643,8 +663,8 @@ Deno.test("ci_status: jobs with runner, pool, queue wait, failed step and annota
   const [picker, mac, queued] = s.jobs;
   assertEquals(picker.picker, true);
   assertEquals([mac.pool, mac.runner, mac.failed_step], [
-    "mac-arm",
-    "denext-mac-arm-1-99",
+    "mac-aarch64",
+    "denext-mac-aarch64-1-99",
     "Run tests",
   ]);
   assertEquals(mac.queue_wait_s, 60);
@@ -772,11 +792,11 @@ const pool = (id: string, slots: number, busy: number, queued = 0) => ({
   oldest_queued_since: queued ? ISO(NOW - 120_000) : null,
 });
 
-Deno.test("ci_capacity: free slots, GitHub family saturation, the mini's shared budget", async () => {
+Deno.test("ci_capacity: free slots, GitHub family saturation, the mac-box's shared budget", async () => {
   const e = env(
     {},
     agentSnap({
-      pools: [pool("mac-arm", 2, 1, 1), pool("win-arm64", 2, 0), pool("linux-x64", 3, 1), {
+      pools: [pool("mac-aarch64", 2, 1, 1), pool("win-aarch64", 2, 0), pool("linux-amd64", 3, 1), {
         ...pool("github", 0, 0),
         slots: null,
       }],
@@ -791,7 +811,7 @@ Deno.test("ci_capacity: free slots, GitHub family saturation, the mini's shared 
   const c = await T(e).capacity();
   assertEquals(c.stale, false);
   assertEquals(c.free_slots, 1 + 2 + 2);
-  assertEquals(c.pools.find((p: Loose) => p.pool === "mac-arm")?.oldest_queued_s, 120);
+  assertEquals(c.pools.find((p: Loose) => p.pool === "mac-aarch64")?.oldest_queued_s, 120);
   assertEquals(c.github.saturated, ["macos"]);
   const mac = c.github.families.find((f: Loose) => f.family === "macos")!;
   assertEquals([mac.queued, mac.oldest_queued_s], [2, 300]);
@@ -1042,10 +1062,10 @@ Deno.test("ledger: lines parse, garbage doesn't, events read well", () => {
   assertFalse(ciEvent(refused).text.includes("\n"));
   assertFalse(ciEvent(refused).text.includes("‮"));
   assertEquals(
-    ciLedgerDir("~/.denext-runners/health.json", "/Users/x"),
-    "/Users/x/.denext-runners",
+    ciLedgerDir("~/.runners/health.json", "/home/x"),
+    "/home/x/.runners",
   );
-  assertEquals(ciLedgerDir(null, "/Users/x"), null);
+  assertEquals(ciLedgerDir(null, "/home/x"), null);
 });
 
 Deno.test("ledger: the tail returns what's new, survives a rotation", async () => {
@@ -1076,6 +1096,42 @@ Deno.test("ledger: the tail returns what's new, survives a rotation", async () =
     assertEquals((await read()).map((r) => r.run_id), [4]);
   } finally {
     await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("ledger: Fleet reads the scheduler's folder and its own data folder, each once", async () => {
+  const sched = await Deno.makeTempDir();
+  const data = await Deno.makeTempDir();
+  try {
+    const line = (run: number, at: number) =>
+      JSON.stringify({
+        v: 1,
+        kind: "audit",
+        at,
+        op: "dispatch",
+        ok: true,
+        owner: "a",
+        purpose: "pre-test",
+        repo: REPO,
+        run_id: run,
+      }) + "\n";
+    const dirs: (string | null)[] = [sched, data];
+    const read = ciLedgersReader(() => dirs);
+    await Deno.writeTextFile(`${sched}/${CI_AUDIT_FILE}`, line(1, NOW + 2));
+    await Deno.writeTextFile(`${data}/${CI_AUDIT_FILE}`, line(2, NOW + 1));
+    assertEquals((await read()).map((r) => r.run_id), [2, 1], "merged in time order");
+    // No scheduler: the data folder alone; the same folder twice is read once.
+    dirs[0] = null;
+    await Deno.writeTextFile(`${data}/${CI_AUDIT_FILE}`, line(3, NOW + 3), { append: true });
+    assertEquals((await read()).map((r) => r.run_id), [3]);
+    dirs[0] = data;
+    dirs[1] = `${data}/`;
+    await Deno.writeTextFile(`${data}/${CI_AUDIT_FILE}`, line(4, NOW + 4), { append: true });
+    const again = (await read()).map((r) => r.run_id);
+    assertEquals(again.filter((id) => id === 4).length, 1);
+  } finally {
+    await Deno.remove(sched, { recursive: true });
+    await Deno.remove(data, { recursive: true });
   }
 });
 
@@ -1180,10 +1236,24 @@ Deno.test("arguments: paths, the shared budget, and the least-privilege command"
   assert(cmd.includes("--no-config") && cmd.includes("--allow-env=GH_TOKEN,GITHUB_TOKEN"));
   assert(cmd.find((a) => a.startsWith("--allow-net="))!.startsWith("--allow-net=api.github.com,"));
   assertFalse(cmd.some((a) => a === "-A" || a === "--allow-all"));
-  // Without a runner folder: no write grant (and every mutation is refused).
-  const ro = ciPathsFromArgs(["--data-dir", "/d"]);
-  assert(typeof ro !== "string" && ro.runnersDir === null);
-  assertFalse(serverCommand(ro, "/x").some((a) => a.startsWith("--allow-write")));
+  // Without a runner folder: the ledger's write grant is in the data folder, and nothing else.
+  const plain = ciPathsFromArgs(["--data-dir", "/d/"]);
+  assert(typeof plain !== "string" && plain.runnersDir === null);
+  const plainCmd = serverCommand(plain, "/x");
+  assertEquals(
+    plainCmd.find((a) => a.startsWith("--allow-write="))!.slice(14).split(","),
+    ["/d/ci-audit.log", "/d/ci-audit.log.1", "/d/ci-notices.jsonl", "/d/ci-notices.jsonl.1"],
+  );
+  assertEquals(plainCmd.filter((a) => a.startsWith("--allow-write")).length, 1);
+  assertFalse(plainCmd.includes("--runners-dir"));
+  // gh: the OS's own paths only, read and run.
+  const win = serverCommand(plain, "/x", "windows");
+  assert(win.includes("--allow-run=C:\\Program Files\\GitHub CLI\\gh.exe"));
+  const linux = serverCommand(plain, "/x", "linux");
+  assert(linux.includes("--allow-run=/usr/bin/gh,/usr/local/bin/gh"));
+  assert(
+    linux.find((a) => a.startsWith("--allow-read="))!.endsWith(",/usr/bin/gh,/usr/local/bin/gh"),
+  );
 });
 
 // ---- the flake-hunt gate guard, the dispatch answer ----

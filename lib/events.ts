@@ -132,8 +132,8 @@ export interface HealthMemo {
   readonly clearedAt?: number;
 }
 
-/** How long a health problem must stay gone before its RECOVERED event (2026-11-23: mac-arm's VM
- * limit flipped blocked / recovered every few seconds while VMs booted). */
+/** How long a health problem must stay gone before its RECOVERED event (a host's VM limit can flip
+ * blocked / recovered every few seconds while VMs boot). */
 export const HEALTH_RECOVER_HOLD_MS = 60_000;
 
 /** An alert that stays raised is logged again after this long (a reminder, not a repeat). */

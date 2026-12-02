@@ -25,7 +25,7 @@ The variable's value is one JSON object:
   "v": 1,
   "checked_at": 1794418000,
   "pools": {
-    "example-linux-x64": {
+    "example-linux-amd64": {
       "ok": true,
       "reason": "",
       "since": 1794300000,
@@ -35,18 +35,18 @@ The variable's value is one JSON object:
     }
   },
   "hosts": {
-    "linux-x64": {
-      "label": "example-linux-x64",
+    "linux-amd64": {
+      "label": "example-linux-amd64",
       "ok": true,
       "reason": "",
       "since": 1794300000,
       "slots": 3,
       "busy": 1,
       "paused": false,
-      "runner_prefix": "example-linux-x64-"
+      "runner_prefix": "example-linux-amd64-"
     }
   },
-  "alerts": [{ "at": 1794417900, "pool": "linux-x64", "msg": "guest unreachable" }]
+  "alerts": [{ "at": 1794417900, "pool": "linux-amd64", "msg": "guest unreachable" }]
 }
 ```
 
@@ -81,13 +81,13 @@ settings' `integrations.runnerScheduler.localHealthFile` names it (`~/` allowed)
 {
   "checked_at_epoch": 1794418060,
   "pools": {
-    "linux-x64": {
+    "linux-amd64": {
       "healthy": true,
       "reason": "",
       "since_epoch": 1794300000,
-      "label": "example-linux-x64",
+      "label": "example-linux-amd64",
       "slots": 3,
-      "runner_prefix": "example-linux-x64-"
+      "runner_prefix": "example-linux-amd64-"
     }
   }
 }

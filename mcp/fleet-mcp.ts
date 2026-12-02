@@ -10,12 +10,12 @@
 //     mcp/fleet-mcp.ts --data-dir <data dir> [--hooks-dir <spool dir>] [--health-file <file>] \
 //     [--logs-dir <runner scheduler log folder>] [--runners-dir <runner scheduler folder>]
 //
-// (`deno task mcp` does, for macOS's data folder; the Settings view shows the command for this
+// (`deno task mcp` does, for this OS's data folder; the Settings view shows the command for this
 // machine.) Tools: fleet_status, fleet_runs, fleet_jobs, fleet_events, fleet_wait (also
 // `until: "idle"`), fleet_watch_idle, fleet_watch_health, fleet_pool_health, fleet_pool_history,
 // fleet_machines, fleet_runner_log (with --logs-dir). `--runners-dir` (read-only) lets fleet_jobs
 // name a self-hosted job's runner from the scheduler's slot files before GitHub reports it, and
-// the owner filters read the ci server's audit log there. Every answer
+// the owner filters read the ci server's audit log there (else in the data folder). Every answer
 // carries its freshness (`as_of`, `stale`, `warning`); fleet_status names the watched owners.
 //
 // Event-driven: fleet_wait and the realtime subscriptions wake on file events (`Deno.watchFs` on
@@ -42,13 +42,13 @@ import {
 } from "./stdio.ts";
 import {
   AGENT_SNAPSHOT_FILE,
-  APP_ID,
   HISTORY_FILE,
   JOURNAL_FILE,
   JOURNAL_OLD_FILE,
   LOG_FILE,
   MACHINES_FILE,
 } from "../lib/agent-files.ts";
+import { fleetDataDir, grantedEnv } from "../lib/data-dir.ts";
 import { type AgentPoolStart, type AgentSnapshot, agentStart } from "../lib/agent-snapshot.ts";
 import { currentPoolStarts, parsePoolState, parseSlotJob } from "../lib/pool-state.ts";
 import { CI_AUDIT_FILE, CI_LEDGER_READ_MAX, ownershipOf, parseCiText } from "../lib/ci-ledger.ts";
@@ -415,10 +415,12 @@ export class FleetFiles {
     return out;
   }
 
-  /** Run id → `ci` owner from the ci server's audit log (`--runners-dir`), cached by mtime. */
+  /**
+   * Run id → `ci` owner from the ci server's audit log (in `--runners-dir`, else in the data
+   * folder, as the ci server writes it), cached by mtime.
+   */
   async ledgerOwners(): Promise<Map<number, string>> {
-    const dir = this.paths.runnersDir?.replace(/\/$/, "") ?? null;
-    if (!dir) return new Map();
+    const dir = (this.paths.runnersDir ?? this.paths.dataDir).replace(/\/$/, "");
     const path = `${dir}/${CI_AUDIT_FILE}`;
     let st: Deno.FileInfo;
     try {
@@ -620,7 +622,8 @@ export const TOOLS = [
         },
         pool: {
           type: "string",
-          description: "Pool short name (`mac-arm`, `linux-x64`, `win-x64`, …) or `github`.",
+          description:
+            "Pool short name (`mac-aarch64`, `linux-amd64`, `win-amd64`, …) or `github`.",
         },
         branch: { type: "string", description: "Exact branch name." },
         since: {
@@ -1741,13 +1744,8 @@ export function pathsFromArgs(args: readonly string[]): FleetPaths | string {
     }
     return undefined;
   };
-  let home: string | undefined;
-  // HOME only when already granted: the registered command passes every path instead.
-  if (Deno.permissions.querySync({ name: "env", variable: "HOME" }).state === "granted") {
-    home = Deno.env.get("HOME");
-  }
-  const dataDir = get("--data-dir") ??
-    (home ? `${home}/Library/Application Support/${APP_ID}` : undefined);
+  // The environment only when already granted: the registered command passes every path instead.
+  const dataDir = get("--data-dir") ?? fleetDataDir(Deno.build.os, grantedEnv);
   if (!dataDir) {
     return "usage: fleet-mcp.ts --data-dir <dir> [--hooks-dir <dir>] [--health-file <file>] " +
       "[--logs-dir <dir>] [--runners-dir <dir>]";

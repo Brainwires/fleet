@@ -58,9 +58,9 @@ const job = (id: number, runId: number, over: Partial<AgentJob> = {}): AgentJob 
   started_at: ISO(NOW - 8 * 60_000),
   completed_at: null,
   html_url: `https://github.com/Brainwires/denext/actions/runs/${runId}/job/${id}`,
-  labels: ["self-hosted", "denext-linux-x64"],
-  runner_name: "denext-linux-x64-1-1",
-  pool: "linux-x64",
+  labels: ["self-hosted", "denext-linux-amd64"],
+  runner_name: "denext-linux-amd64-1-1",
+  pool: "linux-amd64",
   steps: [{ name: "Set up job", status: "completed", conclusion: "success" }],
   failed_step: null,
   failure_annotation: null,
@@ -87,8 +87,8 @@ function snap(over: Partial<AgentSnapshot> = {}): AgentSnapshot {
     summary: { running: 2, queued: 1, severity: "ok", reasons: [] },
     pools: [
       {
-        id: "linux-x64",
-        label: "denext-linux-x64",
+        id: "linux-amd64",
+        label: "denext-linux-amd64",
         state: "ok",
         reason: "",
         slots: 3,
@@ -112,8 +112,8 @@ function snap(over: Partial<AgentSnapshot> = {}): AgentSnapshot {
       },
     ],
     hosts: [{
-      id: "linux-x64",
-      label: "denext-linux-x64",
+      id: "linux-amd64",
+      label: "denext-linux-amd64",
       ok: true,
       paused: false,
       reason: "",
@@ -160,7 +160,7 @@ const ev = (seq: number, over: Partial<FleetEvent> = {}): FleetEvent => ({
   repo: "Brainwires/denext",
   workflow: "CI",
   job: `job-${seq}`,
-  text: "started on linux-x64",
+  text: "started on linux-amd64",
   url: null,
   ...over,
 });
@@ -243,7 +243,7 @@ Deno.test("agent snapshot: written after each poll, no token, runs + jobs with f
   const failed = second.jobs.find((j) => j.job_id === jobs[0].id)!;
   assertEquals(failed.failed_step, "Run coverage");
   assertEquals(failed.steps.length, 2);
-  assertEquals(failed.pool, "linux-x64-docker");
+  assertEquals(failed.pool, "linux-amd64-docker");
   // The journal got the new events, numbered after the journal's last seq (40), in order.
   assert(journal.length > 0);
   assertEquals(journal[0].seq, 41);
@@ -332,7 +332,7 @@ Deno.test("fleet_status: pools, hosts, queue and oldest wait, rate, watchdog", (
   const s = statusResult(snap(), NOW, {
     watchdog: {
       checked_at_epoch: (NOW - 30_000) / 1000,
-      pools: { "linux-x64": { healthy: false, reason: "disk" } },
+      pools: { "linux-amd64": { healthy: false, reason: "disk" } },
     },
     hooksSpoolAt: NOW - 5_000,
   }) as Any;
@@ -340,12 +340,12 @@ Deno.test("fleet_status: pools, hosts, queue and oldest wait, rate, watchdog", (
     running: 2,
     queued: 1,
     oldest_wait_s: 240,
-    oldest_wait_pool: "linux-x64",
+    oldest_wait_pool: "linux-amd64",
   });
   assertEquals(s.rate.remaining, 4321);
   assertEquals(s.pools[0].oldest_wait_s, 240);
-  assertEquals(s.hosts[0].id, "linux-x64");
-  assertEquals(s.watchdog.pools["linux-x64"], { healthy: false, reason: "disk" });
+  assertEquals(s.hosts[0].id, "linux-amd64");
+  assertEquals(s.watchdog.pools["linux-amd64"], { healthy: false, reason: "disk" });
   assertEquals(s.watchdog.age_s, 30);
   assertEquals(s.hooks_spool.age_s, 5);
   assertEquals(s.fleet_running, true);
@@ -777,10 +777,10 @@ Deno.test("fleet_status: each pool's start state, read from the scheduler's file
   const s = statusResult(snap(), NOW, {
     watchdog: null,
     hooksSpoolAt: null,
-    starts: { "linux-x64": start },
+    starts: { "linux-amd64": start },
   }) as Any;
   assertEquals(s.scheduler_state, "current");
-  const pool = s.pools.find((p: Any) => p.id === "linux-x64");
+  const pool = s.pools.find((p: Any) => p.id === "linux-amd64");
   assertEquals(pool.start, {
     state: "blocked",
     code: "ram",

@@ -164,7 +164,7 @@ const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
  * Whether a scheduler line is about `pool`: `pool <p>` / `pool=<p>` / `<p>:` / `<p>/<slot>` as a
- * whole word (so `linux-x64` doesn't take `linux-x64-docker`'s lines).
+ * whole word (so `linux-amd64` doesn't take `linux-amd64-docker`'s lines).
  */
 export function schedulerLineFor(line: string, pool: string): boolean {
   const p = escape(pool);

@@ -152,12 +152,12 @@ Deno.test("matching: by base name; a rename-replace write is heard by its destin
     "pool-state.json",
   ]);
   // Prefixes: a pause file, but not the bare prefix.
-  assertEquals(matchedNames({ kind: "create", paths: ["/r/paused-win-x64"] }, t), [
-    "paused-win-x64",
+  assertEquals(matchedNames({ kind: "create", paths: ["/r/paused-win-amd64"] }, t), [
+    "paused-win-amd64",
   ]);
   assertEquals(matchedNames({ kind: "create", paths: ["/r/paused-"] }, t), []);
   // Unrelated churn in the folder, and reads, count for nothing.
-  assertEquals(matchedNames({ kind: "modify", paths: ["/r/lock-linux-x64-1"] }, t), []);
+  assertEquals(matchedNames({ kind: "modify", paths: ["/r/lock-linux-amd64-1"] }, t), []);
   assertEquals(matchedNames({ kind: "access", paths: ["/r/health.json"] }, t), []);
   // A name is reported once.
   assertEquals(
@@ -202,14 +202,14 @@ Deno.test("watch: events become one debounced change; unrelated files are ignore
   assertEquals(watches.size, 1, "targets on one folder share a watch");
   assertEquals(w.watching, 1);
   const f = watches.get("/r")!;
-  f.push({ kind: "modify", paths: ["/r/lock-linux-x64-1"] });
+  f.push({ kind: "modify", paths: ["/r/lock-linux-amd64-1"] });
   f.push({ kind: "rename", paths: ["/r/.tmp.1", "/r/health.json"] });
   f.push({ kind: "rename", paths: ["/r/.tmp.2", "/r/pool-state.json"] });
-  f.push({ kind: "create", paths: ["/r/paused-mac-arm"] });
+  f.push({ kind: "create", paths: ["/r/paused-mac-aarch64"] });
   await drain();
   assertEquals(changes, []);
   timers.advance(300);
-  assertEquals(changes, [["health.json", "paused-mac-arm", "pool-state.json"]]);
+  assertEquals(changes, [["health.json", "paused-mac-aarch64", "pool-state.json"]]);
   // Only unrelated churn: nothing.
   f.push({ kind: "modify", paths: ["/r/scheduler.log"] });
   await drain();

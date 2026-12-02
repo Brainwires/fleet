@@ -786,7 +786,7 @@ Deno.test("web panel back: from the first page restores a pool screen with its r
     querySelectorAll: () => [lane, { scrollTop: 0, scrollLeft: 0 }],
   };
   const origin: PanelOrigin = {
-    pool: "mac-arm",
+    pool: "mac-aarch64",
     range: "7d",
     tab: "logs",
     scroll: captureScroll([page, null]),
@@ -806,7 +806,7 @@ Deno.test("web panel back: from the first page restores a pool screen with its r
     setRange: (r) => void (restored.range = r),
     setTab: (t) => void (restored.tab = t),
   }, (fn) => fn());
-  assertEquals(restored, { pool: "mac-arm", range: "7d", tab: "logs" });
+  assertEquals(restored, { pool: "mac-aarch64", range: "7d", tab: "logs" });
   assertEquals([page.scrollTop, lane.scrollTop], [120, 340]);
 });
 
@@ -848,7 +848,7 @@ Deno.test("web panel back: Esc and the Fleet button restore the origin too", asy
 
 Deno.test("web panel reopen: the same link shows at once on the page and history left", async () => {
   const { browser, view, attached, returned } = returningBrowser();
-  const pool: PanelOrigin = { pool: "mac-arm", range: "24h", tab: "usage", scroll: [] };
+  const pool: PanelOrigin = { pool: "mac-aarch64", range: "24h", tab: "usage", scroll: [] };
   await browser.open(RUN, DASHBOARD);
   loads(view);
   view.emit("url", { url: `${RUN}/job/7`, canGoBack: true, canGoForward: false });

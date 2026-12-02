@@ -3,18 +3,16 @@
 // paths here. Pure: the OS, the environment and the files' contents come in as values, so every
 // branch is unit-tested (tests/claude-plugin.test.ts).
 //
-// The data folder is the desktop runtime's per-OS app data root for Fleet's identifier (denext's
-// `osDataDir`): macOS `~/Library/Application Support/<id>`, Windows `%APPDATA%\<id>` (else
-// `~\AppData\Roaming\<id>`), Linux `$XDG_DATA_HOME/<id>` (else `~/.local/share/<id>`).
-// `FLEET_DATA_DIR` overrides it. The optional paths come from Fleet's own settings, as the app's
+// The data folder is the desktop runtime's per-OS app data root for Fleet's identifier
+// (lib/data-dir.ts, re-exported here); `FLEET_DATA_DIR` overrides it. The optional paths come from Fleet's own settings, as the app's
 // Settings view shows them: the webhook spool (only while webhooks are on), the runner scheduler's
 // local health file with its `pool-state.json`, and its log folder; the scheduler's folder (the
 // `ci` ledger, slot files) is the health file's folder unless the plugin's config names another.
 
-import { APP_ID } from "../../lib/agent-files.ts";
+import { DATA_DIR_ENV, type EnvGet, fleetDataDir, homeDir } from "../../lib/data-dir.ts";
 import { expandHome, LOCAL_CONFIG_FILE, SETTINGS_FILE } from "../../lib/settings.ts";
 
-export { LOCAL_CONFIG_FILE, SETTINGS_FILE };
+export { type EnvGet, fleetDataDir, homeDir, LOCAL_CONFIG_FILE, SETTINGS_FILE };
 
 /** The plugin's own settings in Fleet's data folder (optional; written by hand, never by Fleet). */
 export const PLUGIN_CONFIG_FILE = "claude-plugin.json";
@@ -22,16 +20,9 @@ export const PLUGIN_CONFIG_FILE = "claude-plugin.json";
 const DEFAULT_SPOOL_SUBDIR = "hooks";
 /** The scheduler's per-pool start state, beside its health file (lib/pool-state.ts). */
 export const POOL_STATE_FILE = "pool-state.json";
-/** The ignore list the first nudge hook read, beside pool-state.json (one pool a line, `#`). */
-export const LEGACY_IGNORE_FILE = "fleet-nudge-ignore";
 
 /** The environment variables the launcher and the hook read (their `--allow-env`). */
-export const PATH_ENV = ["HOME", "USERPROFILE", "APPDATA", "XDG_DATA_HOME", "FLEET_DATA_DIR"];
-
-/** An environment lookup (`Deno.env.get`, or a fake). */
-export type EnvGet = (name: string) => string | undefined;
-
-const nonEmpty = (v: string | undefined): string | undefined => (v && v.trim() ? v : undefined);
+export const PATH_ENV = DATA_DIR_ENV;
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
@@ -46,30 +37,6 @@ function join(os: string, a: string, ...rest: string[]): string {
 export function dirOf(path: string): string | null {
   const i = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
   return i > 0 ? path.slice(0, i) : null;
-}
-
-/** The user's home folder: `HOME`, on Windows `USERPROFILE` first. */
-export function homeDir(os: string, env: EnvGet): string | null {
-  const h = os === "windows"
-    ? nonEmpty(env("USERPROFILE")) ?? nonEmpty(env("HOME"))
-    : nonEmpty(env("HOME"));
-  return h ?? null;
-}
-
-/** Fleet's data folder on `os` (see the header), or `null` when no home folder is known. */
-export function fleetDataDir(os: string, env: EnvGet): string | null {
-  const override = nonEmpty(env("FLEET_DATA_DIR"));
-  if (override) return override;
-  const home = homeDir(os, env);
-  if (os === "windows") {
-    const roaming = home ? join(os, home, "AppData", "Roaming") : null;
-    const appData = nonEmpty(env("APPDATA")) ?? roaming;
-    return appData ? join(os, appData, APP_ID) : null;
-  }
-  if (!home) return null;
-  if (os === "darwin") return join(os, home, "Library", "Application Support", APP_ID);
-  const base = nonEmpty(env("XDG_DATA_HOME")) ?? join(os, home, ".local", "share");
-  return join(os, base, APP_ID);
 }
 
 /** The settings document to read paths from: the settings file, else the local config. */
@@ -96,7 +63,7 @@ export interface NudgeConfig {
   readonly context: boolean;
   readonly postTool: boolean;
   readonly stop: boolean;
-  /** Pools that sit idle by design; `null`: not set here (the legacy file, else none). */
+  /** Pools that sit idle by design; `null`: none set. */
   readonly ignorePools: readonly string[] | null;
 }
 

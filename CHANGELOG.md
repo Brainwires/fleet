@@ -1,0 +1,43 @@
+<!-- Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0. -->
+
+# Changelog
+
+All notable changes to Fleet are documented here. The format is based on
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Fleet follows
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+The first release.
+
+### Added
+
+- **The tray app.** A menu-bar / tray icon with a summary and a window that shows, live, every
+  running and queued GitHub Actions run and job for the organizations and accounts you choose, with
+  a first-run wizard (who to watch, protected branches, start at login, integrations). Nothing about
+  any one team's infrastructure is built in. macOS, Windows and Linux builds.
+- **Self-hosted runner pools.** A card per pool with slots, busy runners, state (ok, busy, blocked,
+  paused, unhealthy) and the oldest queued wait, grouped from the registered runners or a runner
+  scheduler integration's health data; GitHub-hosted families with their saturation; per-pool detail
+  screens with usage history, logs and controls (pause, resume, restart) when a scheduler provides
+  them.
+- **Notifications and the event log.** Job queued, started, finished, stalled and queued too long,
+  run completions, pool health transitions with hold-down, and alerts, as native notifications and a
+  searchable, filterable event log that survives restarts and back-fills what happened while Fleet
+  was closed.
+- **Webhooks.** An optional loopback receiver for GitHub's `workflow_job` / `workflow_run`
+  deliveries (signature-verified, spooled), so the window updates within a second; REST polling
+  stays the safety net, within a shared rate budget.
+- **Machines screen.** Hardware telemetry per machine that hosts runner pools, from an optional
+  agent on each host.
+- **The `fleet` MCP server.** Read-only CI state for agents from Fleet's cache (runs, jobs, events,
+  pool health and history, machines, runner logs), with event-driven waits, idle-runner and health
+  watches, and realtime resource subscriptions; no network and no token.
+- **The `ci` MCP server.** The guarded, audited way for agents to dispatch, re-run, cancel, watch
+  and wait on GitHub Actions (see [the CI dispatch contract](docs/ci-dispatch-contract.md)). Works
+  without a runner scheduler; a scheduler's folder, allowlist and budgets add optional guards.
+- **The Claude Code plugin.** Both MCP servers with this machine's paths, hooks that keep a session
+  aware of idle self-hosted runners, and the `fleet-ci` skill, installed in one step.
+- **`fleet-stream`.** A command-line client of Fleet's loopback event stream: one line per event,
+  filtered by kind, repo, owner, pool or branch, reconnecting without gaps; made for an agent's
+  monitor.

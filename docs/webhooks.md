@@ -263,8 +263,8 @@ cd <fleet-checkout>
 deno task hooks
 ```
 
-`deno task hooks` reads the `webhooks` section of Fleet's settings file (`--settings`, macOS's data
-folder in the task); flags override it: `--port`, `--spool-dir`, `--keychain-service`,
+`deno task hooks` reads the `webhooks` section of Fleet's settings file (`--settings`, this OS's
+data folder in the task); flags override it: `--port`, `--spool-dir`, `--keychain-service`,
 `--keychain-account`, `--require-launchd-job`. The standalone receiver reads its secret from the
 macOS keychain only (it has no access to Fleet's own store). It exits with
 `hooks: not this machine
@@ -593,7 +593,7 @@ Any of these work as long as GitHub gets a stable HTTPS URL and only `/github/ho
   breaks the webhook.
 - **Tailscale Funnel**:
   `tailscale funnel --bg --set-path /github/hooks http://127.0.0.1:8789/github/hooks` publishes only
-  that path at `https://<machine>.<tailnet>.ts.net/github/hooks`.
+  that path at `https://<machine>.<your tailnet's domain>/github/hooks`.
 - **Your own reverse proxy** (Caddy, nginx) on a host with a public address and a TLS certificate:
   proxy only `POST /github/hooks` to the receiver and return 404 for the rest. The receiver binds
   loopback only, so the proxy must run on the same machine.

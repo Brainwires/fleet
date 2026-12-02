@@ -10,10 +10,12 @@
     "desktop:package:windows": "deno run -A jsr:@denext/denext@^4.18.0/cli run -A scripts/package-windows.ts --arch x86_64",
     "test": "deno run -A jsr:@denext/denext@^4.18.0/cli test",
     "check": "deno fmt --check && deno lint && deno task test",
+    "release": "deno run -A scripts/release.ts",
+    "bundle:mcp": "deno run -A scripts/bundle-mcp.ts",
     "icons": "deno run --allow-write=icons,public tools/make-icons.ts",
-    "hooks": "deno run --allow-net=127.0.0.1 --allow-run=/usr/bin/security --allow-env=HOME \"--allow-read=$HOME/Library/Application Support/dev.brainwires.fleet,$HOME/Library/LaunchAgents,/Library/LaunchAgents,/Library/LaunchDaemons\" \"--allow-write=$HOME/Library/Application Support/dev.brainwires.fleet\" hooks-only.ts --settings \"$HOME/Library/Application Support/dev.brainwires.fleet/fleet-settings.json\"",
-    "mcp": "deno run --no-config --no-prompt \"--allow-read=$HOME/Library/Application Support/dev.brainwires.fleet\" mcp/fleet-mcp.ts --data-dir \"$HOME/Library/Application Support/dev.brainwires.fleet\"",
-    "stream": "deno run --no-config --no-prompt \"--allow-read=$HOME/Library/Application Support/dev.brainwires.fleet\" --allow-net=127.0.0.1 mcp/fleet-stream.ts --data-dir \"$HOME/Library/Application Support/dev.brainwires.fleet\""
+    "hooks": "deno run --no-config --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR --allow-run=deno tools/dev-task.ts hooks",
+    "mcp": "deno run --no-config --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR --allow-run=deno tools/dev-task.ts mcp",
+    "stream": "deno run --no-config --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR --allow-run=deno tools/dev-task.ts stream"
   },
   "minimumDependencyAge": {
     "exclude": [

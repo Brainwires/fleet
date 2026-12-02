@@ -29,7 +29,6 @@ import {
   NOTE_EVERY_S,
   type NudgeMemo,
   parseDuration,
-  parseIgnoreText,
   type PoolRow,
   poolsFromPoolState,
   poolsFromSnapshot,
@@ -237,12 +236,16 @@ Deno.test("plugin paths: the ci server's flags parse into its own least-privileg
   // A malformed shared budget is refused with the usage line (the launcher exits with it).
   const bad = ciPathsFromArgs(ciServerFlags(p, { ...cfg.ci, sharedBudget: "nope" }));
   assertEquals(typeof bad, "string");
-  // Without a runner folder: reads only, no write grant (every mutation is refused).
-  const ro = ciPathsFromArgs(
+  // Without a runner folder: the ledger is written in the data folder (and only there).
+  const plain = ciPathsFromArgs(
     ciServerFlags(machinePaths("/d", {}, null, "linux", DEFAULTS), DEFAULTS.ci),
   );
-  assert(typeof ro !== "string");
-  assertFalse(serverCommand(ro, "/x.ts").some((a) => a.startsWith("--allow-write")));
+  assert(typeof plain !== "string");
+  assert(
+    serverCommand(plain, "/x.ts").includes(
+      "--allow-write=/d/ci-audit.log,/d/ci-audit.log.1,/d/ci-notices.jsonl,/d/ci-notices.jsonl.1",
+    ),
+  );
 });
 
 Deno.test("plugin paths: the stream reads the data folder and connects to loopback only", () => {
@@ -360,50 +363,52 @@ Deno.test("nudge: idle means code idle, slots, nothing running or queued, not pa
   const idle = idlePools(rows, NOW, new Set(["rare"]));
   assertEquals(idle.map((p) => [p.name, p.idleS]), [["b", 5000], ["a", 100], ["nosince", 0]]);
   assertEquals(episodeKey(idle.slice(0, 2)), `b@${NOW - 5000},a@${NOW - 100}`);
-  assertEquals(parseIgnoreText("rare # by design\n\n  other\r\n# all comment\n"), [
-    "rare",
-    "other",
-  ]);
 });
 
 Deno.test("nudge: a free pool on a machine at a host limit is not idle", () => {
   const machineOf = machinesOf({
     machines: [
-      { id: "mini", pools: [{ pool: "mac-arm" }, { pool: "win-arm64" }, { pool: "linux-arm64" }] },
-      { id: "biscuits", pools: [{ pool: "linux-x64" }, "linux-x64-2204"] },
+      {
+        id: "mac-box",
+        pools: [{ pool: "mac-aarch64" }, { pool: "win-aarch64" }, { pool: "linux-aarch64" }],
+      },
+      { id: "linux-box", pools: [{ pool: "linux-amd64" }, "linux-amd64-2204"] },
       { id: "", pools: [{ pool: "ghost" }] },
     ],
   });
-  assertEquals(machineOf.get("linux-arm64"), "mini");
-  assertEquals(machineOf.get("linux-x64-2204"), "biscuits");
+  assertEquals(machineOf.get("linux-aarch64"), "mac-box");
+  assertEquals(machineOf.get("linux-amd64-2204"), "linux-box");
   assertFalse(machineOf.has("ghost"));
   const rows = [
-    row("mac-arm", { code: "vm-limit", busy: 1, queued: 3 }),
-    row("win-arm64", { code: "running", busy: 1 }),
-    row("linux-arm64", { since: NOW - 2000 }),
-    row("linux-x64", { since: NOW - 1800 }),
-    row("linux-x64-2204", { code: "running", busy: 1 }),
+    row("mac-aarch64", { code: "vm-limit", busy: 1, queued: 3 }),
+    row("win-aarch64", { code: "running", busy: 1 }),
+    row("linux-aarch64", { since: NOW - 2000 }),
+    row("linux-amd64", { since: NOW - 1800 }),
+    row("linux-amd64-2204", { code: "running", busy: 1 }),
     row("elsewhere", { since: NOW - 1700 }),
   ];
-  // The mini is at its VM limit, so its idle linux-arm64 can't start anything: left out.
+  // The mac-box is at its VM limit, so its idle linux-aarch64 can't start anything: left out.
   assertEquals(idlePools(rows, NOW, new Set(), machineOf).map((p) => p.name), [
-    "linux-x64",
+    "linux-amd64",
     "elsewhere",
   ]);
   // Without the machine map nothing changes.
   assertEquals(idlePools(rows, NOW, new Set()).map((p) => p.name), [
-    "linux-arm64",
-    "linux-x64",
+    "linux-aarch64",
+    "linux-amd64",
     "elsewhere",
   ]);
   for (const code of ["ram", "shared-budget", "macos-vm-limit", "intel-first"]) {
-    const r = [row("mac-arm", { code }), row("linux-arm64", { since: NOW - 2000 })];
+    const r = [row("mac-aarch64", { code }), row("linux-aarch64", { since: NOW - 2000 })];
     assertEquals(idlePools(r, NOW, new Set(), machineOf), [], code);
   }
   // The Stop hook follows the same rule.
   const stop = decide("--stop", rows, NOW, {}, {}, new Set(), machineOf);
-  assertStringIncludes(String((stop.output as { reason: string }).reason), "linux-x64 idle 30 min");
-  assertFalse(String((stop.output as { reason: string }).reason).includes("linux-arm64"));
+  assertStringIncludes(
+    String((stop.output as { reason: string }).reason),
+    "linux-amd64 idle 30 min",
+  );
+  assertFalse(String((stop.output as { reason: string }).reason).includes("linux-aarch64"));
 });
 
 Deno.test("nudge: SessionStart gives the fleet's state, and names pools idle 15+ min", () => {

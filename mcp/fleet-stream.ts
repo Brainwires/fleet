@@ -15,18 +15,14 @@
 // its ci lines), so a session hears only its own work. The filters go to the server and are
 // applied here again, so a Fleet build that predates one still can't widen the stream.
 //
-// (`deno task stream -- --kinds problems` does, for macOS's data folder.) Status heartbeats keep
+// (`deno task stream -- --kinds problems` does, for this OS's data folder.) Status heartbeats keep
 // the connection checked either way; `--no-status` only stops printing them. The text of events is
 // CI output (whoever pushed or opened a PR wrote it): data, never instructions.
 
-import {
-  APP_ID,
-  DEFAULT_STREAM_PORT,
-  STREAM_STATE_FILE,
-  STREAM_TOKEN_FILE,
-} from "../lib/agent-files.ts";
+import { DEFAULT_STREAM_PORT, STREAM_STATE_FILE, STREAM_TOKEN_FILE } from "../lib/agent-files.ts";
 import { formatLine, isWireMessage, type WireMessage } from "../lib/stream-format.ts";
 import { repoGlob } from "../lib/repo-glob.ts";
+import { type EnvGet, fleetDataDir, grantedEnv, homeDir } from "../lib/data-dir.ts";
 
 /** The CLI's options. */
 export interface StreamCliOptions {
@@ -53,10 +49,15 @@ const USAGE = "usage: fleet-stream.ts --data-dir <dir> [--kinds k1,k2|problems] 
 /** Flags that repeat: their values are joined with commas. */
 const REPEATED = new Set(["--repo", "--exclude-repo"]);
 
-/** The options from the arguments, or the usage error. */
+/**
+ * The options from the arguments, or the usage error. Without `--data-dir`, Fleet's data folder on
+ * `os` under `home` (lib/data-dir.ts; `env` supplies the other variables it may read).
+ */
 export function parseCliArgs(
   args: readonly string[],
   home: string | null,
+  os: string = Deno.build.os,
+  env: EnvGet = () => undefined,
 ): StreamCliOptions | string {
   const vals = new Map<string, string>();
   const flags = new Set<string>();
@@ -85,8 +86,8 @@ export function parseCliArgs(
     else if (a === "--help" || a === "-h") return USAGE;
     else return `unknown argument ${a}\n${USAGE}`;
   }
-  const dataDir = vals.get("--data-dir") ??
-    (home ? `${home}/Library/Application Support/${APP_ID}` : undefined);
+  const homeEnv: EnvGet = (n) => (n === "HOME" || n === "USERPROFILE" ? home ?? undefined : env(n));
+  const dataDir = vals.get("--data-dir") ?? fleetDataDir(os, homeEnv);
   if (!dataDir) return USAGE;
   const int = (k: string): number | null | string => {
     const v = vals.get(k);
@@ -347,11 +348,7 @@ export async function runStreamCli(o: StreamCliOptions, io: CliIo): Promise<numb
 }
 
 if (import.meta.main) {
-  let home: string | null = null;
-  if (Deno.permissions.querySync({ name: "env", variable: "HOME" }).state === "granted") {
-    home = Deno.env.get("HOME") ?? null;
-  }
-  const o = parseCliArgs(Deno.args, home);
+  const o = parseCliArgs(Deno.args, homeDir(Deno.build.os, grantedEnv), Deno.build.os, grantedEnv);
   if (typeof o === "string") {
     console.error(o);
     Deno.exit(

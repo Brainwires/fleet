@@ -58,8 +58,8 @@ Deno.test("poolStatus: each health / start pair maps to one badge", () => {
 
 Deno.test("poolStatus: the reason beside the badge", () => {
   assertEquals(
-    poolStatus(PAUSED_WD, start("paused", "paused by nightness for a fix, 4 min left")).reason,
-    "paused by nightness for a fix, 4 min left",
+    poolStatus(PAUSED_WD, start("paused", "paused by alice for a fix, 4 min left")).reason,
+    "paused by alice for a fix, 4 min left",
     "the scheduler's words (who and why) over the watchdog's",
   );
   assertEquals(poolStatus(PAUSED_WD, null).reason, "paused by pause-pool.sh (288 s left)");
@@ -121,27 +121,27 @@ const startOf = (state: PoolStart["state"], reason: string): PoolStart => ({
 
 Deno.test("cards and summary: a paused pool is amber Paused, never red unhealthy", () => {
   const health = healthOf({
-    "win-x64-pc": {
+    "win-amd64-pc": {
       ...PAUSED_WD,
       paused: true,
-      start: startOf("paused", "paused by nightness for a fix, 4 min left"),
+      start: startOf("paused", "paused by alice for a fix, 4 min left"),
     },
-    "mac-x64": { start: startOf("degraded", "all 1 slot(s) busy; 4 job(s) queued") },
+    "mac-amd64": { start: startOf("degraded", "all 1 slot(s) busy; 4 job(s) queued") },
   });
   const cards = poolCards([], [], health, null);
-  const brain = cards.find((c) => c.id === "win-x64-pc")!;
-  assertEquals([brain.state, brain.reason], [
+  const pc = cards.find((c) => c.id === "win-amd64-pc")!;
+  assertEquals([pc.state, pc.reason], [
     "paused",
-    "paused by nightness for a fix, 4 min left",
+    "paused by alice for a fix, 4 min left",
   ]);
-  assertEquals(cards.find((c) => c.id === "mac-x64")!.state, "busy");
+  assertEquals(cards.find((c) => c.id === "mac-amd64")!.state, "busy");
   const sum = summarize([], [], cards, NOW, { pollOk: true, healthStale: false });
   assertEquals(sum.severity, "warn", "a pause is amber, a busy pool no severity");
-  assert(sum.reasons.includes("win-x64-pc paused"), sum.reasons.join(" | "));
+  assert(sum.reasons.includes("win-amd64-pc paused"), sum.reasons.join(" | "));
   assert(!sum.reasons.some((r) => r.includes("unhealthy")), sum.reasons.join(" | "));
   // without the pause file and the scheduler's word, the watchdog's report alone is still a pause
-  const bare = poolCards([], [], healthOf({ "win-x64-pc": PAUSED_WD }), null);
-  assertEquals(bare.find((c) => c.id === "win-x64-pc")!.state, "paused");
+  const bare = poolCards([], [], healthOf({ "win-amd64-pc": PAUSED_WD }), null);
+  assertEquals(bare.find((c) => c.id === "win-amd64-pc")!.state, "paused");
 });
 
 Deno.test("fleet_pool_health: `status` is the badge; a watchdog-reported pause is paused, not down", () => {
@@ -155,7 +155,7 @@ Deno.test("fleet_pool_health: `status` is the badge; a watchdog-reported pause i
     health: { state: "ok", checked_at: null, message: "" },
     pools: [],
     hosts: [
-      { id: "brain", label: "l", ...PAUSED_WD, slots: 1, busy: 0, since: null },
+      { id: "held", label: "l", ...PAUSED_WD, slots: 1, busy: 0, since: null },
       { id: "dead", label: "l", ok: false, paused: false, reason: "ssh failed", since: null },
       {
         id: "full",
@@ -168,12 +168,12 @@ Deno.test("fleet_pool_health: `status` is the badge; a watchdog-reported pause i
   } as unknown as AgentSnapshot;
   const r = poolHealthResult(snap, NOW, {});
   const by = (id: string) => r.pools.find((p) => p.pool === id)!;
-  assertEquals([by("brain").state, by("brain").status, by("brain").code], [
+  assertEquals([by("held").state, by("held").status, by("held").code], [
     "paused",
     "paused",
     "paused",
   ]);
   assertEquals([by("dead").state, by("dead").status], ["down", "unhealthy"]);
   assertEquals([by("full").state, by("full").status], ["degraded", "busy"]);
-  assertEquals(r.unhealthy.find((u) => u.pool === "brain")?.status, "paused");
+  assertEquals(r.unhealthy.find((u) => u.pool === "held")?.status, "paused");
 });

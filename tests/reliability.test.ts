@@ -208,7 +208,7 @@ const queuedJob = (over: Partial<GhJob> = {}): GhJob => ({
   run_id: RUN.id,
   name: "check",
   status: "queued",
-  labels: ["self-hosted", "denext-linux-x64"],
+  labels: ["self-hosted", "denext-linux-amd64"],
   runner_name: null,
   // 16 min ago on GitHub's clock: 4 min in this machine's future.
   created_at: new Date(GH_NOW - 16 * 60_000).toISOString(),
@@ -249,7 +249,7 @@ Deno.test("clock: queued over 15 min is judged on GitHub's clock (snapshot + not
 Deno.test("clock: STALLED is judged on GitHub's clock", () => {
   const running = queuedJob({
     status: "in_progress",
-    runner_name: "denext-linux-x64-1-5",
+    runner_name: "denext-linux-amd64-1-5",
     // Running 80 min on GitHub's clock; 60 min by this machine's.
     started_at: new Date(GH_NOW - 80 * 60_000).toISOString(),
   });

@@ -222,19 +222,19 @@ Deno.test("pool controls: allowlisted paths and pools, bounded pauses, no shell"
     "/bin/launchctl",
   ]);
   const pause = poolCommand(
-    { kind: "pause", pool: "win-x64", seconds: 120, reason: "base swap; $(rm -rf ~)" },
+    { kind: "pause", pool: "win-amd64", seconds: 120, reason: "base swap; $(rm -rf ~)" },
     p,
     501,
   );
   assert(pause.ok);
   if (pause.ok) {
     assertEquals(pause.command.program, p.pausePool);
-    assertEquals(pause.command.args, ["win-x64", "--seconds", "120", "fleet: base swap rm -rf"]);
+    assertEquals(pause.command.args, ["win-amd64", "--seconds", "120", "fleet: base swap rm -rf"]);
   }
-  assertFalse(poolCommand({ kind: "pause", pool: "win-x64; reboot", seconds: 60 }, p, 501).ok);
-  assertFalse(poolCommand({ kind: "pause", pool: "win-x64", seconds: 3600 }, p, 501).ok);
-  const resume = poolCommand({ kind: "resume", pool: "mac-arm" }, p, 501);
-  assert(resume.ok && resume.command.args.join(" ") === "--resume mac-arm");
+  assertFalse(poolCommand({ kind: "pause", pool: "win-amd64; reboot", seconds: 60 }, p, 501).ok);
+  assertFalse(poolCommand({ kind: "pause", pool: "win-amd64", seconds: 3600 }, p, 501).ok);
+  const resume = poolCommand({ kind: "resume", pool: "mac-aarch64" }, p, 501);
+  assert(resume.ok && resume.command.args.join(" ") === "--resume mac-aarch64");
   const kick = poolCommand({ kind: "restart-scheduler" }, p, 501);
   assert(kick.ok && kick.command.program === "/bin/launchctl");
   if (kick.ok) {
@@ -248,7 +248,7 @@ Deno.test("pool controls: allowlisted paths and pools, bounded pauses, no shell"
   }
 });
 
-Deno.test("local health: the mini's health.json wins when fresher; paused from pause files", async () => {
+Deno.test("local health: the mac-box's health.json wins when fresher; paused from pause files", async () => {
   const { mergeLocalHealth } = await import("../lib/local-health.ts");
   const { parsePoolHealth } = await import("../lib/health.ts");
   const NOW = Date.parse("2026-11-12T10:10:00Z");
@@ -265,10 +265,10 @@ Deno.test("local health: the mini's health.json wins when fresher; paused from p
   const local = {
     checked_at_epoch: NOW / 1000 - 60,
     pools: {
-      "win-x64": { healthy: false, reason: "guest unreachable", since_epoch: NOW / 1000 - 120 },
+      "win-amd64": { healthy: false, reason: "guest unreachable", since_epoch: NOW / 1000 - 120 },
     },
   };
-  const m = mergeLocalHealth(variable, local, new Set(["mac-arm"]), NOW);
+  const m = mergeLocalHealth(variable, local, new Set(["mac-aarch64"]), NOW);
   assertEquals(m.state, "ok");
   if (m.state !== "ok") return;
   assertEquals(m.doc.pools["denext-windows-x64"].ok, false);

@@ -189,7 +189,7 @@ Deno.test("pool control: only on the scheduler's machine; confirmed first; exact
     uid: 501,
     runProgram: (p: string, a: readonly string[]) => {
       ran.push([p, ...a].join(" "));
-      return Promise.resolve({ code: 0, out: "paused win-x64 until 12:03\n" });
+      return Promise.resolve({ code: 0, out: "paused win-amd64 until 12:03\n" });
     },
   };
   assertEquals(
@@ -197,11 +197,11 @@ Deno.test("pool control: only on the scheduler's machine; confirmed first; exact
     false,
     "not this machine",
   );
-  const r = await runPoolControl(deps, { kind: "pause", pool: "win-x64", seconds: 60 });
+  const r = await runPoolControl(deps, { kind: "pause", pool: "win-amd64", seconds: 60 });
   assert(r.ok);
-  assertEquals(ran, [`${paths.pausePool} win-x64 --seconds 60 fleet`]);
-  assertStringIncludes(s.asked.at(-1)!, "Pause pool win-x64 for 60 s?");
-  assertStringIncludes(s.logged.at(-1)!, "pause pool: exit 0 (paused win-x64 until 12:03)");
+  assertEquals(ran, [`${paths.pausePool} win-amd64 --seconds 60 fleet`]);
+  assertStringIncludes(s.asked.at(-1)!, "Pause pool win-amd64 for 60 s?");
+  assertStringIncludes(s.logged.at(-1)!, "pause pool: exit 0 (paused win-amd64 until 12:03)");
   // Refused before the dialog.
   const n = s.asked.length;
   assertEquals((await runPoolControl(deps, { kind: "pause", pool: "all", seconds: 60 })).ok, false);

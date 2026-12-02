@@ -3,7 +3,7 @@
   "runners": [
     {
       "id": 101,
-      "name": "denext-linux-x64-docker-1-1794415456",
+      "name": "denext-linux-amd64-docker-1-1794415456",
       "os": "Linux",
       "status": "online",
       "busy": true,
@@ -15,14 +15,14 @@
         },
         {
           "id": 2,
-          "name": "denext-linux-x64-docker",
+          "name": "denext-linux-amd64-docker",
           "type": "custom"
         }
       ]
     },
     {
       "id": 102,
-      "name": "denext-win-x64-1-1794417763",
+      "name": "denext-win-amd64-1-1794417763",
       "os": "Windows",
       "status": "online",
       "busy": true,

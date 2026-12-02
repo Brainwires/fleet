@@ -75,7 +75,10 @@ type Json = Record<string, unknown>;
 export interface CiPaths {
   /** Fleet's data folder (snapshot.json, fleet-settings.json). */
   readonly dataDir: string;
-  /** The runner scheduler's folder (health.json; the ledger is written here). `null`: none. */
+  /**
+   * The runner scheduler's folder (health.json, slot files, flake-hunt markers; the ledger is
+   * written here when given). `null`: no scheduler, and the ledger lives in `dataDir`.
+   */
   readonly runnersDir: string | null;
   /** The runner scheduler's allowlist.json (read-only), or `null`. */
   readonly allowlist: string | null;
@@ -100,6 +103,10 @@ export interface CiDeps {
 }
 
 const join = (dir: string, name: string) => (dir.endsWith("/") ? dir + name : `${dir}/${name}`);
+/** The ledger's folder for `paths`: the runner scheduler's when given, else Fleet's data folder. */
+export function ciLedgerDirOf(paths: Pick<CiPaths, "dataDir" | "runnersDir">): string {
+  return (paths.runnersDir ?? paths.dataDir).replace(/[\\/]+$/, "") || "/";
+}
 const enc = (ref: string) => ref.split("/").map(encodeURIComponent).join("/");
 
 /** The default Deno file access (the server's own, under its --allow-read / --allow-write). */
@@ -202,9 +209,7 @@ export class CiTools {
 
   /** The audit ledger (the newest 2 MB). */
   async ledger(): Promise<CiAuditRecord[]> {
-    const dir = this.deps.paths.runnersDir;
-    if (!dir) return [];
-    const text = await this.deps.readText(join(dir, CI_AUDIT_FILE));
+    const text = await this.deps.readText(join(this.ledgerDir(), CI_AUDIT_FILE));
     return text ? parseCiText(text).filter((r): r is CiAuditRecord => r.kind === "audit") : [];
   }
 
@@ -212,20 +217,15 @@ export class CiTools {
     return ownershipOf(await this.ledger());
   }
 
-  #ledgerDir(): string {
-    const dir = this.deps.paths.runnersDir;
-    if (!dir) {
-      throw new ArgError(
-        "No runner folder: start the ci server with --runners-dir (the audit log lives there).",
-      );
-    }
-    return dir;
+  /** The ledger's folder: the runner scheduler's when given, else Fleet's data folder. */
+  ledgerDir(): string {
+    return ciLedgerDirOf(this.deps.paths);
   }
 
   async audit(rec: Omit<CiAuditRecord, "v" | "kind" | "at">): Promise<string | null> {
     const line: CiAuditRecord = { v: 1, kind: "audit", at: this.deps.now(), ...rec };
     try {
-      await this.deps.append(join(this.#ledgerDir(), CI_AUDIT_FILE), JSON.stringify(line) + "\n");
+      await this.deps.append(join(this.ledgerDir(), CI_AUDIT_FILE), JSON.stringify(line) + "\n");
       return null;
     } catch {
       return "the audit line couldn't be written";
@@ -233,10 +233,9 @@ export class CiTools {
   }
 
   async notice(rec: Omit<CiNoticeRecord, "v" | "kind" | "at">): Promise<void> {
-    const dir = this.deps.paths.runnersDir;
-    if (!dir) return;
     const line: CiNoticeRecord = { v: 1, kind: "notice", at: this.deps.now(), ...rec };
-    await this.deps.append(join(dir, CI_NOTICES_FILE), JSON.stringify(line) + "\n").catch(() => {});
+    await this.deps.append(join(this.ledgerDir(), CI_NOTICES_FILE), JSON.stringify(line) + "\n")
+      .catch(() => {});
   }
 
   // ---- GitHub helpers ----
@@ -490,7 +489,6 @@ export class CiTools {
     const purpose = purposeArg(args);
     const owner = ownerArg(args);
     const unlistedOk = optBool(args, "unlisted_ref_ok", false);
-    this.#ledgerDir();
     const base = { owner, purpose, repo, workflow, ref, inputs: canonicalInputs(inputs) };
     try {
       const def = await this.repoDefault(repo, signal);
@@ -571,11 +569,12 @@ export class CiTools {
 
   /**
    * The flake-hunt guard: a full gate (FULL_GATES) runs only on a commit a clean flake hunt passed
-   * (`<runners dir>/flake-hunt/<full sha>.ok`); a targeted run is exempt (the caller checks).
+   * (`<ledger dir>/flake-hunt/<full sha>.ok`: the runner scheduler's folder, else Fleet's data
+   * folder); a targeted run is exempt (the caller checks).
    */
   async #checkFlakeHunt(repo: string, workflow: string | null, ref: string, sha: string) {
     if (!isFullGate(this.deps.paths.fullGates ?? [], repo, workflow)) return;
-    const marker = join(join(this.#ledgerDir(), FLAKE_HUNT_DIR), `${sha}.ok`);
+    const marker = join(join(this.ledgerDir(), FLAKE_HUNT_DIR), `${sha}.ok`);
     const ok = /^[0-9a-f]{40}$/.test(sha) ? await this.deps.readText(marker) : null;
     if (ok === null) throw new Refusal(flakeHuntRefusal(ref, sha, marker));
   }
@@ -762,7 +761,6 @@ export class CiTools {
     const purpose = purposeArg(args, "rerun");
     const reroute = optBool(args, "reroute", true);
     const want = jobsArg(args);
-    this.#ledgerDir();
     const repo = await this.resolveRepo(args, runId);
     const jobsAsked = want === "failed" ? "failed" : want.join(",");
     const base = { owner, purpose, repo, run_id: runId, jobs: jobsAsked };
@@ -842,7 +840,6 @@ export class CiTools {
     const reason = reqStr(args, "reason", 300);
     const supersededBy = optInt(args, "superseded_by") ?? null;
     const force = optBool(args, "force", false);
-    this.#ledgerDir();
     const repo = await this.resolveRepo(args, runId);
     const base = { owner, purpose: "", repo, run_id: runId, reason, superseded_by: supersededBy };
     try {

@@ -35,9 +35,9 @@ function rec(over: Partial<JobRecord> & { mins: number; ago?: number }): JobReco
     repo: REPO,
     workflow: WF,
     name: CLI,
-    pool: "mac-arm",
+    pool: "mac-aarch64",
     image: null,
-    runner: "denext-mac-arm-1-1",
+    runner: "denext-mac-aarch64-1-1",
     created: completed - mins * MIN - MIN,
     started: completed - mins * MIN,
     completed,
@@ -63,11 +63,11 @@ Deno.test("estimate: a job's own history on its pool, not the pool's other jobs"
     ...runs(10, 60, { name: "cli / aarch64-apple-darwin" }),
     ...runs(10, 5, { name: "lint" }),
   ]);
-  const cli = est.estimate(REPO, WF, CLI, "mac-arm");
+  const cli = est.estimate(REPO, WF, CLI, "mac-aarch64");
   assert(cli !== null);
   assertAlmostEquals(cli, 120 * MIN, 2 * MIN);
   assertAlmostEquals(
-    est.estimate(REPO, WF, "cli / aarch64-apple-darwin", "mac-arm")!,
+    est.estimate(REPO, WF, "cli / aarch64-apple-darwin", "mac-aarch64")!,
     60 * MIN,
     2 * MIN,
   );
@@ -75,21 +75,21 @@ Deno.test("estimate: a job's own history on its pool, not the pool's other jobs"
 
 Deno.test("estimate: no history (or too little) gives nothing, not a guess", () => {
   const est = new JobEstimates([...runs(10, 60, { name: "other" }), rec({ mins: 120 })]);
-  assertEquals(est.estimate(REPO, WF, "never-seen", "mac-arm"), null);
+  assertEquals(est.estimate(REPO, WF, "never-seen", "mac-aarch64"), null);
   // One successful run is not enough.
-  assertEquals(est.estimate(REPO, WF, CLI, "mac-arm"), null);
+  assertEquals(est.estimate(REPO, WF, CLI, "mac-aarch64"), null);
   // Another repo's or workflow's job of the same name is another job.
-  assertEquals(est.estimate("Brainwires/deno", WF, "other", "mac-arm"), null);
-  assertEquals(est.estimate(REPO, "CI", "other", "mac-arm"), null);
-  assertEquals(new JobEstimates([]).estimate(REPO, WF, CLI, "mac-arm"), null);
+  assertEquals(est.estimate("Brainwires/deno", WF, "other", "mac-aarch64"), null);
+  assertEquals(est.estimate(REPO, "CI", "other", "mac-aarch64"), null);
+  assertEquals(new JobEstimates([]).estimate(REPO, WF, CLI, "mac-aarch64"), null);
 });
 
 Deno.test("estimate: the same pool first, else the job on any pool", () => {
   const est = new JobEstimates([...runs(10, 120), ...runs(6, 40, { pool: "github" })]);
-  assertAlmostEquals(est.estimate(REPO, WF, CLI, "mac-arm")!, 120 * MIN, 2 * MIN);
+  assertAlmostEquals(est.estimate(REPO, WF, CLI, "mac-aarch64")!, 120 * MIN, 2 * MIN);
   assertAlmostEquals(est.estimate(REPO, WF, CLI, "github")!, 40 * MIN, 2 * MIN);
   // A pool it never ran on: the job's median over every pool (the newest 10 of the 16).
-  const any = est.estimate(REPO, WF, CLI, "mac-x64");
+  const any = est.estimate(REPO, WF, CLI, "mac-amd64");
   assert(any !== null);
   assert(any > 40 * MIN && any <= 122 * MIN, `any-pool estimate ${any / MIN} min`);
   assertEquals(est.estimate(REPO, WF, CLI, null), any);
@@ -106,7 +106,7 @@ Deno.test("estimate: the newest successful runs only; failures and runs with no 
   const cancelled = Array.from({ length: 10 }, () => rec({ mins: 1, conclusion: "cancelled" }));
   const neverStarted = Array.from({ length: 10 }, () => rec({ mins: 1, started: null }));
   const est = new JobEstimates([...old, ...failed, ...recent, ...cancelled, ...neverStarted]);
-  assertAlmostEquals(est.estimate(REPO, WF, CLI, "mac-arm")!, 120 * MIN, 2 * MIN);
+  assertAlmostEquals(est.estimate(REPO, WF, CLI, "mac-aarch64")!, 120 * MIN, 2 * MIN);
 });
 
 Deno.test("estimate: matrix names compare however they were spaced or cased", () => {
@@ -114,7 +114,7 @@ Deno.test("estimate: matrix names compare however they were spaced or cased", ()
   assertEquals(normaliseJobName("Build (ubuntu,\t22)"), "build (ubuntu, 22)");
   const est = new JobEstimates(runs(10, 120, { name: "cli /  x86_64-apple-darwin" }));
   assertAlmostEquals(
-    est.estimate(REPO.toLowerCase(), WF, "CLI / x86_64-apple-darwin", "mac-arm")!,
+    est.estimate(REPO.toLowerCase(), WF, "CLI / x86_64-apple-darwin", "mac-aarch64")!,
     120 * MIN,
     2 * MIN,
   );
@@ -125,7 +125,7 @@ Deno.test("estimate: the index is cached per history revision and rebuilt on a n
   for (const r of runs(3, 120)) store.jobDone(r, NOW);
   const a = estimatesOf(store);
   assertEquals(estimatesOf(store), a, "no change: the same index");
-  const before = a.estimate(REPO, WF, CLI, "mac-arm");
+  const before = a.estimate(REPO, WF, CLI, "mac-aarch64");
   assert(before !== null);
   // A known job again changes nothing.
   store.jobDone(store.allJobs()[0], NOW);
@@ -133,12 +133,12 @@ Deno.test("estimate: the index is cached per history revision and rebuilt on a n
   for (let i = 1; i <= 3; i++) store.jobDone(rec({ mins: 200, ago: i * MIN }), NOW);
   const b = estimatesOf(store);
   assert(b !== a, "a new job rebuilds the index");
-  assert(b.estimate(REPO, WF, CLI, "mac-arm")! > before);
+  assert(b.estimate(REPO, WF, CLI, "mac-aarch64")! > before);
   // A store restored from its file is another store: its own index.
   const restored = HistoryStore.from(store.toJSON(NOW));
   assertEquals(
-    estimatesOf(restored).estimate(REPO, WF, CLI, "mac-arm"),
-    b.estimate(REPO, WF, CLI, "mac-arm"),
+    estimatesOf(restored).estimate(REPO, WF, CLI, "mac-aarch64"),
+    b.estimate(REPO, WF, CLI, "mac-aarch64"),
   );
 });
 
@@ -179,9 +179,9 @@ Deno.test("estimate: the poller prefers the history, then its own lengths, then 
     },
     estimates: () => history,
   });
-  assertAlmostEquals(p.usual(REPO, WF, CLI, "mac-arm")!, 120 * MIN, 2 * MIN);
-  assertEquals(p.usual(REPO, WF, "docs", "mac-arm"), 11 * MIN);
-  assertEquals(p.usual(REPO, WF, "never-seen", "mac-arm"), null);
+  assertAlmostEquals(p.usual(REPO, WF, CLI, "mac-aarch64")!, 120 * MIN, 2 * MIN);
+  assertEquals(p.usual(REPO, WF, "docs", "mac-aarch64"), 11 * MIN);
+  assertEquals(p.usual(REPO, WF, "never-seen", "mac-aarch64"), null);
   // No history at all: the poller's own lengths, as before.
   const bare = new Poller({
     client,
@@ -189,7 +189,7 @@ Deno.test("estimate: the poller prefers the history, then its own lengths, then 
     now: () => NOW,
     durations: { [ownKey]: [MIN, MIN, MIN] },
   });
-  assertEquals(bare.usual(REPO, WF, "docs", "mac-arm"), MIN);
+  assertEquals(bare.usual(REPO, WF, "docs", "mac-aarch64"), MIN);
 });
 
 Deno.test("estimate: agents see estimate_ms in the snapshot and estimate_s on fleet_jobs rows", () => {
@@ -213,8 +213,8 @@ Deno.test("estimate: agents see estimate_ms in the snapshot and estimate_s on fl
     name,
     status: "in_progress",
     conclusion: null,
-    labels: ["self-hosted", "denext-mac-arm"],
-    runner_name: "denext-mac-arm-1-1",
+    labels: ["self-hosted", "denext-mac-aarch64"],
+    runner_name: "denext-mac-aarch64-1-1",
     created_at: new Date(NOW - 120 * MIN).toISOString(),
     started_at: new Date(NOW - 115 * MIN).toISOString(),
     completed_at: null,
@@ -227,8 +227,8 @@ Deno.test("estimate: agents see estimate_ms in the snapshot and estimate_s on fl
     url: null,
     lane: "running",
     target: "pool",
-    pool: "mac-arm",
-    runner: "denext-mac-arm-1-1",
+    pool: "mac-aarch64",
+    runner: "denext-mac-aarch64-1-1",
     since: NOW - 115 * MIN,
     usualMs,
   });
@@ -300,17 +300,17 @@ Deno.test("estimate: a release-only job keeps its lengths when the pool's record
     store.jobDone(rec({ name: `test ${i % 7}`, mins: 5, ago: (300 - i) * MIN }), NOW);
   }
   assertFalse(store.allJobs().some((j) => j.name === CLI), "the per-pool records rolled over");
-  assertAlmostEquals(estimatesOf(store).estimate(REPO, WF, CLI, "mac-arm")!, 120 * MIN, MIN);
+  assertAlmostEquals(estimatesOf(store).estimate(REPO, WF, CLI, "mac-aarch64")!, 120 * MIN, MIN);
   // The lengths are saved and restored with the file.
   const back = HistoryStore.from(JSON.parse(JSON.stringify(store.toJSON(NOW))));
-  assertAlmostEquals(estimatesOf(back).estimate(REPO, WF, CLI, "mac-arm")!, 120 * MIN, MIN);
+  assertAlmostEquals(estimatesOf(back).estimate(REPO, WF, CLI, "mac-aarch64")!, 120 * MIN, MIN);
   // A file from before the lengths existed seeds them from its records.
   const old = new HistoryStore();
   for (let i = 0; i < 3; i++) old.jobDone(rec({ mins: 60, ago: i * MIN }), NOW);
   const doc = old.toJSON(NOW) as unknown as Record<string, unknown>;
   delete doc.lengths;
   assertAlmostEquals(
-    estimatesOf(HistoryStore.from(doc)).estimate(REPO, WF, CLI, "mac-arm")!,
+    estimatesOf(HistoryStore.from(doc)).estimate(REPO, WF, CLI, "mac-aarch64")!,
     60 * MIN,
     MIN,
   );

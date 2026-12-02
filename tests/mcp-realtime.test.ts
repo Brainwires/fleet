@@ -24,7 +24,7 @@ const ev = (seq: number, over: Partial<FleetEvent> = {}): FleetEvent => ({
   repo: "Brainwires/denext",
   workflow: "CI",
   job: `job-${seq}`,
-  text: "started on linux-x64",
+  text: "started on linux-amd64",
   url: null,
   ...over,
 });
@@ -170,7 +170,7 @@ Deno.test("mcp realtime: problem events as notifications/message after logging/s
     await appendJournal(t.root, [
       ev(3),
       ev(4, { sev: "bad", kind: "finished", text: "finished: failure" }),
-      ev(5, { sev: "warn", kind: "stalled", text: "STALLED: running 80 min on linux-x64" }),
+      ev(5, { sev: "warn", kind: "stalled", text: "STALLED: running 80 min on linux-amd64" }),
       ev(6, {
         sev: "bad",
         kind: "finished",

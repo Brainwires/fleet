@@ -17,15 +17,15 @@ const TOKEN = "gh" + "s_" + "Qw8".repeat(12);
 async function setup(withLogs: boolean) {
   const dir = await Deno.makeTempDir({ prefix: "fleet-mcp-h-" });
   const h = new HistoryStore();
-  h.sample(T0, [{ key: "mac-arm", busy: 1, slots: 2, queued: 0, waitMs: 0 }]);
+  h.sample(T0, [{ key: "mac-aarch64", busy: 1, slots: 2, queued: 0, waitMs: 0 }]);
   h.jobDone({
     id: 5,
     runId: 9,
     repo: "acme/web",
     workflow: "CI",
     name: "build\u0007",
-    pool: "mac-arm",
-    runner: "acme-mac-arm-1-1",
+    pool: "mac-aarch64",
+    runner: "acme-mac-aarch64-1-1",
     created: T0 - 600_000,
     started: T0 - 500_000,
     completed: T0 - 100_000,
@@ -43,10 +43,10 @@ async function setup(withLogs: boolean) {
       `auth ${TOKEN}`,
       "ACME_RUNNER_RESULT rc=0",
     );
-    await Deno.writeTextFile(`${logs}/jobs/mac-arm-1-1794551969.log`, lines.join("\n") + "\n");
+    await Deno.writeTextFile(`${logs}/jobs/mac-aarch64-1-1794551969.log`, lines.join("\n") + "\n");
     await Deno.writeTextFile(
       `${logs}/scheduler.log`,
-      "2026-11-13 00:41:35 scheduler: job done pool=mac-arm slot=1 repo=acme/web run=9 job=5 result=rc=0 duration=10s log=/x/jobs/mac-arm-1-1794551969.log\n",
+      "2026-11-13 00:41:35 scheduler: job done pool=mac-aarch64 slot=1 repo=acme/web run=9 job=5 result=rc=0 duration=10s log=/x/jobs/mac-aarch64-1-1794551969.log\n",
     );
   }
   const server = createFleetMcp(
@@ -75,7 +75,7 @@ Deno.test("mcp: the two new tools are listed, read-only, with bounded arguments"
 Deno.test("mcp: fleet_pool_history returns the bucketed series, totals and recent jobs", async () => {
   const { dir, server } = await setup(false);
   try {
-    const r = body(await call(server, "fleet_pool_history", { pool: "mac-arm", range: "1h" }));
+    const r = body(await call(server, "fleet_pool_history", { pool: "mac-aarch64", range: "1h" }));
     assertEquals(r.step_s, 60);
     assertEquals(r.points.length, 60);
     assertEquals(r.columns[0], "t");
@@ -88,10 +88,10 @@ Deno.test("mcp: fleet_pool_history returns the bucketed series, totals and recen
     // 30 d: 120 points; an unknown pool says which are known.
     const month = body(await call(server, "fleet_pool_history", { pool: "nope", range: "30d" }));
     assertEquals(month.points.length, 120);
-    assertStringIncludes(month.note, "mac-arm");
+    assertStringIncludes(month.note, "mac-aarch64");
     const bad = await call(server, "fleet_pool_history", { pool: "../x y", range: "1h" });
     assert(bad.result.isError);
-    const badRange = await call(server, "fleet_pool_history", { pool: "mac-arm", range: "1y" });
+    const badRange = await call(server, "fleet_pool_history", { pool: "mac-aarch64", range: "1y" });
     assert(badRange.result.isError);
   } finally {
     await Deno.remove(dir, { recursive: true });
@@ -102,7 +102,7 @@ Deno.test("mcp: fleet_runner_log: a redacted, bounded tail by job id or file; re
   const { dir, server } = await setup(true);
   try {
     const r = body(await call(server, "fleet_runner_log", { job_id: 5, tail: 50 }));
-    assertEquals(r.file, "mac-arm-1-1794551969.log");
+    assertEquals(r.file, "mac-aarch64-1-1794551969.log");
     const lines = r.text.split("\n");
     assertEquals(lines.length, 50);
     assert(r.truncated);
@@ -110,15 +110,18 @@ Deno.test("mcp: fleet_runner_log: a redacted, bounded tail by job id or file; re
     assertFalse(r.text.includes("ZXlKZXlK"));
     assertStringIncludes(r.text, "--jitconfig [redacted]");
     const byFile = body(
-      await call(server, "fleet_runner_log", { pool: "mac-arm", file: "mac-arm-1-1794551969.log" }),
+      await call(server, "fleet_runner_log", {
+        pool: "mac-aarch64",
+        file: "mac-aarch64-1-1794551969.log",
+      }),
     );
     assertEquals(byFile.text.split("\n").length, 200);
     for (
       const args of [
-        { pool: "mac-arm", file: "../scheduler.log" },
-        { pool: "linux", file: "mac-arm-1-1794551969.log" },
+        { pool: "mac-aarch64", file: "../scheduler.log" },
+        { pool: "linux", file: "mac-aarch64-1-1794551969.log" },
         { job_id: 999 },
-        { file: "mac-arm-1-1794551969.log" },
+        { file: "mac-aarch64-1-1794551969.log" },
         { job_id: 5, tail: 5000 },
       ]
     ) {

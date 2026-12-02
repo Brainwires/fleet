@@ -35,12 +35,12 @@ const ev = (seq: number, over: Partial<FleetEvent> = {}): FleetEvent => ({
   repo: "Brainwires/denext",
   workflow: "CI",
   job: `job-${seq}`,
-  text: "started on linux-x64 on denext-linux-x64-1-1",
+  text: "started on linux-amd64 on denext-linux-amd64-1-1",
   url: `https://github.com/Brainwires/denext/actions/runs/9/job/${seq}`,
   branch: "development",
   run_id: 9,
   job_id: seq,
-  pool: "linux-x64",
+  pool: "linux-amd64",
   ...over,
 });
 
@@ -51,7 +51,7 @@ const STATUS: WireStatus = {
   queued: 1,
   severity: "ok",
   reasons: [],
-  pools: [{ id: "linux-x64", state: "ok", busy: 2, slots: 3, queued: 1 }],
+  pools: [{ id: "linux-amd64", state: "ok", busy: 2, slots: 3, queued: 1 }],
   hooks: "live",
   auth: "gh",
   poll_ok: true,
@@ -128,11 +128,11 @@ const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 Deno.test("request: kinds (with problems), filters, since_seq / Last-Event-ID, format", () => {
   const p = (q: string, lastId: string | null = null) =>
     parseStreamRequest(new URL(`http://x/events${q}`), lastId);
-  const a = p("?kinds=problems,finished&repo=denext&pool=mac-arm&branch=main&format=line");
+  const a = p("?kinds=problems,finished&repo=denext&pool=mac-aarch64&branch=main&format=line");
   assert(typeof a !== "string");
   assertEquals([...a.filter.kinds!], ["finished"]);
   assertEquals(a.filter.problems, true);
-  assertEquals([a.filter.repo, a.filter.pool, a.filter.branch], ["denext", "mac-arm", "main"]);
+  assertEquals([a.filter.repo, a.filter.pool, a.filter.branch], ["denext", "mac-aarch64", "main"]);
   assertEquals(a.format, "line");
   assertEquals(a.sinceSeq, null);
   const b = p("?kinds=problems");
@@ -161,7 +161,7 @@ Deno.test("filters: kinds, problems, repo, pool, branch; hooks; status always pa
     kind: "pool-health",
     sev: "bad",
     repo: "",
-    workflow: "pool mac-arm",
+    workflow: "pool mac-aarch64",
     job: null,
     pool: undefined,
     branch: undefined,
@@ -182,24 +182,24 @@ Deno.test("filters: kinds, problems, repo, pool, branch; hooks; status always pa
   assertEquals(pass("?kinds=started,hooks"), [1, "hooks"]);
   assertEquals(pass("?repo=denext"), [1, 2, 3, 4]);
   assertEquals(pass("?repo=Brainwires/deno"), []);
-  assertEquals(pass("?pool=mac-arm"), [5]);
-  assertEquals(pass("?pool=LINUX-X64"), [1, 2, 3, 4]);
+  assertEquals(pass("?pool=mac-aarch64"), [5]);
+  assertEquals(pass("?pool=LINUX-AMD64"), [1, 2, 3, 4]);
   assertEquals(pass("?branch=development&kinds=problems"), [2, 3]);
   assert(matches(f("?kinds=finished&repo=nope"), STATUS), "the heartbeat always passes");
 });
 
 Deno.test("eventPool: its field, a pool line, else the pool its text names", () => {
-  assertEquals(eventPool({ pool: "mac-arm", workflow: "CI", text: "" }), "mac-arm");
-  assertEquals(eventPool({ workflow: "pool win-x64", text: "unhealthy" }), "win-x64");
-  assertEquals(eventPool({ workflow: "CI", text: "started on linux-x64 on r-1" }), "linux-x64");
+  assertEquals(eventPool({ pool: "mac-aarch64", workflow: "CI", text: "" }), "mac-aarch64");
+  assertEquals(eventPool({ workflow: "pool win-amd64", text: "unhealthy" }), "win-amd64");
+  assertEquals(eventPool({ workflow: "CI", text: "started on linux-amd64 on r-1" }), "linux-amd64");
   assertEquals(eventPool({ workflow: "CI", text: "queued for GitHub-hosted" }), "github");
   assertEquals(
-    eventPool({ workflow: "CI", text: "STALLED: running 80 min on mac-arm" }),
-    "mac-arm",
+    eventPool({ workflow: "CI", text: "STALLED: running 80 min on mac-aarch64" }),
+    "mac-aarch64",
   );
   assertEquals(
-    eventPool({ workflow: "CI", text: "QUEUED-LONG: 30 min with no runner (win-x64, 2/2 busy)" }),
-    "win-x64",
+    eventPool({ workflow: "CI", text: "QUEUED-LONG: 30 min with no runner (win-amd64, 2/2 busy)" }),
+    "win-amd64",
   );
   assertEquals(eventPool({ workflow: "CI", text: "finished: success" }), null);
 });
@@ -268,7 +268,7 @@ Deno.test("SSE: hello, status, then one record per event with its seq as the id"
     const a = await r.next();
     assertEquals([a.id, a.event], ["11", "event"]);
     const m = JSON.parse(a.data);
-    assertEquals([m.type, m.seq, m.kind, m.pool], ["event", 11, "started", "linux-x64"]);
+    assertEquals([m.type, m.seq, m.kind, m.pool], ["event", 11, "started", "linux-amd64"]);
     assertEquals(m.at, new Date(NOW + 11_000).toISOString());
     const b = await r.json();
     assert(b.type === "event" && b.seq === 12 && b.sev === "bad");
@@ -302,13 +302,13 @@ Deno.test("SSE format=line: each data is one human-readable line", async () => {
 
 Deno.test("SSE filters: only the asked-for events reach the client", async () => {
   const s = createStream(deps());
-  const r = new SseReader(s.handler(req("/events?kinds=problems&pool=linux-x64")));
+  const r = new SseReader(s.handler(req("/events?kinds=problems&pool=linux-amd64")));
   try {
     await r.next();
     await r.next();
     s.publish([
       ev(1),
-      ev(2, { pool: "mac-arm", sev: "bad", kind: "finished" }),
+      ev(2, { pool: "mac-aarch64", sev: "bad", kind: "finished" }),
       ev(3, { sev: "warn", kind: "stalled" }),
     ]);
     s.publishHooks("stale", "live");
@@ -460,17 +460,17 @@ Deno.test("statusMessage: counts, pools, webhooks and the cursor from the snapsh
   const snap = {
     auth: "gh",
     poll: { ok: false },
-    summary: { running: 3, queued: 2, severity: "warn", reasons: ["mac-arm unhealthy"] },
-    pools: [{ id: "mac-arm", state: "unhealthy", busy: 0, slots: 2, queued: 2 }],
+    summary: { running: 3, queued: 2, severity: "warn", reasons: ["mac-aarch64 unhealthy"] },
+    pools: [{ id: "mac-aarch64", state: "unhealthy", busy: 0, slots: 2, queued: 2 }],
     hooks: { state: "stale", lastDeliveryAt: null },
   } as unknown as Snapshot;
   const m = statusMessage(snap, 77, NOW);
-  assertEquals(m.pools, [{ id: "mac-arm", state: "unhealthy", busy: 0, slots: 2, queued: 2 }]);
+  assertEquals(m.pools, [{ id: "mac-aarch64", state: "unhealthy", busy: 0, slots: 2, queued: 2 }]);
   assertEquals([m.running, m.queued, m.hooks, m.last_seq, m.poll_ok], [3, 2, "stale", 77, false]);
   assertEquals(
     formatLine(m),
     "· status 17:30:00Z running=3 queued=2 severity=warn hooks=stale poll=failing " +
-      "pools: mac-arm unhealthy 0/2 q2",
+      "pools: mac-aarch64 unhealthy 0/2 q2",
   );
 });
 
@@ -639,19 +639,19 @@ Deno.test("filters: repo globs (repeated or comma-separated), exclude_repo, owne
     kind: "health",
     sev: "warn",
     repo: "",
-    workflow: "pool mac-arm",
+    workflow: "pool mac-aarch64",
     job: null,
-    pool: "mac-arm",
-    text: "HEALTH pool mac-arm: blocked on disk: disk 12 GB < 20 needed",
+    pool: "mac-aarch64",
+    text: "HEALTH pool mac-aarch64: blocked on disk: disk 12 GB < 20 needed",
   }));
   const recovered = wireEvent(ev(5, {
     kind: "health",
     sev: "ok",
     repo: "",
-    workflow: "pool mac-arm",
+    workflow: "pool mac-aarch64",
     job: null,
-    pool: "mac-arm",
-    text: "RECOVERED pool mac-arm (was blocked on disk; 12 min)",
+    pool: "mac-aarch64",
+    text: "RECOVERED pool mac-aarch64 (was blocked on disk; 12 min)",
   }));
   const pass = (q: string, ms: WireMessage[]) =>
     ms.filter((m) => matches(f(q), m)).map((m) => (m as { seq: number }).seq);

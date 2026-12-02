@@ -171,7 +171,7 @@ with `~/`.
   gate holds the launch), Paused (amber: paused by hand), unhealthy (red: a real failure, the host
   unreachable, registration failing, not clean) or no health (`lib/pool-status.ts`), and the oldest
   queued wait, red past 15 min (amber when every slot is busy: the jobs are waiting for capacity,
-  not faulting). Hosts that share a runs-on label (`win-x64` and `win-x64-pc` on
+  not faulting). Hosts that share a runs-on label (`win-amd64` and `win-amd64-pc` on
   `denext-windows-x64`) each show their own numbers; a running job is placed by its runner's name,
   and a queued job of a shared label sits on that label's first card (its label can't say which host
   will take it). A long pool name truncates with "…" (full name on hover); the state chip stays on
@@ -369,9 +369,9 @@ someone else's), STALLED (running past 75 min) and QUEUED-LONG (queued past 25 m
 logged as info and marked "capacity wait" when its pool is full), each repeated every 30 min while
 it lasts, run completed, a burst of cancelled jobs from one run as one line ("run N cancelled (14
 jobs)"), pool health changes, the health variable's alerts, health transitions (kind `health`:
-`HEALTH pool mac-arm: blocked on disk: …` once when a problem starts or changes,
+`HEALTH pool mac-aarch64: blocked on disk: …` once when a problem starts or changes,
 `RECOVERED pool
-mac-arm (was …; 12 min)` once when it clears; the rules are under
+mac-aarch64 (was …; 12 min)` once when it clears; the rules are under
 [MCP for agents](#mcp-for-agents)), and every control you used or that was refused (marked "you").
 An alert the watchdog keeps raising is logged once: again only when its words change beyond its
 numbers ("BLOCKED for 15 min" → "for 45 min" is the same alert; another reason is not), when its
@@ -380,15 +380,15 @@ dispatched through the `ci` server carry its `owner`.
 
 Each line: local time, a severity glyph (✓ ✕ ▲ • ⊘, coloured too), repo, workflow / job (the wider
 column), the text, a link. A start reads short, `started · GitHub #1000058781` or
-`started · mac-arm
-· denext-mac-arm-1-…`, the runner trimmed apart with its full name on hover (the
-recorded text, for agents and the search, is unchanged: `started on <pool> on <runner>`). Filters:
-all / problems, repo, search. The first poll only records the state (no flood). The log survives a
-restart (see [Data files](#data-files)); state older than 15 min at a restart is re-seeded silently.
-Where the webhook spool exists, startup back-fills the gap from it: the job queued / started /
-finished lines and run completions received after the log's last line (the last 24 h, at most 500
-lines), at their real times, marked ↺ ("while Fleet was closed"), never duplicated and never
-notified (`lib/backfill.ts`).
+`started · mac-aarch64
+· denext-mac-aarch64-1-…`, the runner trimmed apart with its full name on
+hover (the recorded text, for agents and the search, is unchanged: `started on <pool> on <runner>`).
+Filters: all / problems, repo, search. The first poll only records the state (no flood). The log
+survives a restart (see [Data files](#data-files)); state older than 15 min at a restart is
+re-seeded silently. Where the webhook spool exists, startup back-fills the gap from it: the job
+queued / started / finished lines and run completions received after the log's last line (the last
+24 h, at most 500 lines), at their real times, marked ↺ ("while Fleet was closed"), never duplicated
+and never notified (`lib/backfill.ts`).
 
 ## Notifications
 
@@ -571,9 +571,10 @@ deno run --no-config --no-prompt \
 `--runners-dir` (read-only, the scheduler's own folder) lets `fleet_jobs` name a self-hosted job's
 runner from the scheduler's slot files (`<pool>/<slot>/job`, `<pool>/<slot>/runner`) before GitHub
 reports it, and lets the `owner` filters read the `ci` server's `ci-audit.log` there; without it the
-slot comes from `pool-state.json` (no runner name) and the owners from the snapshot.
+slot comes from `pool-state.json` (no runner name) and the owners from the `ci-audit.log` in the
+data folder (where the `ci` server writes it without a scheduler) and the snapshot.
 
-`deno task mcp` runs it for macOS's data folder. For Claude Code, the
+`deno task mcp` runs it for this OS's data folder. For Claude Code, the
 [Claude Code plugin](#claude-code-plugin) installs this server and `ci` in one step; without it, the
 Settings view (Integrations) shows the `claude mcp add --scope user fleet -- …` line for this
 machine, with its paths. Fleet itself must be running for the answers to be fresh. `fleet_status`
@@ -702,7 +703,8 @@ GitHub Actions, so the rules live in the tool instead of in every agent's brief.
 cache first (`snapshot.json`) and GitHub for the rest, and its mutations are guarded and audited.
 Like the read-only server it is zero-dependency MCP over stdio; unlike it, it talks to GitHub
 (`api.github.com` and the job-log hosts) with the GitHub CLI's token (or `GH_TOKEN` / `GITHUB_TOKEN`
-when granted) and writes exactly four files: the ledger beside the runner scheduler's health file.
+when granted) and writes exactly four files: the ledger, in the runner scheduler's folder when it is
+given one, else in Fleet's data folder. No runner scheduler is needed.
 
 **Nothing blocks.** Every tool answers within 60 s (a call that runs longer is cut off and says so),
 except `ci_wait`, which waits at most 300 s and then answers `still_running`. `ci_watch` answers at
@@ -717,7 +719,7 @@ once with a watch id; the outcome arrives later.
 | `ci_wait`     | `run_ids` or `watch_id`, `repo?`, `until?`, `timeout_s?` (≤ 300, default 120)                              | `triggered: failure / completed` with the runs, or `still_running`                                                                                                                                                                                  |
 | `ci_dispatch` | `repo`, `workflow`, `ref`, `expect_sha`, `purpose`, `owner`, `inputs?`, `unlisted_ref_ok?`                 | dispatches a workflow, guarded (below); returns `run_id` and `run_ids` (GitHub's `return_run_details`, else found by SHA within a bounded wait, about 8 s) and `next` (the `ci_watch` call to make), or `deduped: true` with the in-flight run's id |
 | `ci_rerun`    | `run_id`, `owner`, `repo?`, `jobs?` (`"failed"` or ids), `reroute?` (default `true`), `purpose?`           | re-runs a finished run; with `reroute` and a `pick runners` job, re-runs the picker (GitHub then re-runs every job that needs it, routed afresh) and says how many passing jobs re-run                                                              |
-| `ci_cancel`   | `run_id`, `reason`, `owner`, `repo?`, `superseded_by?`                                                     | cancels a run, guarded (below)                                                                                                                                                                                                                      |
+| `ci_cancel`   | `run_id`, `reason`, `owner`, `repo?`, `superseded_by?`, `force?`                                           | cancels a run, guarded (below); `force` is GitHub's force-cancel, only after a plain cancel of the run went through                                                                                                                                 |
 
 `purpose` is `pre-test`, `release-gate`, `diagnostic` or `rerun`; `owner` is the agent's id. The
 guards:
@@ -741,35 +743,39 @@ guards:
   `superseded_by` names the run that replaces it. `owner` is required on every mutation and watch.
 - **The flake-hunt gate.** A full test gate named with `--full-gate <owner/name>:<workflow file>`
   (repeatable; none by default) is dispatched or re-run only on a commit a clean flake hunt passed:
-  the hunt leaves `<runners dir>/flake-hunt/<full sha>.ok`, and without it the call is refused (and
-  audited). A targeted run (a non-empty `only` input, `-f only=…`) is never a full gate: allowed. A
-  re-run is targeted when the ledger's dispatch of that run was. A numeric workflow id is looked up
-  for a gate's repo. This is the same rule as a release's Bash pre-tool hook for `gh workflow run`,
-  so the MCP route can't go around it.
+  the hunt leaves `flake-hunt/<full sha>.ok` in the ledger's folder (the runner folder, else the
+  data folder), and without it the call is refused (and audited). A targeted run (a non-empty `only`
+  input, `-f only=…`) is never a full gate: allowed. A re-run is targeted when the ledger's dispatch
+  of that run was. A numeric workflow id is looked up for a gate's repo. This is the same rule as a
+  release's Bash pre-tool hook for `gh workflow run`, so the MCP route can't go around it.
 
 **The ledger.** Every mutation, refused ones included, appends a line to `ci-audit.log` in the
-runner folder (`--runners-dir`; JSONL
+runner folder (`--runners-dir`), else in Fleet's data folder (JSONL
 `{ v: 1, kind: "audit", at, op, ok, owner, purpose, repo,
 run_id, workflow?, ref?, sha?, inputs?, deduped?, jobs?, reroute?, reason?, superseded_by?,
 refused?, url? }`,
 0600, one write per line so several agents' servers never interleave, rotated to `.1` past 8 MB);
 watch outcomes go to `ci-notices.jsonl`. The ledger is also how separate agents' servers agree on
-ownership and in-flight dispatches. Without `--runners-dir` the reads work and every mutation is
-refused. Fleet (with the runner scheduler integration) tails both files beside its local health
-file: each new line is an event (kind `action`; a refusal warns, a failed watch is `bad`, so
-`fleet-stream --kinds problems` carries it to the owner's monitor), and a run dispatched or re-run
-through `ci` shows its owner and purpose on its card.
+ownership and in-flight dispatches. No runner scheduler is needed: without `--runners-dir`,
+dispatch, re-run and cancel work for everyone, guarded and audited in the data folder; the
+scheduler's extras (slot files, the allowlist, tunables, a shared budget, flake-hunt markers) apply
+only when given. Fleet tails both files in its data folder and, with the runner scheduler
+integration, beside its local health file: each new line is an event (kind `action`; a refusal
+warns, a failed watch is `bad`, so `fleet-stream --kinds problems` carries it to the owner's
+monitor), and a run dispatched or re-run through `ci` shows its owner and purpose on its card.
 
 **Register it** for agents with the line the server prints for your paths (every grant least
 privilege: reads only its files, writes only the four ledger files, network only GitHub's API and
 log hosts, runs only `gh`):
 
 ```sh
-deno run --no-config mcp/ci-mcp.ts --data-dir "<Fleet data dir>" --runners-dir "<runner folder>" \
-  --allowlist "<allowlist.json>" --tunables "<tunables file>" \
-  --shared-budget "<machine>:<pool>,<pool>:<KEY in the tunables file, or a number>" \
+deno run --no-config mcp/ci-mcp.ts --data-dir "<Fleet data dir>" [--runners-dir "<runner folder>"] \
+  [--allowlist "<allowlist.json>"] [--tunables "<tunables file>"] \
+  [--shared-budget "<machine>:<pool>,<pool>:<KEY in the tunables file, or a number>"] \
   [--full-gate "<owner/name>:<workflow file>"]... --print-command
 ```
+
+`--data-dir` defaults to this OS's Fleet data folder (see below).
 
 It prints a JSON argv; put its first element as `command` and the rest as `args` in an `mcpServers`
 entry named `ci` (`.mcp.json` in a project, or `~/.claude.json` for every project). Watches live in
@@ -797,12 +803,11 @@ be running for fresh answers.
 
 **Registered the servers by hand before?** Remove those entries first, or Claude Code runs each
 server twice: `claude mcp remove fleet` and `claude mcp remove ci` (add `--scope user` or
-`--scope project` for where you added them). Hooks added by
-`ops/runners/guard/install-fleet-hooks.py` are superseded too: remove its three
-`fleet-nudge-hook.py` entries from `~/.claude/settings.json`, and a personal copy of the skill in
-`~/.claude/skills/fleet-ci/`. The plugin's tools are named `mcp__plugin_fleet_fleet__<tool>` and
-`mcp__plugin_fleet_ci__<tool>` (Claude Code's names for a plugin's servers), so a permission rule
-written for `mcp__fleet__…` / `mcp__ci__…` needs the new names.
+`--scope project` for where you added them). Remove any idle-runner hooks you added to
+`~/.claude/settings.json` by hand, and a personal copy of the skill in `~/.claude/skills/fleet-ci/`.
+The plugin's tools are named `mcp__plugin_fleet_fleet__<tool>` and `mcp__plugin_fleet_ci__<tool>`
+(Claude Code's names for a plugin's servers), so a permission rule written for `mcp__fleet__…` /
+`mcp__ci__…` needs the new names.
 
 **How the servers start.** Each entry runs `scripts/fleet-mcp-launch.ts fleet|ci` under `deno` with
 `--allow-env` for the home and data-folder variables, an unscoped `--allow-read` (the data folder is
@@ -825,8 +830,8 @@ for what Fleet's settings don't hold:
 ```json
 {
   "ci": {
-    "allowlist": "~/ops/runners/allowlist.json",
-    "tunables": "~/ops/runners/tunables.conf",
+    "allowlist": "~/runners/allowlist.json",
+    "tunables": "~/runners/tunables.conf",
     "sharedBudget": "<machine>:<pool>,<pool>:<KEY or N>",
     "fullGates": ["<owner/name>:<workflow file>"],
     "runnersDir": "~/runners"
@@ -842,8 +847,8 @@ for what Fleet's settings don't hold:
 ```
 
 Every key is optional; the `ci` keys are the `ci` server's flags (`runnersDir` only when the
-scheduler's folder isn't the health file's). A malformed `sharedBudget` or `fullGates` entry stops
-the `ci` server with its usage line.
+scheduler's folder isn't the health file's; with neither, the `ci` ledger is in the data folder). A
+malformed `sharedBudget` or `fullGates` entry stops the `ci` server with its usage line.
 
 **The hooks** (`scripts/fleet-nudge.ts`, decisions in `scripts/nudge.ts`) keep a session looking at
 the self-hosted pools, so idle runners are never left unnoticed while it watches single runs. **They
@@ -862,15 +867,14 @@ in the memo, dropped after 48 h unused):
 A pool is idle when the scheduler's code is `idle`, it has slots, runs nothing and has nothing
 queued; paused pools and `nudge.ignorePools` are left out, and so is a free pool on a machine
 (`machines.json`) where another pool is held by a host limit (`vm-limit`, `macos-vm-limit`, `ram`,
-`shared-budget`, `intel-first`): its slot can't start a job either (without that key, a
-`fleet-nudge-ignore` file beside `pool-state.json`, one pool a line, still counts). The pools come
-from Fleet's `snapshot.json` (each host's `start`) first, else the scheduler's `pool-state.json`;
-either is ignored when over 10 min old. The hook is silent, and returns at once, when Fleet isn't
-installed, the data is stale, or anything fails; it gives up after 2 s and never exits non-zero. It
-writes only its memo (`nudge.json` in the plugin's data folder, `${CLAUDE_PLUGIN_DATA}`), with no
-network or subprocess. **Opt out**: `FLEET_NUDGE=0` in the environment for every hook,
-`nudge.enabled: false` (or `context` / `postTool` / `stop: false` for one) in `claude-plugin.json`,
-or `claude plugin disable fleet@brainwires-fleet` for the whole plugin.
+`shared-budget`, `intel-first`): its slot can't start a job either. The pools come from Fleet's
+`snapshot.json` (each host's `start`) first, else the scheduler's `pool-state.json`; either is
+ignored when over 10 min old. The hook is silent, and returns at once, when Fleet isn't installed,
+the data is stale, or anything fails; it gives up after 2 s and never exits non-zero. It writes only
+its memo (`nudge.json` in the plugin's data folder, `${CLAUDE_PLUGIN_DATA}`), with no network or
+subprocess. **Opt out**: `FLEET_NUDGE=0` in the environment for every hook, `nudge.enabled: false`
+(or `context` / `postTool` / `stop: false` for one) in `claude-plugin.json`, or
+`claude plugin disable fleet@brainwires-fleet` for the whole plugin.
 
 **The skill's Monitor line** runs the event stream through the same launcher
 (`fleet-mcp-launch.ts stream --kinds problems …`: `fleet-stream.ts` with a read grant on the data
@@ -966,7 +970,7 @@ deno run --no-config --no-prompt "--allow-read=<data dir>" --allow-net=127.0.0.1
   <path to fleet>/mcp/fleet-stream.ts --data-dir "<data dir>" \
   [--kinds problems] [--repo r]... [--exclude-repo r]... [--owner <ci owner>] [--pool p] \
   [--branch b] [--since-seq N] [--json] [--no-status] [--port N]
-deno task stream --kinds problems     # the same, for macOS's data folder, from a checkout
+deno task stream --kinds problems     # the same, for this OS's data folder, from a checkout
 ```
 
 `--repo` and `--exclude-repo` repeat (or take commas) and take globs (`--repo 'acme/web-*'`);
@@ -978,8 +982,8 @@ the heartbeat (it still checks the connection). Output lines look like:
 
 ```text
 #812 14:02:11Z ✕ finished acme/web · CI / windows-tests: finished: failure at step "Run tests" https://github.com/…
-#813 14:02:40Z ▲ stalled acme/web · CI / e2e: STALLED: running 76 min on linux-x64 https://github.com/…
-· status 14:03:00Z running=3 queued=1 severity=ok hooks=live pools: mac-arm ok 2/4 q0, linux-x64 ok 1/3 q1
+#813 14:02:40Z ▲ stalled acme/web · CI / e2e: STALLED: running 76 min on linux-amd64 https://github.com/…
+· status 14:03:00Z running=3 queued=1 severity=ok hooks=live pools: mac-aarch64 ok 2/4 q0, linux-amd64 ok 1/3 q1
 ```
 
 **From a Claude Code session**, run it under the Monitor tool, which hands the agent each line as it
@@ -1025,7 +1029,7 @@ the first failure annotation). `clock_offset_ms` is GitHub's clock minus the Mac
 Outside it, only where the settings say: a webhook spool outside the data folder
 (`webhooks.spoolDir`). Fleet reads, never writes, the runner scheduler integration's local health
 file and `paused-<pool>` files, and the `ci` server's ledger beside the health file (`ci-audit.log`,
-`ci-notices.jsonl`).
+`ci-notices.jsonl`; without a scheduler folder the `ci` server writes them in the data folder).
 
 ## Permissions
 

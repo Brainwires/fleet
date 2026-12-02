@@ -12,10 +12,8 @@
 
 import {
   chooseSettings,
-  dirOf,
   fleetDataDir,
   homeDir,
-  LEGACY_IGNORE_FILE,
   LOCAL_CONFIG_FILE,
   machinePaths,
   parsePluginConfig,
@@ -30,7 +28,6 @@ import {
   machinesOf,
   type NudgeMemo,
   parseDuration,
-  parseIgnoreText,
 } from "./nudge.ts";
 import { AGENT_SNAPSHOT_FILE, MACHINES_FILE } from "../../lib/agent-files.ts";
 
@@ -152,12 +149,7 @@ async function main(): Promise<void> {
     now,
   );
   if (rows === null) return;
-  let ignore = n.ignorePools;
-  if (ignore === null) {
-    const dir = paths.poolStateFile ? dirOf(paths.poolStateFile) : null;
-    const legacy = dir ? readText(`${dir}${sep}${LEGACY_IGNORE_FILE}`) : null;
-    ignore = legacy === null ? [] : parseIgnoreText(legacy);
-  }
+  const ignore = n.ignorePools ?? [];
   const memoPath = flag("--memo");
   const raw = readJson(memoPath);
   const memo: NudgeMemo = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? raw : {};

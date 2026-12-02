@@ -75,9 +75,9 @@ const job = (id: number, runId: number, over: Partial<AgentJob> = {}): AgentJob 
   started_at: ISO(NOW - 8 * MIN),
   completed_at: null,
   html_url: `https://github.com/Brainwires/denext/actions/runs/${runId}/job/${id}`,
-  labels: ["self-hosted", "denext-linux-x64"],
-  runner_name: "denext-linux-x64-1-1",
-  pool: "linux-x64",
+  labels: ["self-hosted", "denext-linux-amd64"],
+  runner_name: "denext-linux-amd64-1-1",
+  pool: "linux-amd64",
   steps: [{ name: "Set up job", status: "completed", conclusion: "success" }],
   failed_step: null,
   failure_annotation: null,
@@ -137,7 +137,7 @@ const ev = (seq: number, over: Partial<FleetEvent> = {}): FleetEvent => ({
   repo: "Brainwires/denext",
   workflow: "CI",
   job: `job-${seq}`,
-  text: "started on linux-x64",
+  text: "started on linux-amd64",
   url: null,
   ...over,
 });
@@ -158,7 +158,7 @@ function busy(): AgentSnapshot {
         conclusion: j < 5 ? "success" : j === 5 ? "failure" : null,
         completed_at: j < 6 ? ISO(NOW - 2 * MIN) : null,
         failed_step: j === 5 ? "Run tests" : null,
-        runner_name: j < 8 ? `denext-linux-x64-${j}-1` : null,
+        runner_name: j < 8 ? `denext-linux-amd64-${j}-1` : null,
         steps: Array.from({ length: 30 }, (_, k) => ({
           name: `step ${k} with a rather long name to make the record heavy`,
           status: "completed",
@@ -221,7 +221,7 @@ Deno.test("fleet_jobs: filters by run_ids, repo globs, exclude_repo, status, poo
   assertEquals(jobsResult(s, NOW, { exclude_repo: "Brainwires/thalora-*", limit: 500 }).total, 100);
   assertEquals(jobsResult(s, NOW, { status: "queued", limit: 500 }).total, 60);
   assertEquals(jobsResult(s, NOW, { status: "active", limit: 500 }).total, 120);
-  assertEquals(jobsResult(s, NOW, { pool: "linux-x64", limit: 500 }).total, 300);
+  assertEquals(jobsResult(s, NOW, { pool: "linux-amd64", limit: 500 }).total, 300);
   assertEquals(jobsResult(s, NOW, { branch: "main" }).total, 0);
   assertEquals(jobsResult(s, NOW, { owner: "agent-a" }).total, 10, "the snapshot's run owner");
   assertEquals(ids({ owner: "agent-a" }), ids({ run_ids: [1000] }));
@@ -262,7 +262,7 @@ Deno.test("repo patterns: globs on the name or owner/name, case-insensitive; emp
   assert(repoGlob("thalora-*", "Brainwires/thalora-core"));
   assert(repoGlob("*-rs-*", "Brainwires/webrtc-rs-rtc"));
   assert(repoGlob("denext", "Brainwires/denext"));
-  assertFalse(repoGlob("denext", "Brainwires/denext-internal"));
+  assertFalse(repoGlob("denext", "Brainwires/denext-docs"));
   assertFalse(repoGlob("Brainwires/thalora-*", "Other/thalora-core"));
   assertFalse(repoGlob("thal?ra", "Brainwires/thalora-x"));
   assertFalse(repoGlob("*", ""), "a pool line has no repo");
@@ -274,54 +274,54 @@ Deno.test("repo patterns: globs on the name or owner/name, case-insensitive; emp
 // ---- attribution ----
 
 Deno.test("attribution: a self-hosted job the scheduler's slot names gets its pool, host and runner while GitHub lags", () => {
-  // GitHub has the job running but no runner yet: its label is shared by win-x64 and
-  // win-x64-brain, so the label guess says win-x64. The slot file says brain's slot 1 runs it.
+  // GitHub has the job running but no runner yet: its label is shared by win-amd64 and
+  // win-amd64-box, so the label guess says win-amd64. The slot file says win-box's slot 1 runs it.
   const lagging = job(7, 70, {
     labels: ["self-hosted", "denext-windows-x64"],
     runner_name: null,
-    pool: "win-x64",
+    pool: "win-amd64",
   });
   const ctx: QueryContext = {
-    slots: new Map([[7, { pool: "win-x64-brain", slot: 1, runner: "denext-win-x64-brain-1-17" }]]),
-    poolHosts: new Map([["win-x64-brain", "brain"], ["linux-x64", "biscuits"]]),
+    slots: new Map([[7, { pool: "win-amd64-box", slot: 1, runner: "denext-win-amd64-box-1-17" }]]),
+    poolHosts: new Map([["win-amd64-box", "win-box"], ["linux-amd64", "linux-box"]]),
   };
   const a = attributeJob(lagging, ctx);
   assertEquals(a, {
-    pool: "win-x64-brain",
-    runner: "denext-win-x64-brain-1-17",
-    host: "brain",
+    pool: "win-amd64-box",
+    runner: "denext-win-amd64-box-1-17",
+    host: "win-box",
     slot: 1,
     attribution: "scheduler",
   });
   const s = snap({ runs: [run(70)], jobs: [lagging, job(8, 70)] });
-  const row = jobsResult(s, NOW, { pool: "win-x64-brain" }, ctx).jobs as Any[];
+  const row = jobsResult(s, NOW, { pool: "win-amd64-box" }, ctx).jobs as Any[];
   assertEquals(row.map((j) => [j.job_id, j.pool, j.host, j.runner, j.slot]), [
-    [7, "win-x64-brain", "brain", "denext-win-x64-brain-1-17", 1],
+    [7, "win-amd64-box", "win-box", "denext-win-amd64-box-1-17", 1],
   ]);
   const verbose = jobsResult(s, NOW, { run_id: 70, verbose: true }, ctx).jobs as Any[];
-  assertEquals(verbose[0].runner_name, "denext-win-x64-brain-1-17");
+  assertEquals(verbose[0].runner_name, "denext-win-amd64-box-1-17");
   assertEquals(verbose[0].attribution, "scheduler");
-  assertEquals(verbose[1].host, "biscuits");
+  assertEquals(verbose[1].host, "linux-box");
   // GitHub's name wins when it has one (the slot number only when the slot's runner agrees).
   const wins = attributeJob(
-    job(7, 70, { runner_name: "denext-win-x64-1-5", pool: "win-x64" }),
+    job(7, 70, { runner_name: "denext-win-amd64-1-5", pool: "win-amd64" }),
     ctx,
   );
   assertEquals([wins.pool, wins.runner, wins.slot, wins.attribution], [
-    "win-x64",
-    "denext-win-x64-1-5",
+    "win-amd64",
+    "denext-win-amd64-1-5",
     null,
     null,
   ]);
   // The slot names a job, but GitHub gave its runner another job (a shared label): not this one.
-  const taken = new Map([["denext-win-x64-brain-1-17", 99]]);
+  const taken = new Map([["denext-win-amd64-box-1-17", 99]]);
   assertEquals(attributeJob(lagging, ctx, taken).attribution, "labels");
   assertEquals(
-    attributeJob(lagging, ctx, new Map([["denext-win-x64-brain-1-17", 7]])).pool,
-    "win-x64-brain",
+    attributeJob(lagging, ctx, new Map([["denext-win-amd64-box-1-17", 7]])).pool,
+    "win-amd64-box",
   );
   // A queued job the scheduler launched a slot for isn't running there yet.
-  assertEquals(attributeJob({ ...lagging, status: "queued" }, ctx).pool, "win-x64");
+  assertEquals(attributeJob({ ...lagging, status: "queued" }, ctx).pool, "win-amd64");
   // No slot and no runner: the pool is only a label guess.
   assertEquals(attributeJob(job(9, 70, { runner_name: null }), {}).attribution, "labels");
   assertEquals(
@@ -330,8 +330,9 @@ Deno.test("attribution: a self-hosted job the scheduler's slot names gets its po
   );
   // A finished job is never re-attributed (its slot has moved on).
   assertEquals(
-    attributeJob(job(7, 70, { status: "completed", runner_name: null, pool: "win-x64" }), ctx).pool,
-    "win-x64",
+    attributeJob(job(7, 70, { status: "completed", runner_name: null, pool: "win-amd64" }), ctx)
+      .pool,
+    "win-amd64",
   );
 });
 
@@ -355,8 +356,8 @@ async function tempFleet() {
     runnersDir: `${root}/runners`,
   };
   await Deno.mkdir(paths.dataDir);
-  await Deno.mkdir(`${root}/runners/win-x64-brain/1`, { recursive: true });
-  await Deno.mkdir(`${root}/runners/linux-x64/2`, { recursive: true });
+  await Deno.mkdir(`${root}/runners/win-amd64-box/1`, { recursive: true });
+  await Deno.mkdir(`${root}/runners/linux-amd64/2`, { recursive: true });
   return { root, paths };
 }
 
@@ -379,34 +380,34 @@ Deno.test("server: fleet_jobs reads the slot files, pool-state.json, machines.js
     const lagging = job(7, 70, {
       labels: ["self-hosted", "denext-windows-x64"],
       runner_name: null,
-      pool: "win-x64",
+      pool: "win-amd64",
     });
-    const viaState = job(8, 71, { runner_name: null, pool: "linux-x64" });
+    const viaState = job(8, 71, { runner_name: null, pool: "linux-amd64" });
     await writeSnap(
       paths.dataDir,
       snap({
         updated_at: ISO(t),
         written_at: ISO(t),
         pools: [
-          { ...poolCard("win-x64-brain") },
-          { ...poolCard("linux-x64") },
+          { ...poolCard("win-amd64-box") },
+          { ...poolCard("linux-amd64") },
         ],
         runs: [run(70), run(71)],
         jobs: [lagging, viaState],
       }),
     );
-    // Brain's slot folder names job 7 and its runner (the scheduler's own files).
-    const slot = `${paths.runnersDir}/win-x64-brain/1`;
+    // win-box's slot folder names job 7 and its runner (the scheduler's own files).
+    const slot = `${paths.runnersDir}/win-amd64-box/1`;
     await Deno.writeTextFile(`${slot}/job`, "repo=Brainwires/denext run=70 job=7\n");
-    await Deno.writeTextFile(`${slot}/runner`, "denext-win-x64-brain-1-1795447710\n");
-    // linux-x64's slot 2 is only in pool-state.json (no runner file readable for it).
+    await Deno.writeTextFile(`${slot}/runner`, "denext-win-amd64-box-1-1795447710\n");
+    // linux-amd64's slot 2 is only in pool-state.json (no runner file readable for it).
     await Deno.writeTextFile(
       `${paths.runnersDir}/pool-state.json`,
       JSON.stringify({
         checked_at: t / 1000,
         queue_known: true,
         pools: {
-          "linux-x64": {
+          "linux-amd64": {
             state: "healthy",
             code: "running",
             reason: "1 of 3 busy",
@@ -431,8 +432,8 @@ Deno.test("server: fleet_jobs reads the slot files, pool-state.json, machines.js
         written_at: t / 1000,
         connected: true,
         machines: [
-          { id: "brain", name: "brain (Windows PC)", pools: [{ pool: "win-x64-brain" }] },
-          { id: "biscuits", name: "biscuits", pools: [{ pool: "linux-x64" }] },
+          { id: "win-box", name: "win-box (Windows PC)", pools: [{ pool: "win-amd64-box" }] },
+          { id: "linux-box", name: "linux-box", pools: [{ pool: "linux-amd64" }] },
         ],
       }),
     );
@@ -455,8 +456,8 @@ Deno.test("server: fleet_jobs reads the slot files, pool-state.json, machines.js
     assertEquals(
       rows.map((j: Any) => [j.job_id, j.pool, j.host, j.runner, j.slot, j.attribution]),
       [
-        [7, "win-x64-brain", "brain", "denext-win-x64-brain-1-1795447710", 1, "scheduler"],
-        [8, "linux-x64", "biscuits", null, 2, "scheduler"],
+        [7, "win-amd64-box", "win-box", "denext-win-amd64-box-1-1795447710", 1, "scheduler"],
+        [8, "linux-amd64", "linux-box", null, 2, "scheduler"],
       ],
     );
     // The ledger names run 71's owner: the owner filter finds it.
@@ -511,8 +512,20 @@ Deno.test("fleet_events: kinds (with problems and health), repo globs, exclude_r
   const events = [
     ev(1),
     ev(2, { repo: "Brainwires/thalora-core", kind: "finished", sev: "bad", run_id: 5 }),
-    ev(3, { repo: "", workflow: "pool mac-arm", kind: "health", sev: "warn", pool: "mac-arm" }),
-    ev(4, { repo: "", workflow: "pool mac-arm", kind: "health", sev: "ok", pool: "mac-arm" }),
+    ev(3, {
+      repo: "",
+      workflow: "pool mac-aarch64",
+      kind: "health",
+      sev: "warn",
+      pool: "mac-aarch64",
+    }),
+    ev(4, {
+      repo: "",
+      workflow: "pool mac-aarch64",
+      kind: "health",
+      sev: "ok",
+      pool: "mac-aarch64",
+    }),
     ev(5, { kind: "action", owner: "agent-a", run_id: 9 }),
     ev(6, { kind: "finished", sev: "ok", run_id: 9 }),
   ];
@@ -523,7 +536,7 @@ Deno.test("fleet_events: kinds (with problems and health), repo globs, exclude_r
   assertEquals(seqs({ kinds: ["started", "problems"] }), [1, 2, 3, 4]);
   assertEquals(seqs({ repo: "thalora-*" }), [2]);
   assertEquals(seqs({ exclude_repo: "Brainwires/thalora-*" }), [1, 3, 4, 5, 6]);
-  assertEquals(seqs({ pool: "mac-arm" }), [3, 4]);
+  assertEquals(seqs({ pool: "mac-aarch64" }), [3, 4]);
   // owner: the line's own, else its run's (the context's ledger, or the snapshot's run).
   assertEquals(seqs({ owner: "agent-a" }), [5]);
   assertEquals(seqs({ owner: "agent-a" }, { owners: new Map([[9, "agent-a"]]) }), [5, 6]);
@@ -633,7 +646,7 @@ Deno.test("health rules: down / unhealthy / paused / disk always; capacity only 
   const s = snap({
     hosts: [
       host("down", {
-        start: start("down", { code: "host-unreachable", reason: "brain unreachable" }),
+        start: start("down", { code: "host-unreachable", reason: "win-box unreachable" }),
       }),
       host("sick", { ok: false, reason: "launcher failing: 2 setup failures" }),
       host("paused", { ok: false, reason: "paused by pause-pool.sh (288 s left)" }),
@@ -643,7 +656,7 @@ Deno.test("health rules: down / unhealthy / paused / disk always; capacity only 
       host("vm-short", {
         start: start("blocked", {
           code: "vm-limit",
-          reason: "VM limit 2 on the mini reached",
+          reason: "VM limit 2 on the mac-box reached",
           queued: 1,
           blocked_jobs: queuedAt(5 * MIN),
         }),
@@ -651,7 +664,7 @@ Deno.test("health rules: down / unhealthy / paused / disk always; capacity only 
       host("vm-long", {
         start: start("blocked", {
           code: "intel-hold",
-          reason: "the MacBook VM is held back while an Intel macOS job is queued or running",
+          reason: "the laptop VM is held back while an Intel macOS job is queued or running",
           queued: 1,
           blocked_jobs: queuedAt(CAPACITY_PROBLEM_AFTER_MS + MIN),
         }),
@@ -697,7 +710,7 @@ Deno.test("health transitions: one event per change, numbers don't count, RECOVE
     healthProblems(
       snap({
         hosts: [{
-          id: "mac-arm",
+          id: "mac-aarch64",
           label: null,
           ok: true,
           paused: false,
@@ -723,7 +736,7 @@ Deno.test("health transitions: one event per change, numbers don't count, RECOVE
     );
   let memo = {};
   let step = healthTransitions(memo, blocked(16), NOW);
-  assertEquals(step.transitions.map((t) => [t.outcome, t.key]), [["raised", "pool mac-arm"]]);
+  assertEquals(step.transitions.map((t) => [t.outcome, t.key]), [["raised", "pool mac-aarch64"]]);
   memo = step.next;
   step = healthTransitions(memo, blocked(17), NOW + MIN);
   assertEquals(step.transitions, [], "a changing wait-minutes number is the same problem");
@@ -745,7 +758,7 @@ Deno.test("health transitions: one event per change, numbers don't count, RECOVE
   // then gone for the whole hold: RECOVERED, timed to when it first went.
   step = healthTransitions(memo, [], NOW + 12 * MIN + 1000);
   assertEquals(step.transitions.map((t) => [t.outcome, t.sev, t.pool]), [
-    ["recovered", "ok", "mac-arm"],
+    ["recovered", "ok", "mac-aarch64"],
   ]);
   // timed from its last change (NOW + 2 min) to when it went for good (NOW + 11 min)
   assertEquals(step.transitions[0].lasted_ms, 9 * MIN);
@@ -753,16 +766,16 @@ Deno.test("health transitions: one event per change, numbers don't count, RECOVE
   assertEquals([e.kind, e.sev, e.workflow, e.pool, e.repo], [
     "health",
     "ok",
-    "pool mac-arm",
-    "mac-arm",
+    "pool mac-aarch64",
+    "mac-aarch64",
     "",
   ]);
-  assertStringIncludes(e.text, "RECOVERED pool mac-arm (was blocked: ");
+  assertStringIncludes(e.text, "RECOVERED pool mac-aarch64 (was blocked: ");
   const raised = healthEvent(
     healthTransitions({}, blocked(16), NOW).transitions[0],
     NOW,
   );
-  assertEquals([raised.sev, raised.text.startsWith("HEALTH pool mac-arm: blocked: ")], [
+  assertEquals([raised.sev, raised.text.startsWith("HEALTH pool mac-aarch64: blocked: ")], [
     "warn",
     true,
   ]);
@@ -821,7 +834,7 @@ Deno.test("Fleet logs health transitions once each, with RECOVERED, never at the
 Deno.test("fleet_status: names the health problems now", () => {
   const s = snap({
     hosts: [{
-      id: "win-x64",
+      id: "win-amd64",
       label: null,
       ok: true,
       paused: true,
@@ -833,7 +846,7 @@ Deno.test("fleet_status: names the health problems now", () => {
   });
   const r = statusResult(s, NOW, { watchdog: null, hooksSpoolAt: null }) as Any;
   assertEquals(r.health_problems, [{
-    key: "pool win-x64",
+    key: "pool win-amd64",
     sev: "warn",
     text: "paused: paused by hand",
   }]);
@@ -848,7 +861,7 @@ Deno.test("server: fleet_watch_health answers the problems now, then one notific
     const paths = { dataDir: root, hooksDir: null, healthFile: null };
     const t0 = Date.now();
     const hostOf = (over: Record<string, unknown>) => ({
-      id: "mac-arm",
+      id: "mac-aarch64",
       label: null,
       ok: true,
       paused: false,
@@ -874,7 +887,7 @@ Deno.test("server: fleet_watch_health answers the problems now, then one notific
     ) as Any;
     const answer = body(r);
     assertStringIncludes(answer.watch_id, "health-");
-    assertEquals(answer.current.map((p: Any) => p.key), ["pool mac-arm"]);
+    assertEquals(answer.current.map((p: Any) => p.key), ["pool mac-aarch64"]);
     assertEquals(server.healthWatches().length, 1);
     const notes = () => sent.filter((m) => m.method === "notifications/message");
     const until = async (n: number) => {
@@ -890,20 +903,22 @@ Deno.test("server: fleet_watch_health answers the problems now, then one notific
     assertEquals(notes().length, 0);
     // Down: a change.
     await write({
-      hosts: [hostOf({ start: start("down", { code: "host-unreachable", reason: "mini down" }) })],
+      hosts: [
+        hostOf({ start: start("down", { code: "host-unreachable", reason: "mac-box down" }) }),
+      ],
     });
     await until(1);
     assertEquals(notes()[0].params.level, "error");
     assertEquals(
       [notes()[0].params.data.outcome, notes()[0].params.data.key],
-      ["changed", "pool mac-arm"],
+      ["changed", "pool mac-aarch64"],
     );
     // Healthy: RECOVERED.
     await write({ hosts: [hostOf({ start: start("healthy") })] });
     await until(2);
     assertEquals(notes()[1].params.level, "notice");
     assertEquals(notes()[1].params.data.outcome, "recovered");
-    assertStringIncludes(notes()[1].params.data.was, "down: mini down");
+    assertStringIncludes(notes()[1].params.data.was, "down: mac-box down");
     assert(Date.now() - t0 < 10_000);
     // Arguments are checked.
     const bad = await call(server, "fleet_watch_health", { pools: ["nope"] });
@@ -919,11 +934,11 @@ Deno.test("health: an episode is timed from when it is first seen, not the pool'
   const now = Date.parse("2026-11-23T19:07:33Z");
   const stale = now - 18 * 3600_000; // the pool's scheduler state changed 18 h ago
   const problem = {
-    key: "pool linux-x64",
-    pool: "linux-x64",
+    key: "pool linux-amd64",
+    pool: "linux-amd64",
     sev: "bad" as const,
     sig: "unhealthy:unreachable",
-    text: "unhealthy: biscuits unreachable",
+    text: "unhealthy: linux-box unreachable",
     since: stale,
   };
   const raised = healthTransitions({}, [problem], now);

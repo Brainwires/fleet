@@ -355,10 +355,12 @@ Deno.test("tray: tooltip text, red icon on alert, no update when nothing changed
   d.update(ok);
   assertEquals(t.updates.length, n, "no update when nothing changed");
   d.update(
-    snap({ summary: { running: 2, queued: 1, severity: "alert", reasons: ["win-x64 unhealthy"] } }),
+    snap({
+      summary: { running: 2, queued: 1, severity: "alert", reasons: ["win-amd64 unhealthy"] },
+    }),
   );
   const red = t.updates.find((u) => u.icon === ICONS.alert.icon);
-  assertEquals(red?.tooltip, "2 running · 1 queued\nwin-x64 unhealthy");
+  assertEquals(red?.tooltip, "2 running · 1 queued\nwin-amd64 unhealthy");
   d.update(snap({ auth: "needs-token" }));
   assert(t.updates.some((u) => u.tooltip === "Fleet: sign in to GitHub"));
   assertEquals(
@@ -445,7 +447,7 @@ Deno.test("notification clicks: only Fleet's own notifications open the window",
     "../lib/deno-host.ts"
   );
   assertEquals(NOTIFICATION_TAG_PREFIX, "fleet-");
-  assert(isFleetNotificationClick({ tag: "fleet-pool:mac-arm" }));
+  assert(isFleetNotificationClick({ tag: "fleet-pool:mac-aarch64" }));
   assertFalse(isFleetNotificationClick({ tag: "denext-web-1" }));
   assertFalse(isFleetNotificationClick({ tag: 3 }));
   assertFalse(isFleetNotificationClick({}));

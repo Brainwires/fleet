@@ -1,21 +1,23 @@
-// The `ci` MCP server: the one contract agents use to touch GitHub Actions (plans/fleet/
-// ci-dispatch-contract.md, phases 1 and 2). Reads come from Fleet's cache first (snapshot.json) and
+// The `ci` MCP server: the one contract agents use to touch GitHub Actions
+// (docs/ci-dispatch-contract.md). Reads come from Fleet's cache first (snapshot.json) and
 // GitHub for the rest; mutations are guarded (a dispatch only on the SHA the caller pushed, never a
 // release gate on a [skip ci] head, never a ref the runner allowlist refuses, an identical in-flight
 // dispatch answered with its run; a re-run re-runs the runner picker so routing is fresh, never a
 // protected run's passing jobs; a cancel never on a protected branch nor another agent's run without
-// superseded_by), and each is written to the audit log (`ci-audit.log` beside the scheduler's health
-// file), which Fleet turns into an event and shows on the run's card.
+// superseded_by), and each is written to the audit log (`ci-audit.log` in the runner scheduler's
+// folder with `--runners-dir`, else in Fleet's data folder), which Fleet turns into an event and
+// shows on the run's card. Dispatch, re-run and cancel work without a scheduler; its extras (slot
+// files, the allowlist, tunables, a shared budget, flake-hunt markers) apply when given.
 //
 // Nothing blocks: every tool answers within 60 s, except ci_wait (at most 300 s, then
 // `still_running`). ci_watch returns a watch id at once; its outcome (the first failure, or
 // completion) arrives as an MCP `notifications/message` (logger `ci`) and as a Fleet event
 // (`ci-notices.jsonl`), which fleet-stream delivers to the owner's monitor.
 //
-//   deno run --no-config --no-prompt --allow-read=<data dir>,<runners dir>,<allowlist>,<tunables>,<gh> \
+//   deno run --no-config --no-prompt --allow-read=<data dir>[,<runners dir>,<allowlist>,<tunables>],<gh> \
 //     --allow-write=<the four ledger files> --allow-net=api.github.com,<log hosts> --allow-run=<gh> \
 //     --allow-env=GH_TOKEN,GITHUB_TOKEN mcp/ci-mcp.ts --data-dir <data dir> \
-//     --runners-dir <runners dir> [--allowlist <file>] [--tunables <file>] \
+//     [--runners-dir <runners dir>] [--allowlist <file>] [--tunables <file>] \
 //     [--shared-budget <name>:<pool,pool>:<KEY|N>]
 //
 // (`deno run --no-config mcp/ci-mcp.ts <the same flags> --print-command` prints that line, with every
@@ -30,13 +32,15 @@ import {
   rpcRequest,
   serveLines,
 } from "./stdio.ts";
-import { APP_ID } from "../lib/agent-files.ts";
 import { LOG_HOSTS } from "../lib/github.ts";
+import { fleetDataDir, grantedEnv } from "../lib/data-dir.ts";
+import { GH_PATHS } from "../lib/deno-host.ts";
 import { ArgError, type FullGate, optInt, optStr, ownerArg, parseFullGate } from "./ci-guards.ts";
 import { ciGitHub, GitHubError } from "./ci-github.ts";
 import { CI_AUDIT_FILE, CI_NOTICES_FILE } from "../lib/ci-ledger.ts";
 import {
   type CiDeps,
+  ciLedgerDirOf,
   type CiPaths,
   CiTools,
   fileDeps,
@@ -634,7 +638,8 @@ function serveStdio(tools: CiTools, options: CiServerOptions = {}): Promise<void
   return serveLines({ handle: server.handle, close: server.close });
 }
 
-const USAGE = "usage: ci-mcp.ts --data-dir <Fleet data dir> --runners-dir <runner scheduler dir> " +
+const USAGE =
+  "usage: ci-mcp.ts [--data-dir <Fleet data dir>] [--runners-dir <runner scheduler dir>] " +
   "[--allowlist <allowlist.json>] [--tunables <file>] [--shared-budget <name>:<pool,pool>:<KEY|N>] " +
   "[--full-gate <owner/name>:<workflow file>]... [--print-command]";
 
@@ -670,16 +675,12 @@ export function parseSharedBudget(v: string | undefined): SharedBudget | null | 
 }
 
 /**
- * The paths from the arguments (`--data-dir` defaults to macOS's data folder when HOME is
- * granted). Without `--runners-dir` the reads work and every mutation is refused (no audit log).
+ * The paths from the arguments (`--data-dir` defaults to this OS's Fleet data folder, from the
+ * environment variables already granted). Without `--runners-dir` every tool works: the ledger
+ * lives in the data folder and the scheduler's extras are left out.
  */
 export function ciPathsFromArgs(args: readonly string[]): CiPaths | string {
-  let home: string | undefined;
-  if (Deno.permissions.querySync({ name: "env", variable: "HOME" }).state === "granted") {
-    home = Deno.env.get("HOME");
-  }
-  const dataDir = flag(args, "--data-dir") ??
-    (home ? `${home}/Library/Application Support/${APP_ID}` : undefined);
+  const dataDir = flag(args, "--data-dir") ?? fleetDataDir(Deno.build.os, grantedEnv);
   if (!dataDir) return USAGE;
   const shared = parseSharedBudget(flag(args, "--shared-budget"));
   if (typeof shared === "string") return shared;
@@ -699,30 +700,41 @@ export function ciPathsFromArgs(args: readonly string[]): CiPaths | string {
   };
 }
 
-/** The gh paths `gh auth token` may run from (read for the stat, run for the token). */
-const GH_BINS = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"];
+/**
+ * The gh paths `gh auth token` may run from on `os` (read for the stat, run for the token): the
+ * same per-OS list the token lookup tries (lib/deno-host.ts).
+ */
+export function ghBins(os: string = Deno.build.os): readonly string[] {
+  return GH_PATHS[os] ?? [];
+}
 
 /**
  * The least-privilege command that runs this server for `paths`, for an MCP client's config:
- * reads only its files, writes only the ledger files, talks only to GitHub's API and log hosts,
- * runs only gh.
+ * reads only its files, writes only the ledger files (in the runner scheduler's folder, else in
+ * the data folder), talks only to GitHub's API and log hosts, runs only gh.
  */
-export function serverCommand(paths: CiPaths, script: string): string[] {
-  const r = paths.runnersDir?.replace(/\/$/, "");
-  const reads = [paths.dataDir, r, paths.allowlist, paths.tunables, ...GH_BINS]
+export function serverCommand(
+  paths: CiPaths,
+  script: string,
+  os: string = Deno.build.os,
+): string[] {
+  const r = paths.runnersDir?.replace(/[\\/]+$/, "");
+  const gh = ghBins(os);
+  const reads = [paths.dataDir, r, paths.allowlist, paths.tunables, ...gh]
     .filter((x): x is string => !!x);
-  const writes = r
-    ? [CI_AUDIT_FILE, CI_NOTICES_FILE].flatMap((f) => [`${r}/${f}`, `${r}/${f}.1`])
-    : [];
+  const ledger = ciLedgerDirOf(paths);
+  const sep = ledger.endsWith("/") || ledger.endsWith("\\") ? "" : "/";
+  const writes = [CI_AUDIT_FILE, CI_NOTICES_FILE]
+    .flatMap((f) => [`${ledger}${sep}${f}`, `${ledger}${sep}${f}.1`]);
   const out = [
     "deno",
     "run",
     "--no-config",
     "--no-prompt",
     `--allow-read=${reads.join(",")}`,
-    ...(writes.length ? [`--allow-write=${writes.join(",")}`] : []),
+    `--allow-write=${writes.join(",")}`,
     `--allow-net=${NET_HOSTS.join(",")}`,
-    `--allow-run=${GH_BINS.join(",")}`,
+    ...(gh.length ? [`--allow-run=${gh.join(",")}`] : []),
     "--allow-env=GH_TOKEN,GITHUB_TOKEN",
     script,
     "--data-dir",

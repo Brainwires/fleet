@@ -17,7 +17,7 @@ const base = {
   mode: "live",
   at: 1_794_869_000_000,
   type: "route",
-  subject: "mac-arm job 133644046408 'native-e2e / cef / macos-15'",
+  subject: "mac-aarch64 job 133644046408 'native-e2e / cef / macos-15'",
   repo: "Brainwires/laufey",
   run_id: 43965503020,
   inputs_digest: "0123456789abcdef",
@@ -39,7 +39,7 @@ Deno.test("jev shadow: a live disagreement is an action event", () => {
   assertEquals(ev.sev, "info");
   assertEquals(ev.repo, "Brainwires/laufey");
   assertEquals(ev.run_id, 43965503020);
-  assertStringIncludes(ev.text, "jev-shadow: route mac-arm job 133644046408");
+  assertStringIncludes(ev.text, "jev-shadow: route mac-aarch64 job 133644046408");
   assertStringIncludes(ev.text, "rules ours, jev github (p=0.93)");
   assertEquals(ownershipOf([r]).size, 0); // a shadow line never claims a run
 });

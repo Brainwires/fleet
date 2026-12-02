@@ -201,11 +201,6 @@ export function currentPools(snap: unknown, poolState: unknown, now: number): Po
   return poolsFromSnapshot(snap, now) ?? poolsFromPoolState(poolState, now);
 }
 
-/** The ignore list from a text file: one pool a line, `#` starts a comment. */
-export function parseIgnoreText(text: string): string[] {
-  return text.split(/\r?\n/).map((l) => l.split("#")[0].trim()).filter(Boolean);
-}
-
 /**
  * The runner scheduler's start codes that mean the HOST has no room (its VM limit, RAM, a shared
  * budget, the Intel-first rule): a free slot of another pool on that machine can't start a job

@@ -42,7 +42,7 @@ import {
   runPoolControl,
 } from "../lib/control-runner.ts";
 import { home, localHealthReader, localPoolPaths, runProgram } from "../lib/deno-pools.ts";
-import { ciLedgerDir, ciLedgerReader } from "../lib/ci-ledger.ts";
+import { ciLedgerDir, ciLedgersReader } from "../lib/ci-ledger.ts";
 import {
   ensureConfigToken,
   localConfigHelper,
@@ -161,10 +161,12 @@ function start(host: DesktopExtensionHost): void {
     loadHistory: () => loadHistory(dir),
     saveHistory: (doc) => saveHistory(dir, doc),
     readJournal: () => readJournal(dir),
-    // The `ci` MCP server's ledger beside the scheduler's health file: events and run owners.
-    readCiLedger: ciLedgerReader(() =>
-      ciLedgerDir(settings().integrations.runnerScheduler?.localHealthFile, home())
-    ),
+    // The `ci` MCP server's ledger: beside the scheduler's health file, or in the data folder
+    // (a ci server started without the scheduler's folder): events and run owners.
+    readCiLedger: ciLedgersReader(() => [
+      ciLedgerDir(settings().integrations.runnerScheduler?.localHealthFile, home()),
+      dir,
+    ]),
   });
   jobLogs = createJobLogs({ github: () => service?.github() ?? null });
   service.onChange(() => {

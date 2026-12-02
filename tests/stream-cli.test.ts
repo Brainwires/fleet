@@ -28,7 +28,7 @@ const ev = (seq: number, over: Partial<FleetEvent> = {}): FleetEvent => ({
   repo: "Brainwires/denext",
   workflow: "CI",
   job: `job-${seq}`,
-  text: "started on linux-x64",
+  text: "started on linux-amd64",
   url: null,
   ...over,
 });
@@ -98,7 +98,7 @@ Deno.test("args: filters, cursor, flags; usage errors", () => {
     streamUrl(o, 8790, 9),
     "http://127.0.0.1:8790/events?kinds=problems&repo=denext&since_seq=9",
   );
-  const h = parseCliArgs(["--json"], "/Users/x");
+  const h = parseCliArgs(["--json"], "/Users/x", "darwin");
   assert(
     typeof h !== "string" &&
       h.dataDir === "/Users/x/Library/Application Support/dev.brainwires.fleet",
@@ -145,7 +145,7 @@ Deno.test("cli: one line per event; after a drop it reconnects with since_seq an
     publish(ev(4));
     await t.until(() => t.out.length === 4, "a live line after the reconnect");
     assertEquals(t.out.map((line) => line.split(" ")[0]), ["#1", "#2", "#3", "#4"]);
-    assertStringIncludes(t.out[0], "Brainwires/denext · CI / job-1: started on linux-x64");
+    assertStringIncludes(t.out[0], "Brainwires/denext · CI / job-1: started on linux-amd64");
     assertEquals(asked, [2], "the reconnect asked for what came after the last line printed");
     assert(t.err.some((e) => e.includes("connected")));
     ac.abort();

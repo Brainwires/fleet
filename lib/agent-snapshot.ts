@@ -121,7 +121,7 @@ export interface AgentJob {
   readonly html_url: string | null;
   readonly labels: readonly string[];
   readonly runner_name: string | null;
-  /** The pool's short name (`mac-arm`), `github`, or `null` when nothing says. */
+  /** The pool's short name (`mac-aarch64`), `github`, or `null` when nothing says. */
   readonly pool: string | null;
   readonly steps: readonly AgentStep[];
   /** For a failed job: the step that failed, when the job lists its steps. */
