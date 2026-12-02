@@ -1,0 +1,73 @@
+# Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0.
+#
+# Publishing a release refreshes the `plugin` branch: the self-contained plugin from the release's
+# fleet-plugin-<version>.zip (release.yml's `plugin` job, scripts/plugin-tree.ts), committed at the
+# branch's root. The root marketplace (.claude-plugin/marketplace.json) installs the plugin from that
+# branch, so `claude plugin install fleet@brainwires-fleet` gets the latest published release.
+# Run it by hand with a tag to redo one.
+#
+# GitHub-hosted runners only, like release.yml: what users install is built on clean machines.
+name: plugin branch
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The published release's tag (vX.Y.Z)"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: plugin-branch
+  cancel-in-progress: false
+
+jobs:
+  plugin-branch:
+    name: commit the plugin to the plugin branch
+    # runners-first: public repo; what users install builds on GitHub-hosted runners only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      # Download the release's assets and push the `plugin` branch.
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: The release's plugin archive
+        run: |
+          dl="$RUNNER_TEMP/plugin-zip"
+          mkdir -p "$dl" "$RUNNER_TEMP/plugin"
+          gh release download "$TAG" --pattern 'fleet-plugin-*.zip' --dir "$dl"
+          unzip -q "$dl"/fleet-plugin-*.zip -d "$RUNNER_TEMP/plugin"
+          if [ ! -f "$RUNNER_TEMP/plugin/fleet/.claude-plugin/plugin.json" ]; then
+            echo "::error::$TAG's plugin archive has no fleet/.claude-plugin/plugin.json"
+            exit 1
+          fi
+      - name: Commit it to the plugin branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin plugin >/dev/null; then
+            git fetch --depth=1 origin plugin
+            git checkout -B plugin FETCH_HEAD
+          else
+            git checkout --orphan plugin
+          fi
+          git rm -r -q --cached --ignore-unmatch .
+          git clean -f -d -x -q
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -a "$RUNNER_TEMP/plugin/fleet/." .
+          git add -A
+          if git diff --cached --quiet; then
+            echo "the plugin branch already has $TAG's plugin"
+            exit 0
+          fi
+          git commit -q -m "plugin: $TAG"
+          git push origin plugin

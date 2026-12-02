@@ -1,8 +1,8 @@
 // Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0.
 // Which file the launcher (fleet-mcp-launch.ts) starts for a server: the release's self-contained
 // bundle in `claude-plugin/dist/<name>.js` when it is there (scripts/bundle-mcp.ts builds it), else
-// the checkout's source in `mcp/<name>.ts`. A checkout without dist/ (every local install, and a
-// marketplace install cloned from GitHub) runs the source, exactly as before bundles existed.
+// the source in `mcp/<name>.ts`. A checkout without dist/ (every local install) runs the source; the
+// staged plugin (scripts/plugin-tree.ts: the `plugin` branch and the release archive) has both.
 
 import { fileUrlPath } from "./paths.ts";
 

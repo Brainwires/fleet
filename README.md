@@ -26,7 +26,7 @@ Get the latest release from
 | Windows x64           | `Fleet-x64-windows.zip`      | Unzip anywhere and run `Fleet-x64.exe`                                |
 | Linux x64             | `Fleet-x64.deb`              | `sudo apt install ./Fleet-x64.deb`                                    |
 | Linux x64             | `Fleet-x64-linux.tar.gz`     | Unpack anywhere and run the `Fleet-x64` binary inside                 |
-| Claude Code plugin    | `fleet-plugin-<version>.zip` | Optional: the plugin with its servers bundled                         |
+| Claude Code plugin    | `fleet-plugin-<version>.zip` | Optional: a marketplace folder with the plugin, its servers bundled   |
 
 Each release has a `SHA256SUMS` file. Building from source: [docs/install.md](docs/install.md) and
 [docs/development.md](docs/development.md).
@@ -66,7 +66,8 @@ claude plugin marketplace add Brainwires/fleet
 claude plugin install fleet@brainwires-fleet
 ```
 
-The `ci` server works without the Fleet app; the `fleet` server answers from the app's snapshot.
+The plugin comes from this repository's `plugin` branch, the latest published release's plugin. The
+`ci` server works without the Fleet app; the `fleet` server answers from the app's snapshot.
 Details: [docs/claude-plugin.md](docs/claude-plugin.md). Monitors can also follow a loopback
 [event stream](docs/stream.md).
 

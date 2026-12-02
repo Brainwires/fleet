@@ -14,11 +14,12 @@
 // exit code. Its own read grant is unscoped because the data folder is only known at run time; it
 // reads two settings files and nothing else, writes nothing and has no network.
 //
-// It runs from a Fleet checkout: the plugin loads in place from the marketplace added from
-// `<checkout>/claude-plugin` (or from GitHub, which clones the repo), and the servers are
-// `<checkout>/mcp/`. A release's plugin archive also carries each server bundled into one file in
-// `claude-plugin/dist/` (scripts/bundle-mcp.ts); when that is there it is started instead
-// (server-script.ts), with the same grants.
+// From a checkout, the plugin loads in place from the marketplace added from
+// `<checkout>/claude-plugin`, and the servers are `<checkout>/mcp/`. Installed from GitHub (the
+// `plugin` branch) or a release archive, it is the staged plugin (scripts/plugin-tree.ts), with
+// `lib/` and `mcp/` inside it and each server also bundled into one file in `dist/`
+// (scripts/bundle-mcp.ts); a bundle is started when it is there (server-script.ts), with the same
+// grants.
 
 import {
   chooseSettings,
