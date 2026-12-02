@@ -4,7 +4,7 @@
 
 import { type PoolPaths, poolPaths } from "./controls.ts";
 import type { HealthState } from "./health.ts";
-import { mergeLocalHealth } from "./local-health.ts";
+import { mergeLocalHealth, withStarts } from "./local-health.ts";
 import { currentPoolStarts, parsePoolState, type PoolStart } from "./pool-state.ts";
 import { expandHome, type RunnerSchedulerIntegration } from "./settings.ts";
 
@@ -28,18 +28,25 @@ export function localPoolPaths(sched: RunnerSchedulerIntegration | null): PoolPa
   }
 }
 
+/** Each pool's start state, read some other way than `pool-state.json` (the runners API). */
+export type PoolStartsReader = (now: number) => Promise<Readonly<Record<string, PoolStart>>>;
+
 /**
  * The integration's local health reader (its `localHealthFile`, paused from `paused-<pool>` files
- * in `pausedDir`), or `undefined` when it has none.
+ * in `pausedDir`), or `undefined` when it has none. With `starts` (the runners API's
+ * `GET /api/v1/state`), the pools' start states come from it instead of `pool-state.json`, also
+ * when there is no local health file.
  */
 export function localHealthReader(
   sched: RunnerSchedulerIntegration | null,
+  starts?: PoolStartsReader,
 ): ((variable: HealthState) => Promise<HealthState>) | undefined {
-  if (!sched?.localHealthFile) return undefined;
-  const file = expandHome(sched.localHealthFile, home());
-  const pausedDir = sched.pausedDir ? expandHome(sched.pausedDir, home()) : null;
-  if (!file) return undefined;
-  return (variable) => readLocalHealth(variable, file, pausedDir);
+  const file = sched?.localHealthFile ? expandHome(sched.localHealthFile, home()) : null;
+  if (!file) {
+    return starts ? async (variable) => withStarts(variable, await starts(Date.now())) : undefined;
+  }
+  const pausedDir = sched?.pausedDir ? expandHome(sched.pausedDir, home()) : null;
+  return (variable) => readLocalHealth(variable, file, pausedDir, starts);
 }
 
 /** The local health file merged over the variable's state (unchanged when unreadable). */
@@ -47,12 +54,13 @@ export async function readLocalHealth(
   variable: HealthState,
   file: string,
   pausedDir: string | null,
+  starts?: PoolStartsReader,
 ): Promise<HealthState> {
   let json: unknown;
   try {
     json = JSON.parse(await Deno.readTextFile(file));
   } catch {
-    return variable;
+    return starts ? withStarts(variable, await starts(Date.now())) : variable;
   }
   const paused = new Set<string>();
   if (pausedDir) {
@@ -65,7 +73,13 @@ export async function readLocalHealth(
     }
   }
   const now = Date.now();
-  return mergeLocalHealth(variable, json, paused, now, await readPoolStarts(file, now));
+  return mergeLocalHealth(
+    variable,
+    json,
+    paused,
+    now,
+    starts ? await starts(now) : await readPoolStarts(file, now),
+  );
 }
 
 /** The scheduler's `pool-state.json` beside its health file: each pool's start state; none when unreadable or old. */

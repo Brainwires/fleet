@@ -15,7 +15,8 @@
 // - Dispatch when the workflow already has a live run on the same commit SHA warns or is refused,
 //   per the protecting rule (else `branches.otherDuplicateDispatch`); a cancelled one only warns.
 // - Pool commands run only exact absolute paths with argv built here (no shell, no free text but a
-//   sanitized reason), for known pools only; nothing restarts a VM or deletes anything.
+//   sanitized reason), for known pools only; nothing restarts a VM or deletes anything. With the
+//   runners API (settings `integrations.runners`) the same checks build its request instead.
 
 import { PR_EVENTS } from "./classify.ts";
 import { currentPools } from "./pools.ts";
@@ -457,6 +458,74 @@ export interface PoolCommand {
   readonly confirmLabel: string;
 }
 
+/** A pause's reason, sanitized (letters, digits, ` .,:-`, at most 120 characters). */
+function pauseReason(reason: string | undefined): string {
+  return (reason ?? "").replace(/[^\w .,:-]/g, "").replace(/\s+/g, " ").trim().slice(0, 120);
+}
+
+/** The words a pause / resume dialog shows (the same for both transports). */
+const pauseText = (pool: string, seconds: number) =>
+  `Pause pool ${pool} for ${seconds} s? No new jobs launch there until it resumes or the pause expires; running jobs go on.`;
+const resumeText = (pool: string) =>
+  `Resume pool ${pool}? Launches start again on the scheduler's next tick.`;
+
+/** A pool control as a runners API request (docs/contracts/runners-api.md), with its dialog. */
+export interface PoolRequest {
+  readonly method: "POST";
+  readonly path: string;
+  readonly body: Readonly<Record<string, unknown>>;
+  readonly message: string;
+  readonly confirmLabel: string;
+}
+
+/**
+ * Build a pool control's runners API request, or refuse it: the same guardrails as
+ * {@linkcode poolCommand} (known pools, the offered durations, a sanitized reason, which reaches the
+ * service as `fleet: <reason>` like the script's argv). The API has no scheduler restart or
+ * watchdog pass.
+ */
+export function poolApiRequest(
+  c: PoolControl,
+): { ok: true; request: PoolRequest } | { ok: false; message: string } {
+  const known = (p: string) => currentPools().some((x) => x.id === p);
+  const path = (pool: string, verb: string) => `/api/v1/pools/${encodeURIComponent(pool)}/${verb}`;
+  switch (c.kind) {
+    case "pause": {
+      if (!known(c.pool)) return { ok: false, message: `unknown pool "${c.pool}"` };
+      if (!PAUSE_SECONDS.includes(c.seconds as typeof PAUSE_SECONDS[number])) {
+        return { ok: false, message: `a pause is ${PAUSE_SECONDS.join(", ")} seconds` };
+      }
+      const reason = pauseReason(c.reason);
+      return {
+        ok: true,
+        request: {
+          method: "POST",
+          path: path(c.pool, "pause"),
+          body: { seconds: c.seconds, reason: reason ? `fleet: ${reason}` : "fleet" },
+          message: pauseText(c.pool, c.seconds),
+          confirmLabel: "Pause pool",
+        },
+      };
+    }
+    case "resume":
+      if (!known(c.pool)) return { ok: false, message: `unknown pool "${c.pool}"` };
+      return {
+        ok: true,
+        request: {
+          method: "POST",
+          path: path(c.pool, "resume"),
+          body: {},
+          message: resumeText(c.pool),
+          confirmLabel: "Resume pool",
+        },
+      };
+    case "restart-scheduler":
+      return { ok: false, message: "the runners API has no scheduler restart" };
+    case "watchdog-pass":
+      return { ok: false, message: "the runners API has no watchdog pass" };
+  }
+}
+
 /** Build a pool command, or refuse it. */
 export function poolCommand(
   c: PoolControl,
@@ -470,10 +539,7 @@ export function poolCommand(
       if (!PAUSE_SECONDS.includes(c.seconds as typeof PAUSE_SECONDS[number])) {
         return { ok: false, message: `a pause is ${PAUSE_SECONDS.join(", ")} seconds` };
       }
-      const reason = (c.reason ?? "").replace(/[^\w .,:-]/g, "").replace(/\s+/g, " ").trim().slice(
-        0,
-        120,
-      );
+      const reason = pauseReason(c.reason);
       return {
         ok: true,
         command: {
@@ -484,8 +550,7 @@ export function poolCommand(
             String(c.seconds),
             ...(reason ? [`fleet: ${reason}`] : ["fleet"]),
           ],
-          message:
-            `Pause pool ${c.pool} for ${c.seconds} s? No new jobs launch there until it resumes or the pause expires; running jobs go on.`,
+          message: pauseText(c.pool, c.seconds),
           confirmLabel: "Pause pool",
         },
       };
@@ -497,7 +562,7 @@ export function poolCommand(
         command: {
           program: paths.pausePool,
           args: ["--resume", c.pool],
-          message: `Resume pool ${c.pool}? Launches start again on the scheduler's next tick.`,
+          message: resumeText(c.pool),
           confirmLabel: "Resume pool",
         },
       };

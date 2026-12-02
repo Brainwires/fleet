@@ -12,6 +12,7 @@ import {
   type DispatchInput,
   type GitHubControl,
   parseDispatchInputs,
+  poolApiRequest,
   poolCommand,
   type PoolControl,
   type PoolPaths,
@@ -23,6 +24,7 @@ import type { NewEvent } from "./events.ts";
 import type { GitHubClient } from "./github.ts";
 import type { GhJobList, GhRun } from "./github-types.ts";
 import type { Poller } from "./poller.ts";
+import { type RunnersClient, toJsonRun } from "./runners-api.ts";
 
 /** The OS confirm dialog (denext's `host.confirm`). */
 export type ConfirmFn = (o: {
@@ -45,6 +47,13 @@ export interface ControlDeps {
   uid?: number;
   /** Run an exact program with argv (no shell); its exit code and first output lines. */
   runProgram?: (program: string, args: readonly string[]) => Promise<{ code: number; out: string }>;
+  /**
+   * The runners API (settings `integrations.runners`), or `null`: when set, pool controls go to it
+   * instead of the pool scripts.
+   */
+  runners?: RunnersClient | null;
+  /** Who acts, for the runners API's audit (a login name). */
+  actor?: string;
   /**
    * Test builds only (FLEET_CONTROLS_DRY_RUN=1 in the app's environment at launch): every control
    * still runs its guardrails and shows its dialog, then sends nothing, whatever is pressed.
@@ -336,8 +345,60 @@ export function parsePoolControl(raw: unknown): PoolControl | null {
   return null;
 }
 
-/** Run a pool control (the runner scheduler integration only). */
+/** Run a pool control through the runners API: the same guardrails and dialog, then its request. */
+async function runPoolControlApi(
+  deps: ControlDeps,
+  runners: RunnersClient,
+  raw: unknown,
+): Promise<ControlResult> {
+  const c = parsePoolControl(raw);
+  if (!c) return { ok: false, message: "That pool control isn't valid." };
+  const built = poolApiRequest(c);
+  if (!built.ok) return { ok: false, refused: true, message: built.message };
+  const req = built.request;
+  const yes = await deps.confirm({
+    title: "Fleet",
+    message: req.message,
+    ...(deps.dryRun ? { detail: DRY_RUN } : {}),
+    buttons: [req.confirmLabel, "Don't"],
+    defaultId: 1,
+    cancelId: 1,
+    kind: "warning",
+  });
+  if (yes !== 0) return { ok: false, cancelled: true, message: "Not done." };
+  if (deps.dryRun) return { ok: false, message: DRY_DONE };
+  const res = await runners.request({
+    method: req.method,
+    path: req.path,
+    body: req.body,
+    actor: deps.actor ?? "fleet",
+  });
+  const run = toJsonRun(res);
+  const j = obj(run.json);
+  const said = typeof j.message === "string" ? j.message : run.err;
+  const first = said.replace(/\s+/g, " ").trim().slice(0, 200);
+  const where = "pool" in c ? `pool ${c.pool}` : "fleet";
+  const how = res.error ? `${res.error.code} (exit ${run.code})` : "done";
+  await deps.log({
+    repo: "",
+    workflow: where,
+    job: null,
+    url: null,
+    sev: run.code === 0 ? "info" : "bad",
+    kind: "action",
+    text: `${req.confirmLabel.toLowerCase()}: ${how}${first ? ` (${first})` : ""}`,
+  });
+  return run.code === 0
+    ? { ok: true, message: `${req.confirmLabel}: done.${first ? ` ${first}` : ""}` }
+    : {
+      ok: false,
+      message: `${req.confirmLabel} failed (exit ${run.code}).${first ? ` ${first}` : ""}`,
+    };
+}
+
+/** Run a pool control (the runners API when configured, else the runner scheduler's scripts). */
 export async function runPoolControl(deps: ControlDeps, raw: unknown): Promise<ControlResult> {
+  if (deps.runners) return await runPoolControlApi(deps, deps.runners, raw);
   if (!deps.poolPaths || !deps.runProgram) {
     return {
       ok: false,

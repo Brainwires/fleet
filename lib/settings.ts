@@ -146,9 +146,25 @@ export interface MachinesIntegration {
 }
 
 /**
+ * A runners service Fleet drives over HTTP (docs/contracts/runners-api.md, the admin API v1): pool
+ * pause / resume, routing rules, runner settings, pool state and launcher logs. When set it wins
+ * over the runner scheduler integration's helpers and files. Inactive unless configured.
+ */
+export interface RunnersIntegration {
+  /** The service's origin (`http://127.0.0.1:3800`): `/api/v1/…`. */
+  readonly url: string;
+  /** The file holding its admin token (`~/` allowed), sent as a bearer token; never kept by Fleet. */
+  readonly tokenFile: string;
+}
+
+/**
  * A self-hosted runner scheduler Fleet works with: its pools (the first render's list, slot counts,
  * runner prefixes), its naming, the watchdog's local health file and the pool controls. Inactive
  * unless configured.
+ *
+ * Legacy transport: its exec helpers (`controls`) and files (`logsDir`, `pool-state.json`) are what
+ * the runners API (`integrations.runners`, docs/contracts/runners-api.md) replaces. They work
+ * unchanged while `integrations.runners` is unset; once it is set, the API wins.
  */
 export interface RunnerSchedulerIntegration {
   readonly pools: readonly PoolDefSetting[];
@@ -210,6 +226,8 @@ export interface FleetSettings {
   readonly integrations: {
     readonly runnerScheduler: RunnerSchedulerIntegration | null;
     readonly machines?: MachinesIntegration | null;
+    /** The runners API; when set it wins over `runnerScheduler`'s helpers and files. */
+    readonly runners?: RunnersIntegration | null;
   };
 }
 
@@ -644,6 +662,24 @@ export function validateSettings(raw: unknown): SettingsResult {
     if (url && tokenFile) machines = { url: url.replace(/\/$/, ""), tokenFile };
   }
 
+  let runners: RunnersIntegration | null = null;
+  if (io.runners !== undefined && io.runners !== null) {
+    const ro2 = r.obj(io.runners, "integrations.runners");
+    const url = r.req(
+      ro2.url,
+      "integrations.runners.url",
+      validServiceUrl,
+      "an http(s) origin without a path (http://127.0.0.1:3800)",
+    );
+    const tokenFile = r.req(
+      ro2.tokenFile,
+      "integrations.runners.tokenFile",
+      validPath,
+      "an absolute or ~/ path",
+    );
+    if (url && tokenFile) runners = { url: url.replace(/\/$/, ""), tokenFile };
+  }
+
   const setupComplete = r.bool(doc.setupComplete, "setupComplete", false);
   const startAtLogin = r.bool(doc.startAtLogin, "startAtLogin", false);
   if (r.errors.length) return { ok: false, errors: r.errors };
@@ -661,12 +697,16 @@ export function validateSettings(raw: unknown): SettingsResult {
       startAtLogin,
       webhooks,
       stream,
-      integrations: machines ? { runnerScheduler, machines } : { runnerScheduler },
+      integrations: {
+        runnerScheduler,
+        ...(machines ? { machines } : {}),
+        ...(runners ? { runners } : {}),
+      },
     },
   };
 }
 
-/** An http(s) origin, no path, query or credentials (the machines service's address). */
+/** An http(s) origin, no path, query or credentials (the machines or runners service's address). */
 export function validServiceUrl(s: string): boolean {
   if (s.length > 200) return false;
   let u: URL;
