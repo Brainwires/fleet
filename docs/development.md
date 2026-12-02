@@ -16,6 +16,30 @@ denext task export    # the static page export → out/
 Run `denext task check` before every commit. Test fixtures are trimmed recorded API responses; no
 credentials.
 
+## Demo mode
+
+`FLEET_DEMO=1` in the app's environment at launch fills the window from a built-in, made-up snapshot
+(`lib/demo.ts`): three repos of an `acme` org with runs in progress, queued, succeeded and failed
+(with the failed step), GitHub-hosted jobs and three self-hosted pools (one with every slot busy),
+pool health, an event log and the Machines screen. It goes through the normal code path: the
+service's GitHub client is handed a `fetch` that answers from the fixture, so the poller, the
+parsers and every view run as they do on real data.
+
+In demo mode Fleet looks for no GitHub token and shows no wizard, makes no network request (no
+GitHub, webhooks, event stream or machines service), reads and writes nothing in its data folder,
+posts no notifications, and its controls are dry-run (`FLEET_CONTROLS_DRY_RUN` forced on). The
+window opens at launch and the status line says "demo data". `FLEET_DEMO_SCREEN=machines` opens the
+Machines screen instead of the dashboard.
+
+```sh
+FLEET_DEMO=1 denext task desktop
+```
+
+The README's screenshots are taken this way on a GitHub-hosted macOS runner: the `screenshots`
+workflow (run by hand) runs `scripts/screenshots.ts`, which launches Fleet in demo mode, captures
+`docs/images/fleet-window.png` and `docs/images/fleet-machines.png`, and uploads them as an artifact
+to review and commit. Never run that script on a machine someone is using: it takes over the screen.
+
 ## Packaging and signing
 
 ```sh
@@ -70,6 +94,7 @@ this repo.
 | `lib/agent-snapshot.ts`                | The agents' `snapshot.json`, built from the poller's state                                               |
 | `lib/agent-files.ts`                   | The agent files' names, shared with the MCP server                                                       |
 | `lib/deno-host.ts`                     | gh, the data files, native notifications                                                                 |
+| `lib/demo.ts`                          | Demo mode (`FLEET_DEMO=1`): the launch decision, the fixture, its `fetch`, machines and service deps     |
 | `lib/tray-driver.ts`                   | Tray, window manager (open / close / focus, never regular), start at login                               |
 | `lib/quit-guard.ts`                    | Which quits quit: the tray's Quit and the session end; any other closes to the tray                      |
 | `lib/shortcuts.ts`                     | Cmd+W / Cmd+Q in the window close it (an accessory app has no menu bar)                                  |

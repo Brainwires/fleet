@@ -229,6 +229,8 @@ export interface Snapshot {
    * within a second. `lastChangeAt`: when a change last reached the snapshot. Absent: not set up.
    */
   readonly watch?: { readonly on: boolean; readonly lastChangeAt: number | null };
+  /** Built-in demo data (FLEET_DEMO=1, lib/demo.ts), not GitHub's: the status line says so. */
+  readonly demo?: boolean;
 }
 
 /** The `fleet` extension's event: the snapshot changed. */

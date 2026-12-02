@@ -241,6 +241,13 @@ a:hover {
   color: var(--warn);
   font-weight: 500;
 }
+/* Demo mode (FLEET_DEMO=1): a quiet tag, not an alarm. */
+.status-demo {
+  color: var(--text-3);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 6px;
+}
 .hooks {
   display: inline-flex;
   align-items: center;

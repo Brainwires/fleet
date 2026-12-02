@@ -268,7 +268,11 @@ export function FleetApp() {
   }, [pullEvents]);
 
   useEffect(() => {
-    void fleet.capabilities().then(setPools).catch(() => {});
+    void fleet.capabilities().then((c) => {
+      setPools(c);
+      // Demo mode's first screen (the screenshots).
+      if (c.screen === "machines") setScreen("machines");
+    }).catch(() => {});
   }, []);
 
   // The detail screen's data: on open, on a range change, and with every snapshot change.
