@@ -1,0 +1,453 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Brainwires/fleet/schemas/runners-api.v1.schema.json",
+  "$comment": "Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0. Normative text: docs/contracts/runners-api.md. Each request and response body is a $def; GET /api/v1/state answers schemas/pool-state.v1.schema.json. Response bodies allow unknown fields (additive changes keep v1); request bodies don't.",
+  "title": "Runners admin API v1: request and response bodies",
+  "$defs": {
+    "generation": {
+      "description": "The sha256 (hex) of the live file a change is made against.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "configChangeId": { "type": "string", "pattern": "^cfg-\\d{8}-\\d{6}-[0-9a-f]{4,8}$" },
+    "routingChangeId": { "type": "string", "pattern": "^rt-\\d{8}-\\d{6}-[0-9a-f]{4,8}$" },
+    "configKey": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$" },
+    "message": {
+      "type": "object",
+      "required": ["message"],
+      "properties": { "message": { "type": "string", "maxLength": 300 } }
+    },
+    "error": {
+      "description": "Every non-2xx answer.",
+      "type": "object",
+      "required": ["error"],
+      "properties": {
+        "error": {
+          "type": "object",
+          "required": ["code", "message"],
+          "properties": {
+            "code": {
+              "enum": [
+                "invalid",
+                "unauthorized",
+                "caller_refused",
+                "not_found",
+                "stale_generation",
+                "locked",
+                "internal",
+                "rollback_failed",
+                "rolled_back"
+              ]
+            },
+            "message": { "type": "string", "maxLength": 300 },
+            "details": {
+              "description": "The helper's extra fields for the refusal, verbatim: errors, warnings, generation.",
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    "pauseRequest": {
+      "description": "POST /api/v1/pools/{pool}/pause. A pause lasts min(seconds, 180) s; absent: 180.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "seconds": { "type": "integer", "minimum": 1 },
+        "reason": { "type": "string", "maxLength": 300 }
+      }
+    },
+    "resumeRequest": {
+      "description": "POST /api/v1/pools/{pool}/resume.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "poolControlResponse": {
+      "description": "The answer to a pause or a resume.",
+      "type": "object",
+      "required": ["ok", "message"],
+      "properties": {
+        "ok": { "const": true },
+        "message": { "type": "string", "maxLength": 300 },
+        "changed": {
+          "description": "False: a resume of a pool that wasn't paused.",
+          "type": "boolean"
+        },
+        "seconds": {
+          "description": "How long the pause lasts (after the cap).",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 180
+        },
+        "expires_at": {
+          "description": "Epoch seconds the pause ends.",
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "configSet": {
+      "description": "The values to change, KEY: whole number as a string.",
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 40,
+      "propertyNames": { "$ref": "#/$defs/configKey" },
+      "additionalProperties": { "type": "string", "pattern": "^-?\\d{1,7}$" }
+    },
+    "configSchemaResponse": {
+      "description": "GET /api/v1/config/schema: the knobs, cross-field rules, constants and groups.",
+      "type": "object",
+      "required": ["ok", "knobs"],
+      "properties": {
+        "ok": { "const": true },
+        "knobs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 200,
+          "items": {
+            "type": "object",
+            "required": ["key", "type", "scope"],
+            "properties": {
+              "key": { "$ref": "#/$defs/configKey" },
+              "type": { "enum": ["int", "bool"] },
+              "scope": { "enum": ["pool", "group", "fleet"] },
+              "pool": { "type": "string" },
+              "group": { "type": "string" },
+              "title": { "type": "string" },
+              "min": { "type": "integer" },
+              "max": { "type": "integer" },
+              "unit": { "type": "string" },
+              "help": { "type": "string" },
+              "needsIdle": { "type": "boolean" }
+            }
+          }
+        },
+        "rules": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "required": ["id", "test"],
+            "properties": {
+              "id": { "type": "string" },
+              "sev": { "enum": ["error", "warn"] },
+              "message": { "type": "string" },
+              "test": { "type": "object" }
+            }
+          }
+        },
+        "constants": { "type": "object", "additionalProperties": { "type": "number" } },
+        "groups": { "type": "object" }
+      }
+    },
+    "configShowResponse": {
+      "description": "GET /api/v1/config/show: the live values and their generation.",
+      "type": "object",
+      "required": ["ok", "generation"],
+      "properties": {
+        "ok": { "description": "False while the live file is invalid.", "type": "boolean" },
+        "generation": { "$ref": "#/$defs/generation" },
+        "values": {
+          "type": ["object", "null"],
+          "propertyNames": { "$ref": "#/$defs/configKey" },
+          "additionalProperties": { "type": "string", "pattern": "^-?\\d{1,7}$" }
+        },
+        "errors": { "type": "array", "items": { "$ref": "#/$defs/message" } },
+        "warnings": { "type": "array", "items": { "$ref": "#/$defs/message" } },
+        "last_change": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/configChange" }] }
+      }
+    },
+    "configCheckRequest": {
+      "description": "POST /api/v1/config/check: nothing is locked or written.",
+      "type": "object",
+      "required": ["set"],
+      "additionalProperties": false,
+      "properties": { "set": { "$ref": "#/$defs/configSet" } }
+    },
+    "configCheckResponse": {
+      "description": "200 when the change is valid (warnings may follow); an invalid one is 400 with details.errors.",
+      "type": "object",
+      "required": ["ok"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "errors": { "type": "array", "items": { "$ref": "#/$defs/message" } },
+        "warnings": { "type": "array", "items": { "$ref": "#/$defs/message" } }
+      }
+    },
+    "configApplyRequest": {
+      "description": "POST /api/v1/config/apply.",
+      "type": "object",
+      "required": ["generation", "set"],
+      "additionalProperties": false,
+      "properties": {
+        "generation": { "$ref": "#/$defs/generation" },
+        "set": { "$ref": "#/$defs/configSet" },
+        "dry_run": { "type": "boolean" }
+      }
+    },
+    "configRevertRequest": {
+      "description": "POST /api/v1/config/revert: write back what change id replaced (only the newest).",
+      "type": "object",
+      "required": ["id", "generation"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/configChangeId" },
+        "generation": { "$ref": "#/$defs/generation" }
+      }
+    },
+    "configChangeResponse": {
+      "description": "The answer to an apply or a revert: accepted (verifying in the background), or nothing to change.",
+      "type": "object",
+      "anyOf": [
+        { "required": ["id", "accepted"] },
+        { "required": ["changed"] }
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/configChangeId" },
+        "accepted": { "type": "boolean" },
+        "state": { "type": "string" },
+        "changed": { "type": "boolean" },
+        "dry_run": { "type": "boolean" }
+      }
+    },
+    "configChange": {
+      "description": "One change: GET /api/v1/config/status/{id}, an entry of GET /api/v1/config/history.",
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": { "$ref": "#/$defs/configChangeId" },
+        "time": { "type": "string" },
+        "actor": { "type": "string", "maxLength": 40 },
+        "via": { "type": "string", "maxLength": 20 },
+        "changes": {
+          "type": "array",
+          "maxItems": 40,
+          "items": {
+            "type": "object",
+            "required": ["key", "from", "to"],
+            "properties": {
+              "key": { "$ref": "#/$defs/configKey" },
+              "from": { "type": "string" },
+              "to": { "type": "string" }
+            }
+          }
+        },
+        "state": {
+          "enum": ["", "verifying", "applied", "rolled-back", "rollback-failed", "failed"]
+        },
+        "result": { "type": "string" },
+        "revert_of": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/configChangeId" }] },
+        "generation_after": { "type": "string" }
+      }
+    },
+    "configHistoryResponse": {
+      "description": "GET /api/v1/config/history[?limit=N]: newest first, at most 100.",
+      "type": "array",
+      "maxItems": 100,
+      "items": { "$ref": "#/$defs/configChange" }
+    },
+    "routingRules": {
+      "description": "A routing rules document (GET /api/v1/routing/schema has its full JSON Schema).",
+      "type": "object",
+      "required": ["classes"],
+      "properties": { "classes": { "type": "array" } }
+    },
+    "routingSchemaResponse": {
+      "description": "GET /api/v1/routing/schema: the rules' JSON Schema and the pools the form can offer.",
+      "type": "object",
+      "required": ["ok", "schema", "pools"],
+      "properties": {
+        "ok": { "const": true },
+        "schema": {
+          "type": "object",
+          "required": ["type"],
+          "properties": { "type": { "const": "object" } }
+        },
+        "pools": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$" },
+              "label": { "type": "string" },
+              "labels": { "type": "array", "items": { "type": "string" } },
+              "slots": { "type": "number", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "routingShowResponse": {
+      "description": "GET /api/v1/routing: the rules in force, their file and generation, their validity.",
+      "type": "object",
+      "required": ["ok", "generation"],
+      "properties": {
+        "ok": { "const": true },
+        "generation": { "$ref": "#/$defs/generation" },
+        "file": { "type": "string" },
+        "is_default": { "type": "boolean" },
+        "valid": { "type": "boolean" },
+        "errors": { "type": "array", "items": { "type": "string" } },
+        "warnings": { "type": "array", "items": { "type": "string" } },
+        "rules": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/routingRules" }] }
+      }
+    },
+    "routingPreviewRequest": {
+      "description": "POST /api/v1/routing/preview: a draft (rules), or the rules in force (live: true).",
+      "type": "object",
+      "additionalProperties": false,
+      "oneOf": [{ "required": ["rules"] }, { "required": ["live"] }],
+      "properties": {
+        "rules": { "$ref": "#/$defs/routingRules" },
+        "live": { "const": true }
+      }
+    },
+    "routingPreviewResponse": {
+      "description": "Where the next job of each class would go now. An invalid draft is 200 with ok: false and its errors.",
+      "type": "object",
+      "required": ["ok"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "errors": { "type": "array", "items": { "type": "string" } },
+        "warnings": { "type": "array", "items": { "type": "string" } },
+        "classes": {
+          "type": "array",
+          "maxItems": 60,
+          "items": {
+            "type": "object",
+            "required": ["class", "next"],
+            "properties": {
+              "class": { "type": "string", "minLength": 1, "maxLength": 40 },
+              "title": { "type": "string" },
+              "next": {
+                "description": "A pool, github, or null: it waits for one of our pools.",
+                "type": ["string", "null"]
+              },
+              "github": { "type": "boolean" },
+              "candidates": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["target", "ok"],
+                  "properties": {
+                    "target": { "type": "string" },
+                    "ok": { "type": "boolean" },
+                    "why": { "type": "string" }
+                  }
+                }
+              },
+              "note": { "type": ["string", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "routingApplyRequest": {
+      "description": "POST /api/v1/routing/apply (dry_run: the plan, nothing written).",
+      "type": "object",
+      "required": ["generation", "rules"],
+      "additionalProperties": false,
+      "properties": {
+        "generation": { "$ref": "#/$defs/generation" },
+        "rules": { "$ref": "#/$defs/routingRules" },
+        "dry_run": { "type": "boolean" }
+      }
+    },
+    "routingRevertRequest": {
+      "description": "POST /api/v1/routing/revert: write back what change id replaced (only the newest).",
+      "type": "object",
+      "required": ["id", "generation"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/routingChangeId" },
+        "generation": { "$ref": "#/$defs/generation" }
+      }
+    },
+    "routingChangeResponse": {
+      "description": "The answer to an apply (also a dry run's plan) or a revert.",
+      "type": "object",
+      "anyOf": [
+        { "required": ["id", "accepted"] },
+        { "required": ["changed"] }
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/routingChangeId" },
+        "accepted": { "type": "boolean" },
+        "generation": { "$ref": "#/$defs/generation" },
+        "changed": { "type": "boolean" },
+        "summary": { "type": "string", "maxLength": 600 },
+        "dry_run": { "type": "boolean" }
+      }
+    },
+    "routingChange": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": { "$ref": "#/$defs/routingChangeId" },
+        "at": { "type": "string" },
+        "actor": { "type": "string", "maxLength": 40 },
+        "via": { "type": "string", "maxLength": 16 },
+        "kind": { "type": "string", "maxLength": 16 },
+        "summary": { "type": "string", "maxLength": 600 }
+      }
+    },
+    "routingHistoryResponse": {
+      "description": "GET /api/v1/routing/history[?limit=N]: newest first, at most 100.",
+      "type": "array",
+      "maxItems": 100,
+      "items": { "$ref": "#/$defs/routingChange" }
+    },
+    "launcherLog": {
+      "type": "object",
+      "required": ["file"],
+      "properties": {
+        "file": {
+          "description": "<pool>-<slot>-<epoch>.log",
+          "type": "string",
+          "pattern": "^[\\w.+-]{1,100}-\\d+-\\d{9,11}\\.log$"
+        },
+        "modifiedAt": { "type": ["number", "null"] },
+        "size": { "type": ["integer", "null"], "minimum": 0 },
+        "rc": { "type": ["integer", "null"] },
+        "durationMs": { "type": ["number", "null"], "minimum": 0 },
+        "diskBeforeGb": { "type": ["number", "null"] },
+        "diskAfterGb": { "type": ["number", "null"] },
+        "jobName": { "type": ["string", "null"] },
+        "jobResult": { "type": ["string", "null"] },
+        "jobId": { "type": ["integer", "null"], "minimum": 1 },
+        "runId": { "type": ["integer", "null"], "minimum": 1 },
+        "repo": { "type": ["string", "null"] },
+        "runner": { "type": ["string", "null"] }
+      }
+    },
+    "logListResponse": {
+      "description": "GET /api/v1/logs/{pool}: the pool's launcher logs, newest first.",
+      "type": "object",
+      "required": ["logs"],
+      "properties": {
+        "logs": { "type": "array", "maxItems": 200, "items": { "$ref": "#/$defs/launcherLog" } }
+      }
+    },
+    "logViewResponse": {
+      "description": "GET /api/v1/logs/{pool}/{slot}/{job}[?after=N|?before=N]: complete, redacted lines of one launcher log.",
+      "type": "object",
+      "required": ["file", "lines", "start", "end", "size"],
+      "properties": {
+        "file": { "type": "string", "pattern": "^[\\w.+-]{1,100}-\\d+-\\d{9,11}\\.log$" },
+        "lines": { "type": "array", "items": { "type": "string" } },
+        "truncated": { "type": "boolean" },
+        "start": { "description": "The first byte's offset.", "type": "integer", "minimum": 0 },
+        "end": {
+          "description": "The offset after the last byte.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "size": { "type": "integer", "minimum": 0 },
+        "live": { "type": "boolean" }
+      }
+    }
+  }
+}

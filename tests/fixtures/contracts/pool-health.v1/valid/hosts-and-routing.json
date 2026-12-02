@@ -1,0 +1,55 @@
+{
+  "v": 1,
+  "checked_at": 1795000000,
+  "pools": {
+    "example-linux-amd64": {
+      "ok": true,
+      "reason": "",
+      "since": 1794900000,
+      "slots": 3,
+      "busy": 3,
+      "paused": false
+    },
+    "example-windows-amd64": {
+      "ok": false,
+      "reason": "host-unreachable",
+      "since": 1794999000,
+      "slots": 1,
+      "busy": 0,
+      "paused": false
+    }
+  },
+  "hosts": {
+    "linux-amd64": {
+      "label": "example-linux-amd64",
+      "ok": true,
+      "reason": "",
+      "since": 1794900000,
+      "slots": 3,
+      "busy": 3,
+      "paused": false,
+      "runner_prefix": "example-linux-amd64-"
+    },
+    "win-amd64": {
+      "label": "example-windows-amd64",
+      "ok": false,
+      "reason": "host-unreachable",
+      "since": 1794999000,
+      "slots": 1,
+      "busy": 0,
+      "paused": false
+    }
+  },
+  "routing": {
+    "example-linux-amd64": {
+      "route": "github",
+      "wait_s": 600,
+      "why": "every slot busy past the wait budget"
+    },
+    "example-windows-amd64": {
+      "route": "ours",
+      "wait_s": null
+    }
+  },
+  "alerts": []
+}

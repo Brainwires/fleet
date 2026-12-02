@@ -1,0 +1,34 @@
+{
+  "ok": true,
+  "schema": {
+    "type": "object",
+    "required": [
+      "version",
+      "classes"
+    ],
+    "properties": {
+      "version": {
+        "const": 1
+      },
+      "classes": {
+        "type": "array"
+      }
+    }
+  },
+  "pools": [
+    {
+      "name": "linux-amd64",
+      "label": "example-linux-amd64",
+      "labels": [
+        "example-linux-amd64"
+      ],
+      "slots": 3
+    },
+    {
+      "name": "mac-aarch64",
+      "label": "example-macos-arm64",
+      "labels": [],
+      "slots": 2
+    }
+  ]
+}

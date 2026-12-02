@@ -1,0 +1,27 @@
+{
+  "ok": true,
+  "file": "routing.json",
+  "is_default": false,
+  "generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "valid": true,
+  "errors": [],
+  "warnings": [],
+  "rules": {
+    "version": 1,
+    "classes": [
+      {
+        "id": "linux",
+        "title": "Linux",
+        "match": {
+          "labels": [
+            "example-linux-amd64"
+          ]
+        },
+        "order": [
+          "linux-amd64",
+          "github"
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "error": {
+    "code": "stale_generation",
+    "message": "the file changed since it was read",
+    "details": {
+      "generation": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  }
+}

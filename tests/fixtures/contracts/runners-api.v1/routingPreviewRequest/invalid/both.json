@@ -1,0 +1,21 @@
+{
+  "rules": {
+    "version": 1,
+    "classes": [
+      {
+        "id": "linux",
+        "title": "Linux",
+        "match": {
+          "labels": [
+            "example-linux-amd64"
+          ]
+        },
+        "order": [
+          "linux-amd64",
+          "github"
+        ]
+      }
+    ]
+  },
+  "live": true
+}

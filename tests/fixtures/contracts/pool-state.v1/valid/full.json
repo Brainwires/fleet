@@ -1,0 +1,73 @@
+{
+  "checked_at": 1795000000,
+  "queue_known": true,
+  "queue_unknown_since": null,
+  "pools": {
+    "linux-amd64": {
+      "label": "example-linux-amd64",
+      "host": "linux-box",
+      "state": "blocked",
+      "code": "ram",
+      "reason": "waiting for RAM: 12 of 16 GB in use, needs 8",
+      "detail": null,
+      "state_since": 1794999000,
+      "reason_since": 1794999000,
+      "slots": 3,
+      "busy": 2,
+      "free": 1,
+      "queued": 2,
+      "unvetted": 0,
+      "blocked_jobs": [
+        {
+          "repo": "example/app",
+          "run_id": 101,
+          "job_id": 2001,
+          "name": "test (linux)",
+          "queued_at": "2026-11-18T10:00:00Z",
+          "waiting_s": 240
+        }
+      ],
+      "slot_states": [
+        {
+          "slot": 1,
+          "phase": "running",
+          "since": 1794998000,
+          "job": "repo=example/app run=100 job=2000"
+        },
+        {
+          "slot": 2,
+          "phase": "booting",
+          "since": 1794999900,
+          "job": null
+        }
+      ],
+      "route": "ours",
+      "route_why": "a free slot within the wait budget",
+      "wait_s": 60
+    },
+    "mac-aarch64": {
+      "state": "healthy",
+      "code": "",
+      "reason": "",
+      "slots": 2,
+      "busy": 0,
+      "free": 2,
+      "queued": 0,
+      "blocked_jobs": [],
+      "slot_states": []
+    },
+    "win-amd64": {
+      "label": "example-windows-amd64",
+      "host": "mac-box",
+      "state": "paused",
+      "code": "paused",
+      "reason": "paused by fleet-jo: fleet: maintenance",
+      "slots": 1,
+      "busy": 0,
+      "free": 1,
+      "queued": 0,
+      "blocked_jobs": [],
+      "slot_states": []
+    }
+  }
+}

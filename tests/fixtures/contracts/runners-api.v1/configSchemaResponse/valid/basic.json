@@ -1,0 +1,54 @@
+{
+  "ok": true,
+  "version": 1,
+  "constants": {
+    "HOST_MEM_BUDGET_MB": 16000
+  },
+  "groups": {
+    "host": {
+      "title": "Host",
+      "help": ""
+    }
+  },
+  "knobs": [
+    {
+      "key": "SLOTS_LINUX_AMD64",
+      "title": "Slots",
+      "scope": "pool",
+      "pool": "linux-amd64",
+      "type": "int",
+      "min": 1,
+      "max": 4,
+      "unit": "slots",
+      "needsIdle": false,
+      "help": ""
+    },
+    {
+      "key": "PAUSE_SECONDS",
+      "title": "Pause length",
+      "scope": "fleet",
+      "group": "host",
+      "type": "int",
+      "min": 60,
+      "max": 300,
+      "unit": "s",
+      "needsIdle": false,
+      "help": ""
+    }
+  ],
+  "rules": [
+    {
+      "id": "slots-fit",
+      "sev": "warn",
+      "message": "more slots than the host's budget",
+      "test": {
+        "le": [
+          {
+            "key": "SLOTS_LINUX_AMD64"
+          },
+          4
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Brainwires/fleet/schemas/ci-audit-line.v1.schema.json",
+  "$comment": "Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0. Normative text: docs/contracts/ci-ledger.md.",
+  "title": "CI ledger audit line, v1",
+  "description": "One line of ci-audit.log: a mutating call of the ci MCP server (dispatch, re-run, cancel), refused ones included. Unknown fields are allowed and ignored.",
+  "type": "object",
+  "required": ["v", "kind", "at", "op", "ok", "owner", "purpose", "repo", "run_id"],
+  "properties": {
+    "v": { "const": 1 },
+    "kind": { "const": "audit" },
+    "at": { "description": "Epoch ms.", "type": "number", "minimum": 0 },
+    "op": { "enum": ["dispatch", "rerun", "cancel"] },
+    "ok": { "type": "boolean" },
+    "owner": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,63}$" },
+    "purpose": { "type": "string", "maxLength": 40 },
+    "repo": { "type": "string", "maxLength": 140 },
+    "run_id": { "type": ["integer", "null"], "minimum": 1 },
+    "workflow": { "type": "string", "maxLength": 120 },
+    "ref": { "type": "string", "maxLength": 200 },
+    "sha": { "type": "string", "maxLength": 40 },
+    "inputs": {
+      "description": "Canonical JSON of the dispatch inputs.",
+      "type": "string",
+      "maxLength": 4000
+    },
+    "deduped": { "type": "boolean" },
+    "jobs": { "type": "string", "maxLength": 300 },
+    "reroute": { "type": "string", "maxLength": 300 },
+    "reason": { "type": "string", "maxLength": 300 },
+    "superseded_by": { "type": ["integer", "null"], "minimum": 1 },
+    "forced": { "type": "boolean" },
+    "refused": { "type": "string", "maxLength": 300 },
+    "url": { "type": ["string", "null"], "maxLength": 300 }
+  }
+}

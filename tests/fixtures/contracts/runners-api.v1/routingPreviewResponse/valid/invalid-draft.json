@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "errors": [
+    "classes[0].order: empty"
+  ],
+  "warnings": [],
+  "classes": []
+}

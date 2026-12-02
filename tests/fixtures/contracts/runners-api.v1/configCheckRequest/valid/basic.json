@@ -1,0 +1,6 @@
+{
+  "set": {
+    "SLOTS_LINUX_AMD64": "3",
+    "PAUSE_SECONDS": "240"
+  }
+}

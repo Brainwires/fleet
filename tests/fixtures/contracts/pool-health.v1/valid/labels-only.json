@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "checked_at": 1795000000,
+  "pools": {
+    "example-linux-amd64": {
+      "ok": true,
+      "reason": "",
+      "since": 1794900000,
+      "slots": 3,
+      "busy": 1,
+      "paused": false
+    }
+  },
+  "alerts": [
+    {
+      "at": 1794999900,
+      "pool": "linux-amd64",
+      "msg": "guest unreachable"
+    }
+  ]
+}

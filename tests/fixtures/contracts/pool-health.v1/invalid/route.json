@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "checked_at": 1795000000,
+  "pools": {},
+  "routing": {
+    "example-linux-amd64": {
+      "route": "somewhere"
+    }
+  }
+}

@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Brainwires/fleet/schemas/pool-health.v1.schema.json",
+  "$comment": "Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0. Normative text: docs/contracts/pool-health.md.",
+  "title": "Pool health variable, v1",
+  "description": "The value of an organization Actions variable a runner watchdog or dispatcher publishes: health per runs-on label, optionally per pool and with the routing decision per label. Unknown fields are allowed and ignored.",
+  "type": "object",
+  "required": ["v", "checked_at", "pools"],
+  "properties": {
+    "v": { "const": 1 },
+    "checked_at": { "description": "Epoch seconds.", "type": "number", "minimum": 0 },
+    "pools": {
+      "description": "Health per runs-on label, merging every pool on that label (ok while any is).",
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/health" }
+    },
+    "hosts": {
+      "description": "Optional: health per pool (several may share a label). When present it is the card list, in order.",
+      "type": "object",
+      "propertyNames": { "pattern": "^[\\w.+-]{1,100}$" },
+      "additionalProperties": {
+        "allOf": [
+          { "$ref": "#/$defs/health" },
+          {
+            "type": "object",
+            "required": ["label"],
+            "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "runner_prefix": { "type": "string" }
+            }
+          }
+        ]
+      }
+    },
+    "routing": {
+      "description": "Optional: per runs-on label, where its next job goes (the dispatcher's decision).",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["route"],
+        "properties": {
+          "route": { "enum": ["ours", "github"] },
+          "wait_s": { "type": ["number", "null"], "minimum": 0 },
+          "why": { "type": "string", "maxLength": 300 }
+        }
+      }
+    },
+    "alerts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["at", "pool", "msg"],
+        "properties": {
+          "at": { "type": "number", "minimum": 0 },
+          "pool": { "description": "A pool's name, or fleet.", "type": "string", "minLength": 1 },
+          "msg": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "health": {
+      "type": "object",
+      "required": ["ok"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "reason": { "type": "string" },
+        "since": { "type": ["number", "null"], "minimum": 0 },
+        "slots": { "type": ["integer", "null"], "minimum": 0 },
+        "busy": { "type": ["integer", "null"], "minimum": 0 },
+        "paused": { "type": "boolean" }
+      }
+    }
+  }
+}

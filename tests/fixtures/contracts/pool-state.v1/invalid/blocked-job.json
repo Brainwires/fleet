@@ -1,0 +1,16 @@
+{
+  "checked_at": 1795000000,
+  "pools": {
+    "linux-amd64": {
+      "state": "blocked",
+      "code": "ram",
+      "reason": "x",
+      "blocked_jobs": [
+        {
+          "repo": "example/app",
+          "job_id": 1
+        }
+      ]
+    }
+  }
+}

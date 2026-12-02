@@ -1,0 +1,13 @@
+{
+  "checked_at": 1795000000,
+  "queue_known": false,
+  "queue_unknown_since": 1794999800,
+  "source": "a-dispatcher",
+  "pools": {
+    "linux-amd64": {
+      "state": "healthy",
+      "code": "",
+      "reason": ""
+    }
+  }
+}
