@@ -318,9 +318,9 @@ Server-Sent Events, held open, so a client follows changes instead of polling:
 
 - `event: state`: a pool-state document, at once and then whenever it changes (at least every 60 s).
 - `event: change`:
-  `{ "kind": "pause" | "resume" | "config" | "routing", "id"?, "pool"?, "actor",
-  "at" }` after
-  every accepted change.
+  `{ "kind": "pause" | "resume" | "config" | "routing" | "drain-host" | "resume-host", "id"?,
+  "pool"?, "host"?, "actor", "at" }`
+  after every accepted change (`host` with the two host kinds, `pool` with pause and resume).
 - a comment line (`: ping`) every 15 s; 45 s of silence means a dead stream (reconnect).
 
 Fleet reads `GET /api/v1/state` on its poll today; the stream is for clients that follow live.
