@@ -8,6 +8,8 @@ All notable changes to Fleet are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-02
+
 The first release.
 
 ### Added
