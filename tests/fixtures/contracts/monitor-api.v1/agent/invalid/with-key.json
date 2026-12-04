@@ -1,0 +1,18 @@
+{
+  "id": "web-1",
+  "name": "web-1",
+  "info": {
+    "os": "Linux 6.1",
+    "arch": "x86_64",
+    "cpuModel": "Example CPU",
+    "host": "web-1",
+    "bootAt": 1796299200000,
+    "agentVersion": "0.1.0"
+  },
+  "version": "0.1.0",
+  "enrolledAt": 1796382000000,
+  "lastAt": 1796385600000,
+  "online": "yes",
+  "revokedAt": null,
+  "publicKey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+}

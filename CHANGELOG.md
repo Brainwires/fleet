@@ -10,6 +10,18 @@ All notable changes to Fleet are documented here. The format is based on
 
 ### Added
 
+- **Fleet Monitor (preview).** Monitoring for any machine, with or without runner pools:
+  `fleet-agent` on each machine (Linux, macOS, Windows, or the Docker image) pushes CPU, memory,
+  swap, disks, network, temperatures, GPU and the top processes every 10 seconds to `fleet-hub`,
+  which stores them in SQLite with minute and hour rollups, evaluates threshold and absence rules,
+  and notifies Slack, a webhook, email or ntfy (silences, acknowledgements, flapping held). Agents
+  join with a single-use token and sign every push. The hub serves the machines API Fleet already
+  reads, so `integrations.machines` pointed at it shows the machines. In the app: an **Alerts**
+  panel on the Machines screen (firing first, Ack and Silence 1 h, failed deliveries flagged), OS
+  notifications when an alert fires or resolves (`notifications.monitorAlerts`, on by default),
+  **Add a server** in Settings → Integrations → Machines (a join token and the three join lines),
+  and the `fleet_alerts` MCP tool. Machines whose agent doesn't report CPU or memory yet show "—".
+  [Fleet Monitor](docs/monitor.md).
 - **Host drain.** Drain host / Resume host on a pool's detail screen take a whole machine out of
   service: running jobs finish, nothing new launches on any of its pools, and the drain lasts until
   it is resumed. Through the runners API (`POST /api/v1/hosts/{host}/drain | resume`) or the

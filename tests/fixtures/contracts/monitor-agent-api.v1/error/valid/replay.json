@@ -1,0 +1,5 @@
+{
+  "ok": false,
+  "error": "replay",
+  "message": "this nonce was used already"
+}

@@ -1,0 +1,10 @@
+{
+  "info": {
+    "os": "Linux 6.1",
+    "arch": "x86_64",
+    "cpuModel": "Example CPU",
+    "host": "web-1",
+    "bootAt": 1796299200000,
+    "agentVersion": "0.1.0"
+  }
+}

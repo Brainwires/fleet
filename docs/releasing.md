@@ -3,15 +3,16 @@
 # Releasing Fleet
 
 A release is a tag `vX.Y.Z` on `master` and a GitHub Release with the installers for every platform,
-the Claude Code plugin archive, a `SHA256SUMS` file and the version's CHANGELOG.md notes. It takes
-four steps; nothing is published until the last one.
+the Claude Code plugin archive, Fleet Monitor's `fleet-agent` and `fleet-hub` binaries, a
+`SHA256SUMS` file and the version's CHANGELOG.md notes, plus Fleet Monitor's Docker images on
+`ghcr.io`. It takes four steps; nothing but the images is published before the last one.
 
-| Step | Where            | What                                                                               |
-| ---- | ---------------- | ---------------------------------------------------------------------------------- |
-| 1    | a clean `master` | `scripts/release.ts`: version bump, changelog roll, release commit and tag         |
-| 2    | GitHub Actions   | `.github/workflows/release.yml`: checks, Windows and Linux builds, a draft release |
-| 3    | a Mac            | `scripts/release-macos.sh`: the signed, notarized .dmg, added to the draft         |
-| 4    | GitHub           | review the draft and publish it                                                    |
+| Step | Where            | What                                                                                                                                 |
+| ---- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| 1    | a clean `master` | `scripts/release.ts`: version bump, changelog roll, release commit and tag                                                           |
+| 2    | GitHub Actions   | `.github/workflows/release.yml`: checks, Windows and Linux builds, Fleet Monitor's binaries, a draft release, Fleet Monitor's images |
+| 3    | a Mac            | `scripts/release-macos.sh`: the signed, notarized .dmg, added to the draft                                                           |
+| 4    | GitHub           | review the draft and publish it                                                                                                      |
 
 ## 1. Cut the release commit and tag
 
@@ -23,8 +24,10 @@ deno run -A scripts/release.ts X.Y.Z --dry-run   # checks and prints the plan
 deno run -A scripts/release.ts X.Y.Z --push
 ```
 
-It sets the version in `deno.json`, both MCP servers' `SERVER_VERSION` (`mcp/fleet-mcp.ts`,
-`mcp/ci-mcp.ts`), `claude-plugin/.claude-plugin/plugin.json` and both marketplace files
+It sets the version in `deno.json` (which `fleet-agent` reports), the `SERVER_VERSION` of both MCP
+servers (`mcp/fleet-mcp.ts`, `mcp/ci-mcp.ts`) and of `fleet-hub` (`monitor/hub/version.ts`: its
+`/health` reports it, and its install scripts download the agent of that release),
+`claude-plugin/.claude-plugin/plugin.json` and both marketplace files
 (`.claude-plugin/marketplace.json` and `claude-plugin/.claude-plugin/marketplace.json`), renames the
 Unreleased section to `## [X.Y.Z] - YYYY-MM-DD` under a new, empty Unreleased, commits
 `release: vX.Y.Z` and tags `vX.Y.Z`. It refuses a dirty tree, another branch, an existing tag or an
@@ -42,10 +45,23 @@ Pushing the tag starts `.github/workflows/release.yml`, on GitHub-hosted runners
 4. stages the self-contained plugin with its MCP servers bundled (`scripts/plugin-tree.ts --bundle`)
    and packs it as the plugin archive `fleet-plugin-X.Y.Z.zip`, a marketplace folder
    (`.claude-plugin/marketplace.json` and the plugin in `fleet/`);
-5. creates a **draft** release for the tag with those files, a `SHA256SUMS` file and the version's
-   CHANGELOG.md section as its notes (`scripts/changelog.ts`).
+5. cross-compiles Fleet Monitor's binaries (`monitor/compile.sh`, `deno compile --target` on Linux
+   runners): `fleet-agent-<os>-<arch>` and `fleet-hub-<os>-<arch>` for `linux-x64`, `linux-arm64`,
+   `macos-x64`, `macos-arm64` and `windows-x64` (`.exe`). The names are what the hub's `install.sh`
+   and `install.ps1` download (`monitor/hub/install-script.ts`);
+6. creates a **draft** release for the tag with those files, a `SHA256SUMS` file and the version's
+   CHANGELOG.md section as its notes (`scripts/changelog.ts`);
+7. once the draft exists, builds Fleet Monitor's images for linux/amd64 and linux/arm64 (buildx,
+   `monitor/hub/Dockerfile` and `monitor/agent/Dockerfile`) and pushes them as
+   `ghcr.io/brainwires/fleet-hub:X.Y.Z` and `ghcr.io/brainwires/fleet-agent:X.Y.Z`, plus `:latest`
+   unless the version is a pre-release (`X.Y.Z-…`). It signs in with the workflow's own token
+   (`packages: write`).
 
-Re-running the workflow updates the draft's files and notes; it never touches a published release.
+Re-running the workflow updates the draft's files and notes and pushes the images again (the same
+tags, rebuilt); it never touches a published release. The images are public as soon as they are
+pushed, before the release is: the hub's join lines name `fleet-agent:X.Y.Z`. The first push of each
+image creates its package on GitHub; make it public and link it to this repository once, in the
+package's settings.
 
 ## 3. The macOS .dmg
 
@@ -75,7 +91,9 @@ It needs `denext`, `gh` (signed in, with write access to the repository), `codes
 ## 4. Publish
 
 Open the draft on GitHub and check its files (the `.dmg`, the Windows `.zip`, the Linux `.tar.gz`
-and `.deb`, the plugin archive, `SHA256SUMS`) and its notes. Then publish it, on the page or with:
+and `.deb`, the plugin archive, the ten `fleet-agent-*` and `fleet-hub-*` binaries, `SHA256SUMS`)
+and its notes, and that the two images are on `ghcr.io` with the version's tag. Then publish it, on
+the page or with:
 
 ```sh
 gh release edit vX.Y.Z --draft=false

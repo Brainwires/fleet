@@ -21,6 +21,7 @@ import type { RepoChoice, TokenInfo } from "../lib/discover.ts";
 import type { AuthState } from "../lib/model.ts";
 import { TokenForm, type TokenScreenProps } from "./token-screen.tsx";
 import { type ConfigApi, RunnerConfigForm } from "./runner-config-form.tsx";
+import { AddServer, type JoinTokenFn } from "./alerts-panel.tsx";
 
 /** What this machine looks like to the Settings view (paths for the MCP snippet). */
 export interface MachineInfo {
@@ -38,6 +39,8 @@ export interface SettingsApi {
   readonly tokenInfo: () => Promise<TokenInfo>;
   readonly ownerRepos: (owner: string, kind: "org" | "user") => Promise<RepoChoice[]>;
   readonly onOpen: (url: string) => void;
+  /** Fleet Monitor's "Add a server" (a join token from the hub); absent: no button. */
+  readonly joinToken?: JoinTokenFn;
 }
 
 /** The props both screens take. */
@@ -630,6 +633,14 @@ function StartSection(props: { draft: Draft; set: SetDraft; focus?: boolean }) {
         <Check id="set-n-fail" checked={n.protectedFailure} onChange={note("protectedFailure")}>
           a job fails on a protected branch
         </Check>
+        <Check
+          id="set-n-monitor"
+          checked={n.monitorAlerts !== false}
+          onChange={note("monitorAlerts")}
+        >
+          a Fleet Monitor alert fires or resolves{" "}
+          <span class="muted">(with the machines integration pointed at a hub)</span>
+        </Check>
       </fieldset>
     </Section>
   );
@@ -856,6 +867,31 @@ function IntegrationsSection(
         </div>
       </fieldset>
       <RunnersApiFields draft={draft} set={set} docs={docs("contracts/runners-api.md")} />
+      <fieldset class="set-group">
+        <legend>Machines</legend>
+        {draft.integrations.machines
+          ? (
+            <>
+              <p class="set-hint">
+                Hardware telemetry from <code class="mono">{draft.integrations.machines.url}</code>
+                {" "}
+                (configured in the settings file). With a Fleet Monitor hub there, add a server:
+                Fleet asks the hub for a single-use join token and shows the line to run on the new
+                machine (<a href={`${DOCS_URL}/monitor.md`} onClick={docs("monitor.md")}>
+                  docs/monitor.md
+                </a>).
+              </p>
+              {props.api.joinToken ? <AddServer join={props.api.joinToken} /> : null}
+            </>
+          )
+          : (
+            <p class="set-hint">
+              Not set up. Point <code>integrations.machines</code>{" "}
+              in the settings file at a machines service or a Fleet Monitor hub (
+              <a href={`${DOCS_URL}/monitor.md`} onClick={docs("monitor.md")}>docs/monitor.md</a>).
+            </p>
+          )}
+      </fieldset>
       {sched || draft.runnerHosts.length
         ? (
           <fieldset class="set-group">

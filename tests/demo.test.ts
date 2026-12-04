@@ -127,7 +127,7 @@ Deno.test("demo: the fixture passes the parsers real data goes through", () => {
   assertEquals(log.lastSeq, fx.log.events.length);
   // Machines: the document, the stream's frames and a history.
   assertEquals(parseMachinesDoc(demoMachinesDoc(fx))?.machines.length, 3);
-  assertEquals(demoMachineFrames(fx).length, 4);
+  assertEquals(demoMachineFrames(fx).length, 5); // machines, 3 sample batches, alerts
   const view = demoMachinesStream(fx).view();
   assert(view.configured && view.connected);
   assertEquals(view.machines.length, 3);

@@ -1,0 +1,5 @@
+{
+  "ok": false,
+  "error": "unauthorized",
+  "message": "a valid admin token is required"
+}

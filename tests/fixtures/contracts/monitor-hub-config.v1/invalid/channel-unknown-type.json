@@ -1,0 +1,8 @@
+{
+  "channels": {
+    "x": {
+      "type": "pager",
+      "url": "https://example.com"
+    }
+  }
+}

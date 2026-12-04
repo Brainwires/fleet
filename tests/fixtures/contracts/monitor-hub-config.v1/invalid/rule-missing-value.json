@@ -1,0 +1,10 @@
+{
+  "rules": [
+    {
+      "id": "a",
+      "kind": "threshold",
+      "metric": "cpu.pct",
+      "op": ">"
+    }
+  ]
+}

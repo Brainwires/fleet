@@ -1075,3 +1075,77 @@ export function machinesResult(raw: unknown, now: number, args: Args) {
     machines,
   };
 }
+
+/** `*` and `?` globs over an agent id (as the hub's rules and silences match hosts). */
+function hostGlob(pattern: string, host: string): boolean {
+  const body = pattern.split("").map((c) =>
+    c === "*" ? ".*" : c === "?" ? "." : c.replace(/[.+^${}()|[\]\\]/g, "\\$&")
+  ).join("");
+  return new RegExp(`^${body}$`).test(host);
+}
+
+/**
+ * `fleet_alerts`: Fleet Monitor's alerts from Fleet's `machines.json` (the stream's alerts document,
+ * as the Machines screen shows it). `state` firing (default), resolved or all; `host` an agent id or
+ * a `*` / `?` glob; `limit` at most 200 (default 50). Firing first, the most severe first.
+ */
+export function alertsResult(raw: unknown, now: number, args: Args) {
+  const doc = typeof raw === "object" && raw !== null ? raw as Record<string, unknown> : null;
+  const written = typeof doc?.written_at === "number" ? doc.written_at * 1000 : null;
+  const state = optString(args, "state") ?? "firing";
+  if (state !== "firing" && state !== "resolved" && state !== "all") {
+    throw new ArgError(`state must be "firing", "resolved" or "all"`);
+  }
+  const host = optString(args, "host");
+  if (host !== undefined && !/^[\w.+*?-]{1,100}$/.test(host)) {
+    throw new ArgError("host must be an agent id or a glob (letters, digits, . _ + - * ?)");
+  }
+  const limit = optInt(args, "limit", 1, 200) ?? 50;
+  if (!doc || !Array.isArray(doc.machines)) {
+    return {
+      as_of: null,
+      stale: true,
+      warning:
+        "Fleet has written no machines file: the machines integration is not set up, or Fleet is not running.",
+      monitor: false,
+      firing: 0,
+      alerts: [],
+    };
+  }
+  const age = written === null ? null : Math.max(0, now - written);
+  const connected = doc.connected === true;
+  const stale = age === null || age > MACHINES_STALE_MS || !connected;
+  const asOf = written === null ? null : new Date(written).toISOString();
+  if (!Array.isArray(doc.alerts)) {
+    return {
+      as_of: asOf,
+      stale,
+      warning:
+        "The machines service has sent no alerts: it isn't a Fleet Monitor hub, or Fleet hasn't heard from it yet.",
+      monitor: false,
+      firing: 0,
+      alerts: [],
+    };
+  }
+  type A = Record<string, unknown>;
+  const all = (doc.alerts as A[]).filter((a) => typeof a === "object" && a !== null);
+  const picked = all
+    .filter((a) => state === "all" || a.state === state)
+    .filter((a) => host === undefined || (typeof a.host === "string" && hostGlob(host, a.host)));
+  return {
+    as_of: asOf,
+    age_seconds: age === null ? null : Math.round(age / 1000),
+    stale,
+    warning: stale
+      ? !connected
+        ? `Fleet is not connected to the hub${
+          typeof doc.error === "string" ? ` (${doc.error})` : ""
+        }: these are the last alerts it sent.`
+        : "The machines file is old: Fleet may not be running."
+      : null,
+    monitor: true,
+    firing: all.filter((a) => a.state === "firing").length,
+    matched: picked.length,
+    alerts: picked.slice(0, limit),
+  };
+}

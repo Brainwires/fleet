@@ -1,0 +1,56 @@
+{
+  "at": 1796385600000,
+  "alerts": [
+    {
+      "id": 7,
+      "rule": "disk-90",
+      "host": "web-1",
+      "key": "web-1/root",
+      "state": "firing",
+      "severity": "warning",
+      "metric": "disk.usedPct",
+      "value": 93.2,
+      "message": "web-1: disk root used % 93.2 > 90 for 300 s",
+      "startedAt": 1796385600000,
+      "resolvedAt": null,
+      "ackedBy": null,
+      "ackedAt": null,
+      "flapping": false,
+      "notifiedAt": 1796385600000,
+      "deliveries": [
+        {
+          "channel": "ops-slack",
+          "ok": true,
+          "at": 1796385600800
+        }
+      ],
+      "silenced": false
+    },
+    {
+      "id": 6,
+      "rule": "host-down",
+      "host": "db-1",
+      "key": "db-1",
+      "state": "resolved",
+      "severity": "critical",
+      "metric": null,
+      "value": 130,
+      "message": "db-1: reporting again",
+      "startedAt": 1796385000000,
+      "resolvedAt": 1796385300000,
+      "ackedBy": "jo",
+      "ackedAt": 1796385100000,
+      "flapping": false,
+      "notifiedAt": 1796385600000,
+      "deliveries": [
+        {
+          "channel": "mail",
+          "ok": false,
+          "at": 1796385001000,
+          "error": "SMTP greeting: 554"
+        }
+      ],
+      "silenced": false
+    }
+  ]
+}

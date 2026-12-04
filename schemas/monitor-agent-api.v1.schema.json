@@ -1,0 +1,199 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Brainwires/fleet/schemas/monitor-agent-api.v1.schema.json",
+  "$comment": "Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0. Normative text: docs/contracts/monitor-agent.md. The agent <-> hub protocol v1 (/api/agent/v1): each request and answer body is a $def. Request bodies refuse unknown fields; answers allow them (additive changes keep v1). Times are epoch ms.",
+  "title": "Monitor agent protocol v1: request and answer bodies",
+  "$defs": {
+    "agentId": {
+      "description": "An agent's id: also the machine id Fleet shows.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][\\w.+-]{0,99}$"
+    },
+    "joinToken": { "type": "string", "pattern": "^fj_[A-Za-z0-9_-]{43}$" },
+    "publicKey": {
+      "description": "The raw 32-byte Ed25519 public key, base64url without padding.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{43}$"
+    },
+    "agentInfo": {
+      "description": "What the agent says about its machine: at enroll, on the first push and whenever it changes.",
+      "type": "object",
+      "required": ["os", "arch", "cpuModel", "host", "bootAt", "agentVersion"],
+      "properties": {
+        "os": { "type": "string", "maxLength": 64 },
+        "arch": { "type": "string", "maxLength": 32 },
+        "cpuModel": { "type": "string", "maxLength": 80 },
+        "host": { "type": "string", "maxLength": 64 },
+        "bootAt": { "type": ["number", "null"], "minimum": 0 },
+        "agentVersion": { "type": "string", "maxLength": 32 }
+      }
+    },
+    "sample": {
+      "description": "The machines API v1 sample (docs/contracts/machines-api.md) plus `procs`; a value the probe couldn't read is null. Monitor-only agents send no pools or sandboxes.",
+      "type": "object",
+      "required": ["t", "cpu", "mem", "swap", "disk", "net", "temps", "gpu"],
+      "properties": {
+        "t": { "type": "number", "minimum": 0 },
+        "cpu": {
+          "type": "object",
+          "required": ["pct", "cores", "load"],
+          "properties": {
+            "pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+            "cores": {
+              "type": "array",
+              "maxItems": 256,
+              "items": { "type": "number", "minimum": 0, "maximum": 100 }
+            },
+            "load": {
+              "type": ["array", "null"],
+              "minItems": 3,
+              "maxItems": 3,
+              "items": { "type": "number", "minimum": 0 }
+            }
+          }
+        },
+        "mem": {
+          "type": ["object", "null"],
+          "required": ["totalMb", "usedMb", "availMb", "pressure"],
+          "properties": {
+            "totalMb": { "type": "number", "minimum": 0 },
+            "usedMb": { "type": "number", "minimum": 0 },
+            "availMb": { "type": "number", "minimum": 0 },
+            "pressure": { "type": ["number", "null"], "minimum": 0, "maximum": 100 }
+          }
+        },
+        "swap": {
+          "type": ["object", "null"],
+          "required": ["usedMb", "totalMb"],
+          "properties": {
+            "usedMb": { "type": "number", "minimum": 0 },
+            "totalMb": { "type": "number", "minimum": 0 }
+          }
+        },
+        "disk": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "required": ["name", "mount", "totalGb", "freeGb"],
+            "properties": {
+              "name": {
+                "description": "The mount point's last segment, or root.",
+                "type": "string",
+                "pattern": "^[\\w.+-]{1,32}$"
+              },
+              "mount": { "type": "string", "maxLength": 128 },
+              "totalGb": { "type": "number", "minimum": 0 },
+              "freeGb": { "type": "number", "minimum": 0 }
+            }
+          }
+        },
+        "net": {
+          "type": ["object", "null"],
+          "required": ["rxBps", "txBps"],
+          "properties": {
+            "rxBps": { "type": "number", "minimum": 0 },
+            "txBps": { "type": "number", "minimum": 0 }
+          }
+        },
+        "temps": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "required": ["name", "c"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1, "maxLength": 48 },
+              "c": { "type": "number", "minimum": -50, "maximum": 200 }
+            }
+          }
+        },
+        "gpu": {
+          "type": ["object", "null"],
+          "required": ["pct"],
+          "properties": { "pct": { "type": "number", "minimum": 0, "maximum": 100 } }
+        },
+        "procs": {
+          "description": "Top processes by CPU plus any in the top by RSS: the executable's base name, never its arguments.",
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "required": ["pid", "name", "cpuPct", "rssMb"],
+            "properties": {
+              "pid": { "type": "integer", "minimum": 0 },
+              "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "cpuPct": { "type": "number", "minimum": 0 },
+              "rssMb": { "type": "number", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "enrollRequest": {
+      "description": "POST /api/agent/v1/enroll (unsigned; the token is the credential).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["token", "publicKey", "name", "info"],
+      "properties": {
+        "token": { "$ref": "#/$defs/joinToken" },
+        "publicKey": { "$ref": "#/$defs/publicKey" },
+        "name": { "$ref": "#/$defs/agentId" },
+        "info": { "$ref": "#/$defs/agentInfo" }
+      }
+    },
+    "enrollAnswer": {
+      "description": "200 to an enroll. agentId is the token's fixed name when it has one, else the request's name.",
+      "type": "object",
+      "required": ["agentId", "name", "pushIntervalS"],
+      "properties": {
+        "agentId": { "$ref": "#/$defs/agentId" },
+        "name": { "$ref": "#/$defs/agentId" },
+        "pushIntervalS": { "type": "number", "minimum": 1 }
+      }
+    },
+    "pushRequest": {
+      "description": "POST /api/agent/v1/push (signed).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["samples"],
+      "properties": {
+        "info": { "$ref": "#/$defs/agentInfo" },
+        "samples": { "type": "array", "maxItems": 360, "items": { "$ref": "#/$defs/sample" } }
+      }
+    },
+    "pushAnswer": {
+      "description": "200 to a push: samples inside the time window that were stored (or were there already).",
+      "type": "object",
+      "required": ["ok", "pushIntervalS", "accepted"],
+      "properties": {
+        "ok": { "const": true },
+        "pushIntervalS": { "type": "number", "minimum": 1 },
+        "accepted": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "error": {
+      "description": "Every non-2xx answer of the agent API.",
+      "type": "object",
+      "required": ["ok", "error", "message"],
+      "properties": {
+        "ok": { "const": false },
+        "error": {
+          "enum": [
+            "invalid",
+            "invalid_token",
+            "name_taken",
+            "unknown_agent",
+            "revoked",
+            "clock_skew",
+            "replay",
+            "bad_signature",
+            "too_large",
+            "rate_limited"
+          ]
+        },
+        "message": { "type": "string", "maxLength": 300 }
+      }
+    }
+  }
+}

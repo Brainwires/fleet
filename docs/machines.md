@@ -37,6 +37,7 @@ each with the bearer token. The normative contract, with every field, is
   capped (32 machines, 32 pools and 64 jobs per machine, 64 sandboxes, 256 cores), every text
   stripped of control characters, before it is kept or shown (`lib/machines.ts`).
 - **`machines.json`** in the data folder (0600), rewritten at most every 10 s: the latest stats per
-  machine and per-job usage for agents (the MCP's `fleet_machines`).
+  machine and per-job usage for agents (the MCP's `fleet_machines`), and a
+  [Fleet Monitor](monitor.md) hub's alerts (`fleet_alerts`).
 - A service that is down, or a refused token, shows as "reconnecting" with the reason; the cards
   keep the last readings, marked with their age.

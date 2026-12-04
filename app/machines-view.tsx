@@ -3,7 +3,9 @@
 // nested inside with the jobs on them and what each uses, live sparklines (CPU, memory, swap,
 // network; hover for the value), disk bars, and a history per machine over 1 h / 24 h / 7 d drawn
 // with the pool detail's charts. "Compare" puts every machine on one chart. A second tab holds the
-// routing rules' form (app/routing-form.tsx) when the scheduler has a routing helper here.
+// routing rules' form (app/routing-form.tsx) when the scheduler has a routing helper here. A Fleet
+// Monitor hub's alerts show above the cards (app/alerts-panel.tsx). A value a machine doesn't report
+// (a monitor agent's first CPU reading, unreadable memory) shows as "—".
 
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "denext";
 import { type ChartSeries, TimeChart } from "./charts.tsx";
@@ -25,6 +27,8 @@ import {
 import { type RoutingApi, RoutingForm } from "./routing-form.tsx";
 import { HostBadges } from "./controls.tsx";
 import type { HostState } from "../lib/pool-state.ts";
+import { AlertsPanel } from "./alerts-panel.tsx";
+import type { AlertRequest } from "../lib/alerts.ts";
 
 /** What the screen needs from the backend. */
 export interface MachinesApi {
@@ -41,6 +45,10 @@ export interface MachinesViewProps {
   readonly onBack: () => void;
   /** The scheduler's hosts (pool-state `hosts`), for each machine's drain and release badges. */
   readonly hosts?: Readonly<Record<string, HostState>>;
+  /** Fleet Monitor's Ack / Silence 1 h on an alert; absent: the panel has no buttons. */
+  readonly onAlert?: (c: AlertRequest) => void;
+  /** The last control's outcome. */
+  readonly message?: { readonly ok: boolean; readonly text: string } | null;
 }
 
 /** The scheduler's host a machine is: the same id, else the host that runs one of its pools. */
@@ -422,7 +430,7 @@ function MachineCard(
             : ""}
         >
           {info ? `${info.cpuModel || info.arch} · ${info.os}` : ""}
-          {s ? ` · ${s.cpu.cores.length} cores · ${memText(s.mem.totalMb)}` : ""}
+          {s ? ` · ${s.cpu.cores.length} cores${s.mem ? ` · ${memText(s.mem.totalMb)}` : ""}` : ""}
         </span>
       </header>
       {s
@@ -431,11 +439,11 @@ function MachineCard(
             <div class="m-metrics">
               <Metric
                 label="CPU"
-                value={`${Math.round(s.cpu.pct)}%`}
+                value={s.cpu.pct === null ? "—" : `${Math.round(s.cpu.pct)}%`}
                 sub={s.cpu.load
                   ? `load ${s.cpu.load.map((x) => x.toFixed(1)).join(" ")}`
                   : undefined}
-                warn={s.cpu.pct > 95}
+                warn={s.cpu.pct !== null && s.cpu.pct > 95}
               >
                 <Sparkline
                   label="CPU"
@@ -448,11 +456,13 @@ function MachineCard(
               </Metric>
               <Metric
                 label="Memory"
-                value={`${memText(s.mem.usedMb)}`}
-                sub={`of ${memText(s.mem.totalMb)}${
-                  s.mem.pressure !== null ? ` · pressure ${Math.round(s.mem.pressure)}%` : ""
-                }`}
-                warn={s.mem.totalMb > 0 && s.mem.usedMb / s.mem.totalMb > 0.93}
+                value={s.mem ? memText(s.mem.usedMb) : "—"}
+                sub={s.mem
+                  ? `of ${memText(s.mem.totalMb)}${
+                    s.mem.pressure !== null ? ` · pressure ${Math.round(s.mem.pressure)}%` : ""
+                  }`
+                  : "not reported"}
+                warn={!!s.mem && s.mem.totalMb > 0 && s.mem.usedMb / s.mem.totalMb > 0.93}
               >
                 <Sparkline
                   label="Memory"
@@ -760,6 +770,19 @@ export function MachinesView(props: MachinesViewProps) {
                         : "History from the machines service."}
                     </span>
                   </div>
+                  {props.message
+                    ? (
+                      <p
+                        class={`banner ${props.message.ok ? "banner-ok" : "banner-warn"}`}
+                        role="status"
+                      >
+                        {props.message.text}
+                      </p>
+                    )
+                    : null}
+                  {view.alerts
+                    ? <AlertsPanel alerts={view.alerts} now={now} onAlert={props.onAlert} />
+                    : null}
                   {compare && span !== "live"
                     ? <Compare all={loaded} names={names} metric={metric} />
                     : null}
