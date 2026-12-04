@@ -8,6 +8,8 @@ All notable changes to Fleet are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-04
+
 ### Added
 
 - **Degraded pools.** A healthy pool the watchdog marks `degraded` (jobs waiting past their spill
