@@ -62,9 +62,9 @@ function setVersion(file: string, text: string): string {
   return text.replace(re, `$1${version}$2`);
 }
 
-/** The server source with its one `SERVER_VERSION = "…"` set to `version`. */
+/** The server source with its one `const SERVER_VERSION = "…"` set to `version`. */
 function setServerVersion(file: string, text: string): string {
-  const re = /(SERVER_VERSION = ")[^"]*(")/g;
+  const re = /(const SERVER_VERSION = ")[^"]*(")/g;
   const n = text.match(re)?.length ?? 0;
   if (n !== 1) throw new Error(`${file}: ${n} SERVER_VERSION constants, expected exactly 1`);
   return text.replace(re, `$1${version}$2`);
