@@ -177,3 +177,24 @@ Deno.test("fleet_pool_health: `status` is the badge; a watchdog-reported pause i
   assertEquals([by("full").state, by("full").status], ["degraded", "busy"]);
   assertEquals(r.unhealthy.find((u) => u.pool === "held")?.status, "paused");
 });
+
+Deno.test("degraded: a healthy pool the watchdog calls degraded is blocked, with both reasons", () => {
+  const h = {
+    ok: true,
+    paused: false,
+    reason: "degraded: 3 jobs waiting past spill",
+    degraded: true,
+  };
+  assertEquals(poolStatus(h, null), {
+    state: "blocked",
+    reason: "degraded: 3 jobs waiting past spill",
+  });
+  assertEquals(
+    poolStatus(h, { state: "blocked", reason: "VM limit 2 reached" }),
+    { state: "blocked", reason: "VM limit 2 reached; degraded: 3 jobs waiting past spill" },
+  );
+  // A down host stays unhealthy; a pause stays a pause; without the flag a healthy reason is ignored.
+  assertEquals(poolStatus(h, { state: "down", reason: "unreachable" }).state, "unhealthy");
+  assertEquals(poolStatus(h, { state: "paused", reason: "by hand" }).state, "paused");
+  assertEquals(poolStatus({ ...h, degraded: false }, null), { state: "ok", reason: "" });
+});

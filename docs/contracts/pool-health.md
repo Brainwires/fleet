@@ -63,6 +63,7 @@ One JSON object:
 | `…since`                | epoch seconds, null | When `ok` last flipped.                                                                                 |
 | `…slots`, `…busy`       | whole number, null  | Capacity and slots in use. A full, ok pool makes a long queue a "capacity wait", not a fault.           |
 | `…paused`               | boolean             | No new jobs launch there (amber).                                                                       |
+| `…degraded`             | boolean             | Optional: healthy, but jobs wait past their spill threshold behind a gate (amber, with `reason`).       |
 | `hosts.*.label`         | string, required    | The runs-on label the pool serves.                                                                      |
 | `hosts.*.runner_prefix` | string              | The prefix of its runners' names, so a running job is placed on the right card.                         |
 | `routing.*.route`       | `ours` \| `github`  | Our pools take the label's next job, or a GitHub-hosted runner does. A picker that knows it follows it. |

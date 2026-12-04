@@ -159,6 +159,8 @@ export interface AgentHost {
   readonly label: string | null;
   readonly ok: boolean;
   readonly paused: boolean;
+  /** Healthy, but jobs wait past their spill threshold behind a gate. */
+  readonly degraded?: boolean;
   readonly reason: string;
   readonly slots: number | null;
   readonly busy: number | null;
@@ -474,6 +476,7 @@ export function buildAgentSnapshot(input: AgentSnapshotInput): AgentSnapshot {
       label: h.label,
       ok: h.ok,
       paused: h.paused,
+      ...(h.degraded ? { degraded: true as const } : {}),
       reason: capText(h.reason, AGENT_NOTE_MAX),
       slots: h.slots,
       busy: h.busy,

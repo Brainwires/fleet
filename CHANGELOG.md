@@ -10,6 +10,13 @@ All notable changes to Fleet are documented here. The format is based on
 
 ### Added
 
+- **Degraded pools.** A healthy pool the watchdog marks `degraded` (jobs waiting past their spill
+  threshold behind a gate, such as a VM limit with a free slot) shows as **blocked** with the
+  watchdog's reason, on the card, in the summary and in the MCP answers. `degraded` is an optional
+  field of the pool-health document and the watchdog's health file.
+
+### Added
+
 - **Host drain.** Drain host / Resume host on a pool's detail screen take a whole machine out of
   service: running jobs finish, nothing new launches on any of its pools, and the drain lasts until
   it is resumed. Through the runners API (`POST /api/v1/hosts/{host}/drain | resume`) or the
