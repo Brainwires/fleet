@@ -248,7 +248,32 @@ nested inside:
   table). **Compare machines** puts every machine on one chart: CPU, memory, swap or network.
 
 Fleet reads the service's live stream (reconnecting by itself, asking for what it missed) and writes
-`machines.json` for agents (`fleet_machines`). Nothing is collected by Fleet itself.
+`machines.json` for agents (`fleet_machines`, `fleet_alerts`). Nothing is collected by Fleet itself.
+A value a machine doesn't report (a [Fleet Monitor](monitor.md) agent's first CPU reading, memory it
+can't read) shows as "—".
+
+**Alerts.** When the service is a [Fleet Monitor](monitor.md) hub, an **Alerts** panel sits above
+the cards, from the stream's alerts:
+
+- The firing alerts first, the most severe first: severity, rule, host (or `host/volume` for a
+  disk), the latest value, how long it has fired, and chips for silenced, flapping and acknowledged.
+  When the hub's newest try to tell a channel failed, a small warning names the channel (hover for
+  why).
+- **Ack** acknowledges the alert (the hub stops repeating its notification); **Silence 1 h**
+  silences its rule on its host for an hour (the alert still shows, the hub sends nothing). Each
+  asks in the OS dialog first, acts as Fleet's actor (`fleet-<user>`), and is logged to the event
+  log like every control.
+- The alerts resolved in the last 24 hours, collapsed under the firing ones.
+
+Fleet also posts an OS notification when an alert fires and when it resolves
+(`notifications.monitorAlerts`, [notifications](notifications.md)).
+
+**Add a server.** Settings → Integrations → Machines has **Add a server** while
+`integrations.machines` is set: an optional name (letters, digits and `. _ + -`, it fixes the
+machine's id), then Fleet asks the hub for a single-use join token valid for an hour and shows the
+three join lines (Linux / macOS, Windows PowerShell, Docker), each with a copy button, and when the
+token expires. The token is shown once and never logged
+([adding a machine](monitor.md#adding-a-machine)).
 
 **Routing** (a second tab; only with the runner scheduler's routing helper,
 `integrations.runnerScheduler.controls.routingHelper`): which pool takes which job, as a form.

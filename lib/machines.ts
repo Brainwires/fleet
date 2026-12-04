@@ -3,7 +3,10 @@
 // defensively (it is another program's word: every number clamped, every list capped, every text
 // stripped of control characters), the live stream's frames, the state the page shows (the newest
 // reading per machine plus a short trail for the sparklines), a history as chart series, and the
-// agents' `machines.json`. No I/O here (lib/deno-machines.ts connects; the page renders).
+// agents' `machines.json`. No I/O here (lib/deno-machines.ts connects; the page renders). Fleet
+// Monitor's alerts (`event: alerts`) are parsed by lib/alerts.ts and kept with the stream's state.
+
+import { agentAlerts, type MonitorAlert, parseAlertsDoc, sortAlerts } from "./alerts.ts";
 
 /** The desktop event the backend emits when the machines view changed. */
 export const MACHINES_EVENT = "machines";
@@ -23,11 +26,14 @@ export interface Use {
   readonly rssMb: number;
 }
 
-/** One reading of a machine. */
+/**
+ * One reading of a machine. A Fleet Monitor agent may not know every value: `cpu.pct` is `null` on
+ * its first sample (a rate needs two readings) and `mem` is `null` when it can't be read.
+ */
 export interface MachineSample {
   readonly t: number;
   readonly cpu: {
-    readonly pct: number;
+    readonly pct: number | null;
     readonly cores: readonly number[];
     readonly load: readonly number[] | null;
   };
@@ -36,7 +42,7 @@ export interface MachineSample {
     readonly usedMb: number;
     readonly availMb: number;
     readonly pressure: number | null;
-  };
+  } | null;
   readonly swap: { readonly usedMb: number; readonly totalMb: number };
   readonly disk: readonly {
     readonly name: string;
@@ -137,13 +143,14 @@ function parseUse(v: unknown): Use | null {
     : null;
 }
 
-/** A sample from the service, or `null` when it isn't one. */
+/**
+ * A sample from the service, or `null` when it isn't one (no time). A CPU percentage or a memory
+ * total that isn't a number is kept as `null` (`cpu.pct`, `mem`): the rest of the reading counts.
+ */
 export function parseSample(raw: unknown): MachineSample | null {
   const r = obj(raw);
   const cpu = obj(r.cpu), mem = obj(r.mem), swap = obj(r.swap), net = obj(r.net), gpu = obj(r.gpu);
-  if (typeof r.t !== "number" || typeof cpu.pct !== "number" || typeof mem.totalMb !== "number") {
-    return null;
-  }
+  if (typeof r.t !== "number" || !Number.isFinite(r.t)) return null;
   const pools: Record<string, Use> = {};
   for (const [k, v] of Object.entries(obj(r.pools)).slice(0, MAX_POOLS)) {
     const u = parseUse(v);
@@ -152,16 +159,18 @@ export function parseSample(raw: unknown): MachineSample | null {
   return {
     t: num(r.t, 0, 1e14),
     cpu: {
-      pct: num(cpu.pct, 0, 100),
+      pct: numOrNull(cpu.pct, 0, 100),
       cores: list(cpu.cores, MAX_CORES).map((x) => num(x, 0, 100)),
       load: Array.isArray(cpu.load) ? cpu.load.slice(0, 3).map((x) => num(x, 0, 1e5)) : null,
     },
-    mem: {
-      totalMb: num(mem.totalMb, 0, 1e8),
-      usedMb: num(mem.usedMb, 0, 1e8),
-      availMb: num(mem.availMb, 0, 1e8),
-      pressure: numOrNull(mem.pressure, 0, 100),
-    },
+    mem: typeof mem.totalMb === "number" && Number.isFinite(mem.totalMb)
+      ? {
+        totalMb: num(mem.totalMb, 0, 1e8),
+        usedMb: num(mem.usedMb, 0, 1e8),
+        availMb: num(mem.availMb, 0, 1e8),
+        pressure: numOrNull(mem.pressure, 0, 100),
+      }
+      : null,
     swap: { usedMb: num(swap.usedMb, 0, 1e8), totalMb: num(swap.totalMb, 0, 1e8) },
     disk: list(r.disk, 8).map(obj).filter((d) => text(d.name, 32)).map((d) => ({
       name: text(d.name, 32),
@@ -315,6 +324,11 @@ export interface MachinesView {
   readonly at: number | null;
   readonly machines: readonly Machine[];
   readonly trails: Readonly<Record<string, Trail>>;
+  /**
+   * Fleet Monitor's alerts (the stream's `event: alerts`, lib/alerts.ts), firing first; `null`
+   * while the service has sent none (a machines service that isn't a monitor hub).
+   */
+  readonly alerts: readonly MonitorAlert[] | null;
 }
 
 /** The sparklines' span and size. */
@@ -337,6 +351,7 @@ export class MachinesState {
   private readonly latest = new Map<string, MachineSample>();
   private readonly trails = new Map<string, MutTrail>();
   private at: number | null = null;
+  private alerts: readonly MonitorAlert[] | null = null;
   connected = false;
   error = "";
 
@@ -353,6 +368,8 @@ export class MachinesState {
     if (!prev || s.t > prev.t) this.latest.set(host, s);
     const tr = this.trails.get(host) ?? { t: [], cpu: [], mem: [], swap: [], rx: [], tx: [] };
     this.trails.set(host, tr);
+    // A reading without a CPU percentage or memory is the machine's newest, not a trail point.
+    if (s.cpu.pct === null || s.mem === null) return !prev || s.t > prev.t;
     // Where it goes: the end for a live sample, earlier for a reconnect's replay.
     let i = tr.t.length;
     while (i > 0 && tr.t[i - 1] > s.t) i--;
@@ -403,6 +420,12 @@ export class MachinesState {
       if (changed) this.at = now;
       return changed;
     }
+    if (frame.event === "alerts") {
+      const doc = parseAlertsDoc(data);
+      if (!doc) return false;
+      this.alerts = sortAlerts(doc.alerts);
+      return true;
+    }
     return false;
   }
 
@@ -421,6 +444,7 @@ export class MachinesState {
       at: this.at,
       machines,
       trails,
+      alerts: this.alerts,
     };
   }
 }
@@ -604,10 +628,10 @@ export function agentMachines(view: MachinesView, now: number): Record<string, u
             cores: s.cpu.cores.length,
             per_core_pct: s.cpu.cores,
             load: s.cpu.load,
-            mem_used_mb: s.mem.usedMb,
-            mem_available_mb: s.mem.availMb,
-            mem_total_mb: s.mem.totalMb,
-            mem_pressure_pct: s.mem.pressure,
+            mem_used_mb: s.mem?.usedMb ?? null,
+            mem_available_mb: s.mem?.availMb ?? null,
+            mem_total_mb: s.mem?.totalMb ?? null,
+            mem_pressure_pct: s.mem?.pressure ?? null,
             swap_used_mb: s.swap.usedMb,
             swap_total_mb: s.swap.totalMb,
             disk: s.disk.map((d) => ({
@@ -653,5 +677,7 @@ export function agentMachines(view: MachinesView, now: number): Record<string, u
         })),
       };
     }),
+    // Fleet Monitor's alerts (fleet_alerts), firing first; `null`: the service sends none.
+    alerts: agentAlerts(view.alerts ?? null),
   };
 }

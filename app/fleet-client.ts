@@ -19,6 +19,7 @@ import type { ChangeRecord, ConfigSchema, ConfigShow, ValueChange } from "../lib
 import type { ConfigResult } from "../lib/config-runner.ts";
 
 import type { MachineSeries, MachinesView } from "../lib/machines.ts";
+import type { AlertRequest, JoinToken } from "../lib/alerts.ts";
 export { MACHINES_EVENT } from "../lib/machines.ts";
 import type { RoutingPreview, RoutingRules } from "../lib/routing.ts";
 import type { RoutingLoad, RoutingResult } from "../lib/routing-runner.ts";
@@ -52,6 +53,12 @@ export interface FleetClient {
   /** Machines: each machine's newest reading, its pools and jobs, and the sparklines' trails. */
   machines(args?: Record<never, never>): Promise<MachinesView>;
   machineHistory(args: { host: string; range: string }): Promise<MachineSeries | { error: string }>;
+  /** Fleet Monitor: Ack or Silence 1 h on an alert (the OS dialog, then the hub). */
+  alertControl(args: AlertRequest): Promise<ControlResult>;
+  /** Fleet Monitor: "Add a server", a join token for an hour and its join lines. */
+  joinToken(
+    args: { name: string | null },
+  ): Promise<{ ok: true; token: JoinToken } | { ok: false; message: string }>;
   routingLoad(args?: Record<never, never>): Promise<RoutingLoad>;
   routingCheck(args: { draft: RoutingRules }): Promise<RoutingPreview>;
   routingApply(args: { generation: string; draft: RoutingRules }): Promise<RoutingResult>;

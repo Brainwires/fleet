@@ -1,0 +1,8 @@
+{
+  "os": "Windows 11",
+  "arch": "x86_64",
+  "cpuModel": "Example CPU",
+  "host": "win-box",
+  "bootAt": null,
+  "agentVersion": "0.1.0"
+}

@@ -1,0 +1,225 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Brainwires/fleet/schemas/monitor-hub-config.v1.schema.json",
+  "$comment": "Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0. Normative text: docs/monitor.md (the hub). fleet-hub.json: every key optional, unknown keys refused (a typo is an error, never ignored). Secrets only through *File paths.",
+  "title": "fleet-hub configuration file, v1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "listen": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host": { "type": "string", "minLength": 1 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "cert": {
+          "description": "A PEM file; with key. Neither: plain HTTP (behind a TLS proxy).",
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "key": { "type": ["string", "null"], "minLength": 1 }
+      }
+    },
+    "publicUrl": {
+      "description": "The hub as agents reach it: an http(s) ORIGIN, no path, query or credentials (agents sign the full request path, so the hub is served at a root and a proxy must not strip a prefix). What the join lines name.",
+      "type": "string",
+      "pattern": "^https?://[^/?#@\\s]+/?$"
+    },
+    "dataDir": {
+      "description": "hub.db and audit.jsonl live here.",
+      "type": "string",
+      "minLength": 1
+    },
+    "adminTokenFile": {
+      "description": "Created 0600 with a random token when missing. Default: <dataDir>/admin-token.",
+      "type": "string",
+      "minLength": 1
+    },
+    "retention": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rawHours": { "type": "number", "minimum": 1, "maximum": 8784 },
+        "minuteDays": { "type": "number", "minimum": 1, "maximum": 3660 },
+        "hourDays": { "type": "number", "minimum": 1, "maximum": 36600 },
+        "maxDbMb": { "type": "number", "minimum": 16, "maximum": 1048576 }
+      }
+    },
+    "offlineAfterS": {
+      "description": "A machine whose last push is older is offline.",
+      "type": "number",
+      "minimum": 10,
+      "maximum": 86400
+    },
+    "channels": {
+      "type": "object",
+      "maxProperties": 50,
+      "propertyNames": { "pattern": "^[A-Za-z0-9][\\w.-]{0,63}$" },
+      "additionalProperties": { "$ref": "#/$defs/channel" }
+    },
+    "rules": {
+      "description": "Absent: the two default rules (disk-90, host-down). Present: exactly these.",
+      "type": "array",
+      "maxItems": 200,
+      "items": { "$ref": "#/$defs/rule" }
+    }
+  },
+  "$defs": {
+    "channel": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "urlFile"],
+          "properties": {
+            "type": { "const": "slack" },
+            "urlFile": {
+              "description": "Holds the incoming webhook URL.",
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "url", "secretFile"],
+          "properties": {
+            "type": { "const": "webhook" },
+            "url": { "type": "string", "pattern": "^https?://" },
+            "secretFile": {
+              "description": "The HMAC-SHA256 key of Fleet-Signature.",
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "smtp", "from", "to"],
+          "properties": {
+            "type": { "const": "email" },
+            "smtp": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["host"],
+              "properties": {
+                "host": { "type": "string", "minLength": 1 },
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                "starttls": { "type": "boolean" },
+                "user": { "type": ["string", "null"], "minLength": 1 },
+                "passwordFile": { "type": ["string", "null"], "minLength": 1 }
+              }
+            },
+            "from": { "type": "string", "pattern": "^[^\\s@]{1,64}@[^\\s@]{1,255}$" },
+            "to": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 50,
+              "items": { "type": "string", "pattern": "^[^\\s@]{1,64}@[^\\s@]{1,255}$" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "url"],
+          "properties": {
+            "type": { "const": "ntfy" },
+            "url": { "description": "The topic's URL.", "type": "string", "pattern": "^https?://" },
+            "tokenFile": { "type": ["string", "null"], "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "ruleBase": {
+      "type": "object",
+      "required": ["id", "kind"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[A-Za-z0-9][\\w.-]{0,63}$" },
+        "kind": { "enum": ["threshold", "absence"] },
+        "forS": {
+          "description": "Seconds the condition holds (threshold) or no push arrives (absence) before firing.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 604800
+        },
+        "hosts": {
+          "description": "Globs on agent ids; default [\"*\"].",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": { "type": "string", "pattern": "^[\\w.+*?-]{1,100}$" }
+        },
+        "severity": { "enum": ["info", "warning", "critical"] },
+        "channels": {
+          "type": "array",
+          "maxItems": 50,
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9][\\w.-]{0,63}$" }
+        },
+        "renotifyS": {
+          "description": "Repeat the firing notification every so often while unacknowledged; null or absent: never.",
+          "type": ["number", "null"],
+          "minimum": 60,
+          "maximum": 604800
+        }
+      }
+    },
+    "rule": {
+      "oneOf": [
+        {
+          "allOf": [
+            { "$ref": "#/$defs/ruleBase" },
+            {
+              "type": "object",
+              "required": ["metric", "op", "value"],
+              "properties": {
+                "kind": { "const": "threshold" },
+                "metric": {
+                  "enum": [
+                    "cpu.pct",
+                    "mem.usedPct",
+                    "swap.usedPct",
+                    "disk.usedPct",
+                    "load1",
+                    "temp.maxC",
+                    "gpu.pct"
+                  ]
+                },
+                "op": { "enum": [">", ">=", "<", "<="] },
+                "value": { "type": "number" }
+              },
+              "propertyNames": {
+                "enum": [
+                  "id",
+                  "kind",
+                  "metric",
+                  "op",
+                  "value",
+                  "forS",
+                  "hosts",
+                  "severity",
+                  "channels",
+                  "renotifyS"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            { "$ref": "#/$defs/ruleBase" },
+            {
+              "type": "object",
+              "properties": { "kind": { "const": "absence" } },
+              "propertyNames": {
+                "enum": ["id", "kind", "forS", "hosts", "severity", "channels", "renotifyS"]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

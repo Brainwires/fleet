@@ -1,0 +1,78 @@
+{
+  "listen": {
+    "host": "0.0.0.0",
+    "port": 8790,
+    "cert": null,
+    "key": null
+  },
+  "publicUrl": "https://monitor.example.com",
+  "dataDir": "/var/lib/fleet-hub",
+  "adminTokenFile": "/etc/fleet-hub/admin-token",
+  "retention": {
+    "rawHours": 48,
+    "minuteDays": 30,
+    "hourDays": 365,
+    "maxDbMb": 2048
+  },
+  "offlineAfterS": 60,
+  "channels": {
+    "ops-slack": {
+      "type": "slack",
+      "urlFile": "/etc/fleet-hub/slack-url"
+    },
+    "hook": {
+      "type": "webhook",
+      "url": "https://hooks.example.com/x",
+      "secretFile": "/etc/fleet-hub/hook-secret"
+    },
+    "mail": {
+      "type": "email",
+      "smtp": {
+        "host": "smtp.example.com",
+        "port": 587,
+        "starttls": true,
+        "user": "alerts",
+        "passwordFile": "/etc/fleet-hub/smtp-password"
+      },
+      "from": "alerts@example.com",
+      "to": [
+        "ops@example.com"
+      ]
+    },
+    "phone": {
+      "type": "ntfy",
+      "url": "https://ntfy.sh/your-topic",
+      "tokenFile": null
+    }
+  },
+  "rules": [
+    {
+      "id": "disk-90",
+      "kind": "threshold",
+      "metric": "disk.usedPct",
+      "op": ">",
+      "value": 90,
+      "forS": 300,
+      "hosts": [
+        "*"
+      ],
+      "severity": "warning",
+      "channels": [
+        "ops-slack"
+      ]
+    },
+    {
+      "id": "host-down",
+      "kind": "absence",
+      "forS": 120,
+      "hosts": [
+        "*"
+      ],
+      "severity": "critical",
+      "channels": [
+        "ops-slack",
+        "mail"
+      ]
+    }
+  ]
+}

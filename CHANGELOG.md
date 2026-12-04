@@ -14,9 +14,18 @@ All notable changes to Fleet are documented here. The format is based on
   threshold behind a gate, such as a VM limit with a free slot) shows as **blocked** with the
   watchdog's reason, on the card, in the summary and in the MCP answers. `degraded` is an optional
   field of the pool-health document and the watchdog's health file.
-
-### Added
-
+- **Fleet Monitor (preview).** Monitoring for any machine, with or without runner pools:
+  `fleet-agent` on each machine (Linux, macOS, Windows, or the Docker image) pushes CPU, memory,
+  swap, disks, network, temperatures, GPU and the top processes every 10 seconds to `fleet-hub`,
+  which stores them in SQLite with minute and hour rollups, evaluates threshold and absence rules,
+  and notifies Slack, a webhook, email or ntfy (silences, acknowledgements, flapping held). Agents
+  join with a single-use token and sign every push. The hub serves the machines API Fleet already
+  reads, so `integrations.machines` pointed at it shows the machines. In the app: an **Alerts**
+  panel on the Machines screen (firing first, Ack and Silence 1 h, failed deliveries flagged), OS
+  notifications when an alert fires or resolves (`notifications.monitorAlerts`, on by default),
+  **Add a server** in Settings → Integrations → Machines (a join token and the three join lines),
+  and the `fleet_alerts` MCP tool. Machines whose agent doesn't report CPU or memory yet show "—".
+  [Fleet Monitor](docs/monitor.md).
 - **Host drain.** Drain host / Resume host on a pool's detail screen take a whole machine out of
   service: running jobs finish, nothing new launches on any of its pools, and the drain lasts until
   it is resumed. Through the runners API (`POST /api/v1/hosts/{host}/drain | resume`) or the
@@ -31,6 +40,13 @@ All notable changes to Fleet are documented here. The format is based on
 
 ### Fixed
 
+- **ci_watch outcomes reach the session.** Claude Code doesn't show MCP log notifications to the
+  model, so a fired watch went unseen. The plugin's hooks now record the `owner` of a session's
+  `ci_watch` / `ci_dispatch` / `ci_rerun` calls and hand that session its owners' outcomes from
+  Fleet's event journal, once each: in the context at the next tool call or SessionStart, and as a
+  one-time Stop block. `nudge.watch: false` in `claude-plugin.json` turns it off. The `ci_watch`
+  description, the `ci` server's instructions and the watch's `delivery` field now say how the
+  outcome arrives.
 - The `fleet` and `ci` MCP servers report the release's version in `initialize`; the release script
   now sets it.
 

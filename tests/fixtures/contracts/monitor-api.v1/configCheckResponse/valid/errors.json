@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "path": "/etc/fleet-hub/fleet-hub.json",
+  "errors": [
+    "offlineAfterS: must be a number from 10 to 86400"
+  ],
+  "at": 1796385600000
+}

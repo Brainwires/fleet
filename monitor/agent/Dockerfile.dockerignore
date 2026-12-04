@@ -1,0 +1,6 @@
+# Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0.
+# The build context is the repository root; the image needs only these.
+*
+!deno.json
+!monitor/
+monitor/e2e/

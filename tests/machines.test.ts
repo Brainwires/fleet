@@ -104,7 +104,10 @@ Deno.test("machines: the service's documents are bounded before they are kept", 
     "a b c",
     0,
   ]);
-  assertEquals(parseSample({ t: 1 }), null);
+  // No time: not a sample. No CPU percentage or memory (a monitor agent's first reading): kept, null.
+  assertEquals(parseSample({ cpu: { pct: 5 } }), null);
+  const bare = parseSample({ t: 1 })!;
+  assertEquals([bare.cpu.pct, bare.mem], [null, null]);
   assertEquals(
     [rateText(900), rateText(45_000), rateText(1_250_000), memText(512), memText(14643)],
     [

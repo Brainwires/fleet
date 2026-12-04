@@ -16,7 +16,11 @@
     "icons": "deno run --allow-write=icons,public tools/make-icons.ts",
     "hooks": "deno run --no-config --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR --allow-run=deno tools/dev-task.ts hooks",
     "mcp": "deno run --no-config --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR --allow-run=deno tools/dev-task.ts mcp",
-    "stream": "deno run --no-config --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR --allow-run=deno tools/dev-task.ts stream"
+    "stream": "deno run --no-config --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR --allow-run=deno tools/dev-task.ts stream",
+    "hub": "deno run --allow-net --allow-read=. --allow-write=fleet-hub-data monitor/hub/main.ts serve",
+    "hub:compile": "deno compile --output dist/fleet-hub --allow-net --allow-read --allow-write monitor/hub/main.ts",
+    "agent": "deno run --no-config --allow-read --allow-write --allow-net --allow-sys=hostname,uid --allow-env=HOME,XDG_DATA_HOME,LOCALAPPDATA,USERPROFILE,ProgramData,ProgramFiles --allow-run=df,getconf,nvidia-smi,sysctl,top,vm_stat,memory_pressure,netstat,ps,sw_vers,powershell,fltmc,id,useradd,userdel,chown,systemctl,launchctl,schtasks,icacls monitor/agent/main.ts",
+    "agent:compile": "deno compile --no-config --allow-read --allow-write --allow-net --allow-sys=hostname,uid --allow-env=HOME,XDG_DATA_HOME,LOCALAPPDATA,USERPROFILE,ProgramData,ProgramFiles --allow-run=df,getconf,nvidia-smi,sysctl,top,vm_stat,memory_pressure,netstat,ps,sw_vers,powershell,fltmc,id,useradd,userdel,chown,systemctl,launchctl,schtasks,icacls --output dist/fleet-agent monitor/agent/main.ts"
   },
   "minimumDependencyAge": {
     "exclude": [

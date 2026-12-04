@@ -8,12 +8,17 @@ Native, posted from the backend so they arrive with no window open (a click open
 - a job passes 15 min queued (once per job; more than three at once become one summary; none for a
   wait on a full pool);
 - a protected-branch job fails (once per job, only failures after Fleet started): the repo's own
-  commit on the branch, not a PR (a fork PR from a branch named `main` notifies nothing).
+  commit on the branch, not a PR (a fork PR from a branch named `main` notifies nothing);
+- a [Fleet Monitor](monitor.md) alert fires or resolves (with `integrations.machines` pointed at a
+  hub; once per alert and state, so a reconnect to the hub repeats nothing; only alerts that started
+  or resolved after Fleet started; none for a silenced or flapping alert, which the hub holds too).
+  `notifications.monitorAlerts`, on by default.
 
 Each kind can be turned off in the settings (`notifications`). Posted keys are kept for 48 h in
-`fleet-state.json`, so a relaunch doesn't repeat them; a kind turned off is still marked, so turning
-it back on doesn't replay the past. Pause notifications in the tray menu silences them all (the
-setting persists).
+`fleet-state.json`, so a relaunch doesn't repeat them (a monitor alert's keys are kept in memory:
+after a relaunch only alerts newer than the launch are told); a kind turned off is still marked, so
+turning it back on doesn't replay the past. Pause notifications in the tray menu silences them all
+(the setting persists).
 
 ## Fleet Notifier (macOS)
 

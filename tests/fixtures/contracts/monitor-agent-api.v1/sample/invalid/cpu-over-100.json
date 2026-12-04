@@ -1,0 +1,37 @@
+{
+  "t": 1796385600000,
+  "cpu": {
+    "pct": 140,
+    "cores": [],
+    "load": null
+  },
+  "mem": {
+    "totalMb": 16384,
+    "usedMb": 8192,
+    "availMb": 8192,
+    "pressure": null
+  },
+  "swap": {
+    "usedMb": 0,
+    "totalMb": 2048
+  },
+  "disk": [
+    {
+      "name": "root",
+      "mount": "/",
+      "totalGb": 100,
+      "freeGb": 40
+    }
+  ],
+  "net": {
+    "rxBps": 1000,
+    "txBps": 500
+  },
+  "temps": [
+    {
+      "name": "cpu",
+      "c": 55
+    }
+  ],
+  "gpu": null
+}

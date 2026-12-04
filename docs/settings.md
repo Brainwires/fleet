@@ -9,13 +9,13 @@ header's Settings button, or Settings… in the tray menu), where "Run setup aga
 wizard. Both are keyboard-navigable (every control labelled, focus moved to each step's heading),
 and follow the light and dark themes.
 
-| Wizard step             | Settings                                                                                                                                                                                                                                                 |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Sign in                 | (the token; see [GitHub token](install.md#github-token))                                                                                                                                                                                                 |
-| Owners and repos        | `owners` (organizations or users, several allowed); `repos.allow` (only these; empty: all of the owners'), `repos.deny`, `repos.pinned` (polled every round, listed first)                                                                               |
-| Protected branches      | `branches.rules`: each `{ branch, repo?, cancel, duplicateDispatch }`, `branch` being `:default` (each repo's default branch, from the API), a name or a `*` pattern; `warn` or `refuse`. `branches.otherDuplicateDispatch`: `allow` / `warn` / `refuse` |
-| Start and notifications | `startAtLogin` (opt-in), `notifications.poolUnhealthy` / `queuedLong` / `protectedFailure`                                                                                                                                                               |
-| Integrations            | `webhooks` ([docs/webhooks.md](webhooks.md)), `pools.healthVariable` ([docs/pool-health.md](pool-health.md)), and the MCP registration command for this machine                                                                                          |
+| Wizard step             | Settings                                                                                                                                                                                                                                                             |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Sign in                 | (the token; see [GitHub token](install.md#github-token))                                                                                                                                                                                                             |
+| Owners and repos        | `owners` (organizations or users, several allowed); `repos.allow` (only these; empty: all of the owners'), `repos.deny`, `repos.pinned` (polled every round, listed first)                                                                                           |
+| Protected branches      | `branches.rules`: each `{ branch, repo?, cancel, duplicateDispatch }`, `branch` being `:default` (each repo's default branch, from the API), a name or a `*` pattern; `warn` or `refuse`. `branches.otherDuplicateDispatch`: `allow` / `warn` / `refuse`             |
+| Start and notifications | `startAtLogin` (opt-in), `notifications.poolUnhealthy` / `queuedLong` / `protectedFailure` / `monitorAlerts` (Fleet Monitor's alerts; acts only with `integrations.machines` pointed at a hub)                                                                       |
+| Integrations            | `webhooks` ([docs/webhooks.md](webhooks.md)), `pools.healthVariable` ([docs/pool-health.md](pool-health.md)), the runners API, Machines (the address, and **Add a server** for a [Fleet Monitor](monitor.md) hub), and the MCP registration command for this machine |
 
 The defaults watch nobody (the wizard asks), protect each repo's default branch with `warn`, group
 pools from the runners, and leave webhooks, start at login and every integration off.
@@ -46,7 +46,9 @@ Four more sections are file-only, kept as they are by the UI:
   without a path; `tokenFile` holds the admin token (`~/` allowed) and is read per request, never
   copied. Also editable in Settings → Integrations → Runners API.
 - `integrations.machines`: a machines service ([Machines](window.md#machines-and-routing)),
-  `{ url, tokenFile }`. Inactive unless configured; picked up without a restart.
+  `{ url, tokenFile }`. Inactive unless configured; picked up without a restart. A
+  [Fleet Monitor](monitor.md) hub is one (its admin token in `tokenFile`): its alerts then show on
+  the Machines screen, and Settings → Integrations → Machines can add a server.
 
 **A machine's own config.** When there is no settings file yet and `fleet-local-config.json` (a
 complete settings document) sits beside it in the data folder, Fleet starts from it, marked set up,

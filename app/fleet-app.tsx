@@ -453,6 +453,7 @@ export function FleetApp() {
     tokenInfo: () => fleet.tokenInfo(),
     ownerRepos: (owner, kind) => fleet.ownerRepos({ owner, kind }),
     onOpen: openInBrowser,
+    joinToken: (name) => fleet.joinToken({ name }),
   };
   if (needsSetup || screen === "wizard") {
     if (!config) return <div class="loading" aria-busy="true">Loading the settings…</div>;
@@ -520,6 +521,8 @@ export function FleetApp() {
         initialTab={pools.machines ? "machines" : "routing"}
         onBack={() => setScreen("main")}
         hosts={hostStates(snap.pools.map((p) => p.start))}
+        onAlert={(c) => void act(() => fleet.alertControl(c))}
+        message={message}
       />
     );
   }

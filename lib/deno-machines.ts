@@ -29,10 +29,27 @@ export interface MachinesDeps {
   sleep(ms: number, signal: AbortSignal): Promise<void>;
 }
 
+/** A request to a Fleet Monitor hub's admin API (`/api/monitor/v1/*`, docs/contracts/monitor-api.md). */
+export interface HubRequest {
+  readonly method: "GET" | "POST" | "DELETE";
+  /** The path from the origin (`/api/monitor/v1/...`). */
+  readonly path: string;
+  readonly body?: unknown;
+  /** Who acts (`Fleet-Actor`, the hub's audit). */
+  readonly actor: string;
+}
+
+/** The hub's answer: its JSON, or why not in plain words. */
+export type HubAnswer =
+  | { readonly ok: true; readonly json: unknown }
+  | { readonly ok: false; readonly status: number; readonly message: string };
+
 /** The running stream. */
 export interface MachinesStream {
   view(): MachinesView;
   history(host: string, range: unknown): Promise<MachineSeries | { error: string }>;
+  /** A request to the hub's admin API with the integration's token (a monitor hub only). */
+  admin(req: HubRequest): Promise<HubAnswer>;
   stop(): void;
 }
 
@@ -115,9 +132,14 @@ export function startMachinesStream(d: MachinesDeps): MachinesStream {
         idle = setTimeout(() => ac.abort(), 45_000);
         const { frames, rest } = sseFrames(buf + value);
         buf = rest;
-        let changed = false;
-        for (const f of frames) changed = state.apply(f, d.now()) || changed;
-        if (changed) emit();
+        let changed = false, alerts = false;
+        for (const f of frames) {
+          const c = state.apply(f, d.now());
+          changed = c || changed;
+          // An alerts document is told at once (the OS notifications follow it), never throttled away.
+          alerts = (c && f.event === "alerts") || alerts;
+        }
+        if (changed) emit(alerts);
       }
       fail("The machines service closed the stream; reconnecting.");
     } catch (err) {
@@ -184,6 +206,55 @@ export function startMachinesStream(d: MachinesDeps): MachinesStream {
           { error: "The machines service's history wasn't understood." };
       } catch {
         return { error: "The machines service can't be reached (is it running?)." };
+      }
+    },
+    async admin(req) {
+      const i = d.integration();
+      if (!i) return { ok: false, status: 0, message: "The machines integration isn't set up." };
+      if (!req.path.startsWith("/api/monitor/v1/")) {
+        return { ok: false, status: 0, message: "Not a monitor admin path." };
+      }
+      const t = await readToken(d, i);
+      if ("error" in t) return { ok: false, status: 0, message: t.error };
+      try {
+        const res = await d.fetch(`${i.url}${req.path}`, {
+          method: req.method,
+          headers: {
+            authorization: `Bearer ${t.token}`,
+            "fleet-actor": req.actor,
+            ...(req.body === undefined ? {} : { "content-type": "application/json" }),
+          },
+          ...(req.body === undefined ? {} : { body: JSON.stringify(req.body) }),
+          signal: AbortSignal.timeout(20_000),
+          redirect: "error",
+        });
+        let json: unknown = null;
+        try {
+          json = await res.json();
+        } catch {
+          json = null;
+        }
+        if (res.ok) return { ok: true, json };
+        const said = (json as { message?: unknown } | null)?.message;
+        const words = typeof said === "string"
+          // deno-lint-ignore no-control-regex
+          ? said.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200)
+          : "";
+        return {
+          ok: false,
+          status: res.status,
+          message: res.status === 404 && !words
+            ? "The machines service isn't a Fleet Monitor hub."
+            : words
+            ? `${failure(res.status)} ${words}`
+            : failure(res.status),
+        };
+      } catch {
+        return {
+          ok: false,
+          status: 0,
+          message: "The machines service can't be reached (is it running?).",
+        };
       }
     },
     stop: () => stop.abort(),
