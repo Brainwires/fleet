@@ -901,12 +901,15 @@ export class CiTools {
       this.ownership(),
     ]);
     if (run.status === "completed") throw new Refusal(`run ${runId} already completed`);
-    if (isProtectedRun(repo, run, await this.repoDefault(repo, signal), s)) {
-      throw new Refusal(
-        `run ${runId} is on protected branch ${run.head_branch}: never cancelled here`,
-      );
-    }
     const own = owners.get(runId) ?? null;
+    if (isProtectedRun(repo, run, await this.repoDefault(repo, signal), s)) {
+      const why = await this.#supersededDispatch(repo, run, own, owner, supersededBy, signal);
+      if (why !== null) {
+        throw new Refusal(
+          `run ${runId} is on protected branch ${run.head_branch}: never cancelled here${why}`,
+        );
+      }
+    }
     if (own && own.owner !== owner && supersededBy === null) {
       throw new Refusal(
         `run ${runId} belongs to ${own.owner} (${own.purpose}): pass superseded_by with the run ` +
@@ -915,6 +918,51 @@ export class CiTools {
     }
     if (supersededBy !== null) await this.#checkSuperseding(repo, runId, supersededBy, signal);
     return { run, own };
+  }
+
+  /**
+   * The one exception to "never on a protected branch": the caller's own workflow_dispatch run on
+   * a commit that is no longer the branch's tip, with `superseded_by` naming a newer run of the
+   * same workflow on the same branch at another commit. A dispatch's concurrency group otherwise
+   * holds the newer run until the stale one finishes. null when the exception holds, else why not
+   * (appended to the refusal).
+   */
+  async #supersededDispatch(
+    repo: string,
+    run: GhRun,
+    own: { owner: string } | null,
+    owner: string,
+    by: number | null,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    if (run.event !== "workflow_dispatch") return "";
+    if (own?.owner !== owner) return " (only its own dispatcher may cancel a superseded dispatch)";
+    if (by === null) {
+      return " (a superseded dispatch of yours: pass superseded_by with the newer run)";
+    }
+    let newer: GhRun;
+    try {
+      newer = await this.run(repo, by, signal);
+    } catch (err) {
+      if (err instanceof GitHubError && err.kind === "not-found") {
+        return ` (superseded_by ${by} is not a run of ${repo})`;
+      }
+      throw err;
+    }
+    if (
+      newer.id === run.id || newer.workflow_id !== run.workflow_id ||
+      newer.head_branch !== run.head_branch || newer.head_sha === run.head_sha ||
+      !(Date.parse(newer.created_at) > Date.parse(run.created_at))
+    ) {
+      return ` (superseded_by ${by} isn't a newer run of the same workflow on this branch at another commit)`;
+    }
+    // The ref's path keeps a branch's slashes (train/4.24.1) as they are.
+    const ref = await this.deps.github.get<{ object?: { sha?: string } }>(
+      `/repos/${repo}/git/ref/heads/${run.head_branch ?? ""}`,
+      signal,
+    );
+    if (ref.object?.sha === run.head_sha) return " (it is on the branch's tip)";
+    return null;
   }
 
   async #checkSuperseding(repo: string, runId: number, by: number, signal?: AbortSignal) {

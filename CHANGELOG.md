@@ -8,6 +8,13 @@ All notable changes to Fleet are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- **ci_cancel: a superseded dispatch on a protected branch.** Your own `workflow_dispatch` run on a
+  commit that is no longer the branch's tip can be cancelled when `superseded_by` names a newer run
+  of the same workflow on that branch, so a dispatch's concurrency group no longer holds the new
+  gate until the stale one finishes. Push runs and runs on the tip are still never cancelled.
+
 ## [0.2.0] - 2026-12-04
 
 ### Added

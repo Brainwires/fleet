@@ -47,7 +47,10 @@ guards:
 - **Protected runs.** A run on the repo's default branch or a branch Fleet's `branches.rules`
   protect (never a fork's or a PR's) is never cancelled, and its passing jobs are never re-run:
   `reroute` is skipped there (re-running the picker would re-run them) and a passing job id is
-  refused.
+  refused. One exception for the cancel: your own `workflow_dispatch` run on a commit that is no
+  longer the branch's tip, when `superseded_by` names a newer run of the same workflow on the same
+  branch at another commit (a dispatch's concurrency group otherwise holds the newer run until the
+  stale one finishes). Push runs and runs on the tip are never cancelled.
 - **Ownership.** `ci_cancel` refuses a run another agent dispatched (the ledger says who) unless
   `superseded_by` names the run that replaces it. `owner` is required on every mutation and watch.
 - **The flake-hunt gate.** A full test gate named with `--full-gate <owner/name>:<workflow file>`

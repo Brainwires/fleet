@@ -71,7 +71,9 @@ hold at most once a minute.
   completed is answered with that run instead of queuing a new one.
 - **Protected runs.** A run on the repo's default branch or on a branch Fleet's protected-branch
   rules cover is never cancelled, and its passing jobs are never re-run: `reroute` is skipped there
-  and a passing job id is refused.
+  and a passing job id is refused. The cancel's one exception: the caller's own `workflow_dispatch`
+  run on a commit that is no longer the branch's tip, with `superseded_by` naming a newer run of the
+  same workflow on the same branch at another commit.
 - **Ownership.** `ci_cancel` refuses a run another agent dispatched (the ledger says who) unless
   `superseded_by` names the run of the same repo that replaces it.
 - **The runner allowlist** (optional, `--allowlist`). A ref that is not the default branch, a tag or

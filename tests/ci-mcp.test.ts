@@ -526,6 +526,80 @@ Deno.test("ci_cancel: never a protected run", async () => {
   assertEquals(e.gh.posts.length, 0);
 });
 
+// A stale dispatch on a protected branch: run 610 on OLD, the branch's tip at SHA, newer run 611.
+const OLD = "0".repeat(40);
+function staleDispatchEnv(
+  over: { stale?: Partial<GhRun>; newer?: Partial<GhRun>; tip?: string } = {},
+) {
+  return env({
+    [`/repos/${REPO}/actions/runs/610`]: ghRun(610, {
+      head_branch: "main",
+      head_sha: OLD,
+      workflow_id: 7,
+      status: "queued",
+      created_at: ISO(NOW - 30 * 60_000),
+      ...over.stale,
+    }),
+    [`/repos/${REPO}/actions/runs/611`]: ghRun(611, {
+      head_branch: "main",
+      workflow_id: 7,
+      status: "pending",
+      ...over.newer,
+    }),
+    [`/repos/${REPO}/git/ref/heads/main`]: {
+      ref: "refs/heads/main",
+      object: { sha: over.tip ?? SHA },
+    },
+  });
+}
+const mine = (e: { tools: CiTools }) =>
+  e.tools.audit({
+    op: "dispatch",
+    ok: true,
+    owner: "agent-7",
+    purpose: "gate",
+    repo: REPO,
+    run_id: 610,
+  });
+const cancelStale = (e: { tools: CiTools }, over: Record<string, unknown> = {}) =>
+  T(e).cancel({
+    run_id: 610,
+    repo: REPO,
+    owner: "agent-7",
+    reason: "superseded",
+    superseded_by: 611,
+    ...over,
+  });
+
+Deno.test("ci_cancel: your own superseded dispatch on a protected branch", async () => {
+  const e = staleDispatchEnv();
+  await mine(e);
+  const r = await cancelStale(e);
+  assertEquals(r.ok, true, String(r.refused));
+  assertEquals(e.gh.posts.map((p) => p.path), [`/repos/${REPO}/actions/runs/610/cancel`]);
+});
+
+Deno.test("ci_cancel: a protected run stays refused outside the superseded-dispatch exception", async () => {
+  const cases: [string, ReturnType<typeof staleDispatchEnv>, boolean, Record<string, unknown>][] = [
+    ["a push run", staleDispatchEnv({ stale: { event: "push" } }), true, {}],
+    ["another agent's", staleDispatchEnv(), false, {}],
+    ["no superseded_by", staleDispatchEnv(), true, { superseded_by: undefined }],
+    ["unknown newer", staleDispatchEnv(), true, { superseded_by: 9999 }],
+    ["another workflow", staleDispatchEnv({ newer: { workflow_id: 8 } }), true, {}],
+    ["another branch", staleDispatchEnv({ newer: { head_branch: "fix/thing" } }), true, {}],
+    ["same commit", staleDispatchEnv({ newer: { head_sha: OLD } }), true, {}],
+    ["older newer", staleDispatchEnv({ newer: { created_at: ISO(NOW - 60 * 60_000) } }), true, {}],
+    ["on the tip", staleDispatchEnv({ tip: OLD }), true, {}],
+  ];
+  for (const [name, e, own, over] of cases) {
+    if (own) await mine(e);
+    const r = await cancelStale(e, over);
+    assertEquals(r.ok, false, name);
+    assertStringIncludes(String(r.refused), "protected", name);
+    assertEquals(e.gh.posts.length, 0, name);
+  }
+});
+
 Deno.test("ci_cancel: another agent's run only with superseded_by; the reason is logged", async () => {
   const e = cancelEnv("fix/thing");
   await e.tools.audit({
