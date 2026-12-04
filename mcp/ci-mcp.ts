@@ -11,8 +11,9 @@
 //
 // Nothing blocks: every tool answers within 60 s, except ci_wait (at most 300 s, then
 // `still_running`). ci_watch returns a watch id at once; its outcome (the first failure, or
-// completion) arrives as an MCP `notifications/message` (logger `ci`) and as a Fleet event
-// (`ci-notices.jsonl`), which fleet-stream delivers to the owner's monitor.
+// completion) is recorded as a Fleet event (`ci-notices.jsonl`, which Fleet logs; fleet_events and
+// fleet-stream carry it), and the Fleet plugin's hooks add it to the Claude Code session that used
+// the owner. Other MCP clients also get an MCP `notifications/message` (logger `ci`).
 //
 //   deno run --no-config --no-prompt --allow-read=<data dir>[,<runners dir>,<allowlist>,<tunables>],<gh> \
 //     --allow-write=<the four ledger files> --allow-net=api.github.com,<log hosts> --allow-run=<gh> \
@@ -136,9 +137,10 @@ export const TOOLS = [
     description:
       "Subscribe to runs WITHOUT blocking: returns a watch id at once. When `until` is reached " +
       "(`any_failure`, the default: the first failed job of any run, or all completed; " +
-      "`completed`: all completed) the outcome is delivered as an MCP notification " +
-      "(notifications/message, logger `ci`) and as a Fleet event addressed to `owner` (text " +
-      "`ci[<owner>] watch <id>: …`, kind `action`, on the event stream / fleet_events). Watches " +
+      "`completed`: all completed) the outcome is recorded as a Fleet event addressed to `owner` " +
+      "(text `ci[<owner>] watch <id>: …`, kind `action`; fleet_events, the event stream). In " +
+      "Claude Code with the Fleet plugin it is added to the session's context at its next tool " +
+      "call or when it stops; other MCP clients get notifications/message (logger `ci`). Watches " +
       `live in this server process, at most ${MAX_WATCHES}, for expires_in_s (default 6 h, ≤ 24 h). ` +
       "Use ci_wait with the watch id for a bounded check. USE IT right after ci_dispatch / " +
       "ci_rerun (their answer's `next` says how). Never write a watch loop, a sleep loop or " +
@@ -437,9 +439,10 @@ export function createCiMcp(tools: CiTools, options: CiServerOptions = {}) {
       run_ids: ids,
       until,
       expires_at: new Date(w.expiresAt).toISOString(),
-      delivery: "notifications/message (logger ci) + a Fleet event `ci[" + owner + "] watch " +
-        w.id +
-        ": …` (fleet-stream / fleet_events)",
+      delivery: "a Fleet event `ci[" + owner + "] watch " + w.id + ": …` (fleet_events, " +
+        "fleet-stream); in Claude Code with the Fleet plugin, added to this session's context at " +
+        "the next tool call or at Stop; other MCP clients: notifications/message (logger ci). " +
+        "For a bounded check, ci_wait with this watch_id.",
     };
   }
 
@@ -478,7 +481,7 @@ export function createCiMcp(tools: CiTools, options: CiServerOptions = {}) {
           triggered: "still_running",
           waited_s: Math.round((t - start) / 1000),
           runs: last,
-          hint: "Still running: do other work and check again, or ci_watch for a notification.",
+          hint: "Still running: do other work and check again, or ci_watch to be told the outcome.",
         };
       }
       if (t - lastProgress >= 25_000) {
@@ -559,8 +562,10 @@ export function createCiMcp(tools: CiTools, options: CiServerOptions = {}) {
           instructions:
             "The one way to touch GitHub Actions: ci_dispatch / ci_rerun / ci_cancel are guarded " +
             "and audited (always pass your agent id as `owner`), ci_status / ci_logs / ci_capacity " +
-            "read, ci_watch subscribes without blocking (the outcome arrives as a notification and " +
-            "a Fleet event), ci_wait waits at most 300 s. Never write watch loops or block on CI. " +
+            "read, ci_watch subscribes without blocking (the outcome is recorded as a Fleet event, " +
+            "fleet_events; with the Fleet plugin in Claude Code it reaches the session at its next " +
+            "tool call or at Stop; other clients get notifications/message), ci_wait waits at most " +
+            "300 s. Never write watch loops or block on CI. " +
             UNTRUSTED_NOTE,
         });
       }

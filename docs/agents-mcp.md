@@ -142,4 +142,7 @@ heartbeat rewrite of the snapshot is not a change). After `logging/setLevel`, ev
 clients surface these varies**: the MCP Inspector shows both; Claude Code reads the resources
 (`@fleet:fleet://events`) but, as of this writing, doesn't hand resource-update or log notifications
 to the model. For an agent the guaranteed realtime path is the [event stream](stream.md) through
-`fleet-stream` under a Monitor.
+`fleet-stream` under a Monitor. The `ci` server's `ci_watch` outcomes are the exception: they are
+Fleet events too, and the Fleet plugin's hooks add them to the Claude Code session that used the
+watch's `owner`, at its next tool call or at Stop
+([ci_watch outcomes](claude-plugin.md#ci_watch-outcomes)).

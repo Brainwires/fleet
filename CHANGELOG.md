@@ -24,6 +24,13 @@ All notable changes to Fleet are documented here. The format is based on
 
 ### Fixed
 
+- **ci_watch outcomes reach the session.** Claude Code doesn't show MCP log notifications to the
+  model, so a fired watch went unseen. The plugin's hooks now record the `owner` of a session's
+  `ci_watch` / `ci_dispatch` / `ci_rerun` calls and hand that session its owners' outcomes from
+  Fleet's event journal, once each: in the context at the next tool call or SessionStart, and as a
+  one-time Stop block. `nudge.watch: false` in `claude-plugin.json` turns it off. The `ci_watch`
+  description, the `ci` server's instructions and the watch's `delivery` field now say how the
+  outcome arrives.
 - The `fleet` and `ci` MCP servers report the release's version in `initialize`; the release script
   now sets it.
 
