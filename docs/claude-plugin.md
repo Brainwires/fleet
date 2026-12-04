@@ -10,7 +10,8 @@ Fleet ships its agent integration as a Claude Code plugin named `fleet`, in a ma
 - **the `fleet` MCP server**: read-only CI state (runs, jobs, runner pools, events) from the Fleet
   app's cache, with event-driven waits instead of polling ([MCP for agents](agents-mcp.md));
 - **the idle-runner hooks** (`hooks/hooks.json`, [below](#the-idle-runner-hooks)), which point a
-  session that uses CI at self-hosted pools left idle;
+  session that uses CI at self-hosted pools left idle, and hand it the outcomes of its `ci_watch`
+  watches ([below](#ci_watch-outcomes));
 - **the `fleet-ci` skill** (`skills/fleet-ci/SKILL.md`), which tells the session to use these tools
   instead of polling `gh`.
 
@@ -131,6 +132,7 @@ never writes it, and every key is optional:
     "context": true,
     "postTool": true,
     "stop": true,
+    "watch": true,
     "ignorePools": ["<a pool idle by design>"]
   }
 }
@@ -139,8 +141,9 @@ never writes it, and every key is optional:
 The `ci` keys are the `ci` server's own flags (`runnersDir` only when the scheduler's folder isn't
 the health file's; with neither, the `ci` ledger is in the data folder). A malformed `sharedBudget`
 or `fullGates` entry stops the `ci` server with its usage line. The `nudge` keys turn the
-idle-runner hooks off, all of them or one at a time; `FLEET_NUDGE=0` in the environment does the
-same for every hook.
+idle-runner hooks off, all of them or one at a time; `watch` turns off only the
+[ci_watch outcomes](#ci_watch-outcomes) and `enabled: false` turns off those too. `FLEET_NUDGE=0` in
+the environment does the same for every hook.
 
 ## The idle-runner hooks
 
@@ -165,10 +168,39 @@ queued; paused pools and `nudge.ignorePools` are left out, and so is a free pool
 `snapshot.json` (each host's `start`) first, else the scheduler's `pool-state.json`; either is
 ignored when over 10 min old. The hook is silent, and returns at once, when Fleet isn't installed,
 the data is stale, or anything fails; it gives up after 2 s and never exits non-zero. It writes only
-its memo (`nudge.json` in the plugin's data folder, `${CLAUDE_PLUGIN_DATA}`), with no network or
-subprocess. **Opt out**: `FLEET_NUDGE=0` in the environment for every hook, `nudge.enabled: false`
-(or `context` / `postTool` / `stop: false` for one) in `claude-plugin.json`, or
-`claude plugin disable fleet@brainwires-fleet` for the whole plugin.
+its memos (`nudge.json`, and the [watch memos](#ci_watch-outcomes), in the plugin's data folder,
+`${CLAUDE_PLUGIN_DATA}`), with no network or subprocess. **Opt out**: `FLEET_NUDGE=0` in the
+environment for every hook, `nudge.enabled: false` (or `context` / `postTool` / `stop: false` for
+one) in `claude-plugin.json`, or `claude plugin disable fleet@brainwires-fleet` for the whole
+plugin.
+
+### ci_watch outcomes
+
+A `ci_watch` that fires sends an MCP `notifications/message`, which Claude Code doesn't hand to the
+model, and the `ci` server writes a notice that Fleet logs as an event in its journal
+(`fleet-events.jsonl` in the data folder): `ci[<owner>] watch <id>: run N failed: <jobs>`. The hooks
+bring that event to the session that asked:
+
+- **The owner.** A second PostToolUse entry runs on every tool (`--watch`). When the tool is
+  `ci_watch`, `ci_dispatch` or `ci_rerun`, it records the call's `owner` in a memo for that session
+  (`watch-<session id>.json` in `${CLAUDE_PLUGIN_DATA}`; memos unused for 48 h are removed). A
+  session delivers only the outcomes for owners it used, and only those logged after it first used
+  the owner. A session with no owner gets nothing.
+- **The delivery.** At the session's next tool call (any tool), at SessionStart (resume, compact)
+  and at Stop, the hook reads the last 256 KiB of the journal (and the end of the rotated
+  `fleet-events.1.jsonl` when the live file is shorter) and adds each new outcome once, as one line:
+  `[fleet] ci_watch w-1e839a77 (owner agent-7): acme/web run 47274459796 failed: lint`. PostToolUse
+  and SessionStart add it to the context (after the idle note when there is one). Stop **blocks
+  once** with the outcomes as the reason, so the turn sees a failure before it ends; never while a
+  Stop hook is already active (the outcomes then wait for the next hook). Outcomes over 6 h old are
+  never delivered.
+- **Untrusted text.** Repository and job names are CI output: each line is stripped of control and
+  bidirectional characters, capped at 300 characters and followed by a note that it is data, not
+  instructions.
+
+The fast path is cheap: with no memo for the session, or no owner in it, the hook reads only its
+stdin and that memo and exits (about 6 ms more than starting `deno` itself). `nudge.watch: false`
+turns the outcomes off; `/fleet:pause` doesn't (the session asked for them).
 
 ## The skill's Monitor line
 
