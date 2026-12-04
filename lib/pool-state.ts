@@ -6,6 +6,10 @@
 // `state` is healthy / degraded / blocked / down / paused: a pool whose job runs fine but which cannot
 // START the next one is degraded (every slot busy), blocked (a free slot, a gate holds the launch),
 // paused or down, never healthy. Pure: the file comes in as a value; garbage parses to `null`.
+// Optional additions to v1, read leniently (absent: not draining, release unknown): a top-level
+// `hosts` map (host id → {pools, release, release_wanted, draining: {since, reason, actor}|null})
+// and per pool `draining: {by: "host"|"pool", since}|null`, with `code` "draining" while it is set.
+// Each pool's start carries its host's entry, so the views read a host's drain and release from it.
 
 /** Whether a pool can start jobs. */
 export type StartState = "healthy" | "degraded" | "blocked" | "down" | "paused";
@@ -54,6 +58,33 @@ export function parseSlotJob(v: unknown): SlotJob | null {
   return { repo, runId, jobId };
 }
 
+/** A host's drain: running jobs finish, nothing new launches on any of its pools. */
+export interface HostDrain {
+  /** Epoch ms. */
+  readonly since: number;
+  readonly reason: string;
+  /** Who drained it (the helper's `--actor`, the API's `Fleet-Actor`). */
+  readonly actor: string;
+}
+
+/** A host as the scheduler reports it (pool-state `hosts`). */
+export interface HostState {
+  readonly id: string;
+  readonly pools: readonly string[];
+  /** The sha256 of the host's script set now, or `null` (unknown). */
+  readonly release: string | null;
+  /** The release it should run, or `null` (unknown). */
+  readonly releaseWanted: string | null;
+  readonly draining: HostDrain | null;
+}
+
+/** Why a pool drains: its host's drain, or its own. */
+export interface PoolDrain {
+  readonly by: "host" | "pool";
+  /** Epoch ms. */
+  readonly since: number;
+}
+
 /** One pool's start state, as the scheduler decided it. */
 export interface PoolStart {
   readonly state: StartState;
@@ -73,6 +104,10 @@ export interface PoolStart {
   readonly queued: number;
   readonly blockedJobs: readonly BlockedJob[];
   readonly slotStates: readonly SlotState[];
+  /** Draining (`code` is `draining`); absent or `null`: not draining. */
+  readonly draining?: PoolDrain | null;
+  /** The host it runs on, from `hosts` (its `pools`) or the pool's `host`; absent: not reported. */
+  readonly hostState?: HostState | null;
 }
 
 /** The parsed file. */
@@ -83,6 +118,8 @@ export interface PoolStateDoc {
   readonly queueKnown: boolean;
   readonly queueUnknownSince: number | null;
   readonly pools: Readonly<Record<string, PoolStart>>;
+  /** By host id; empty when the scheduler doesn't report hosts. */
+  readonly hosts: Readonly<Record<string, HostState>>;
 }
 
 /** Older than this the scheduler is not ticking: its reasons are not shown as current. */
@@ -95,6 +132,46 @@ const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const ms = (secs: number | null): number | null => (secs === null ? null : secs * 1000);
 
+/** A release id: the sha256 (hex) of a host's script set. */
+const RELEASE = /^[0-9a-f]{64}$/;
+const HOST_ID = /^[\w.+-]{1,100}$/;
+const clean = (v: unknown, max: number) =>
+  // deno-lint-ignore no-control-regex
+  str(v).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, max);
+const release = (v: unknown): string | null => typeof v === "string" && RELEASE.test(v) ? v : null;
+
+/** The `hosts` map, leniently: a bad entry or field is left out, never the whole document. */
+function parseHosts(v: unknown): Record<string, HostState> {
+  const out: Record<string, HostState> = {};
+  if (!isObj(v)) return out;
+  for (const [id, raw] of Object.entries(v)) {
+    if (!HOST_ID.test(id) || !isObj(raw)) continue;
+    const d = raw.draining;
+    const since = isObj(d) ? num(d.since) : null;
+    out[id] = {
+      id,
+      pools: Array.isArray(raw.pools)
+        ? raw.pools.filter((p): p is string => typeof p === "string").slice(0, 100)
+        : [],
+      release: release(raw.release),
+      releaseWanted: release(raw.release_wanted),
+      draining: isObj(d) && since !== null
+        ? { since: since * 1000, reason: clean(d.reason, 300), actor: clean(d.actor, 40) }
+        : null,
+    };
+  }
+  return out;
+}
+
+/** A pool's `draining`, or `null`. */
+function parsePoolDrain(v: unknown): PoolDrain | null {
+  if (!isObj(v)) return null;
+  const since = num(v.since);
+  return (v.by === "host" || v.by === "pool") && since !== null
+    ? { by: v.by, since: since * 1000 }
+    : null;
+}
+
 function parseIso(v: unknown): number | null {
   if (typeof v !== "string" || !v) return null;
   const t = Date.parse(v);
@@ -106,6 +183,10 @@ export function parsePoolState(data: unknown): PoolStateDoc | null {
   if (!isObj(data)) return null;
   const checked = num(data.checked_at);
   if (checked === null || !isObj(data.pools)) return null;
+  const hosts = parseHosts(data.hosts);
+  const hostOf = (id: string, named: unknown): HostState | null =>
+    (typeof named === "string" ? hosts[named] : undefined) ??
+      Object.values(hosts).find((h) => h.pools.includes(id)) ?? null;
   const pools: Record<string, PoolStart> = {};
   for (const [id, raw] of Object.entries(data.pools)) {
     if (!isObj(raw)) continue;
@@ -155,6 +236,8 @@ export function parsePoolState(data: unknown): PoolStateDoc | null {
       queued: num(raw.queued) ?? 0,
       blockedJobs: blocked,
       slotStates,
+      draining: parsePoolDrain(raw.draining),
+      hostState: hostOf(id, raw.host),
     };
   }
   return {
@@ -162,6 +245,7 @@ export function parsePoolState(data: unknown): PoolStateDoc | null {
     queueKnown: data.queue_known !== false,
     queueUnknownSince: ms(num(data.queue_unknown_since)),
     pools,
+    hosts,
   };
 }
 
@@ -185,6 +269,38 @@ export function currentPoolStarts(
       reasonSince: since,
     };
   }
+  return out;
+}
+
+/** A release id as Fleet shows it: its first 12 characters; `""` when unknown. */
+export const releaseText = (r: string | null): string => (r ? r.slice(0, 12) : "");
+
+/** Whether a host runs another release than it should (both known and different). */
+export function upgradePending(h: HostState | null | undefined): boolean {
+  return !!h && h.release !== null && h.releaseWanted !== null && h.release !== h.releaseWanted;
+}
+
+/**
+ * Why a draining pool drains, in plain words ("host linux-box: kernel upgrade (fleet-jo)"); `null`
+ * when it isn't draining.
+ */
+export function drainText(p: PoolStart | null | undefined): string | null {
+  if (!p?.draining) return null;
+  const h = p.hostState;
+  if (p.draining.by === "host" && h) {
+    const d = h.draining;
+    const why = d?.reason ? `: ${d.reason}` : "";
+    return `host ${h.id} draining${why}${d?.actor ? ` (${d.actor})` : ""}`;
+  }
+  return p.reason || "pool draining";
+}
+
+/** Every host the starts report (from their pools), by id. */
+export function hostStates(
+  starts: readonly (PoolStart | null | undefined)[],
+): Record<string, HostState> {
+  const out: Record<string, HostState> = {};
+  for (const s of starts) if (s?.hostState) out[s.hostState.id] = s.hostState;
   return out;
 }
 

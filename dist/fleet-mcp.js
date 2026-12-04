@@ -189,7 +189,8 @@ var DEFAULT_SETTINGS = Object.freeze({
   notifications: {
     poolUnhealthy: true,
     queuedLong: true,
-    protectedFailure: true
+    protectedFailure: true,
+    monitorAlerts: true
   },
   startAtLogin: false,
   webhooks: {
@@ -281,6 +282,16 @@ function poolStatus(h, start) {
     state: "unhealthy",
     reason: h.reason
   };
+  if (h.degraded && st?.state !== "down") {
+    const why = [
+      st?.state === "blocked" ? st.reason : "",
+      h.reason
+    ].filter(Boolean);
+    return {
+      state: "blocked",
+      reason: why.join("; ")
+    };
+  }
   switch (st?.state) {
     case "down":
       return {
@@ -390,6 +401,39 @@ var num = (v) => typeof v === "number" && Number.isFinite(v) ? v : null;
 var str = (v) => typeof v === "string" ? v : "";
 var isObj = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var ms = (secs) => secs === null ? null : secs * 1e3;
+var RELEASE = /^[0-9a-f]{64}$/;
+var HOST_ID = /^[\w.+-]{1,100}$/;
+var clean = (v, max) => str(v).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, max);
+var release = (v) => typeof v === "string" && RELEASE.test(v) ? v : null;
+function parseHosts(v) {
+  const out = {};
+  if (!isObj(v)) return out;
+  for (const [id, raw] of Object.entries(v)) {
+    if (!HOST_ID.test(id) || !isObj(raw)) continue;
+    const d = raw.draining;
+    const since = isObj(d) ? num(d.since) : null;
+    out[id] = {
+      id,
+      pools: Array.isArray(raw.pools) ? raw.pools.filter((p) => typeof p === "string").slice(0, 100) : [],
+      release: release(raw.release),
+      releaseWanted: release(raw.release_wanted),
+      draining: isObj(d) && since !== null ? {
+        since: since * 1e3,
+        reason: clean(d.reason, 300),
+        actor: clean(d.actor, 40)
+      } : null
+    };
+  }
+  return out;
+}
+function parsePoolDrain(v) {
+  if (!isObj(v)) return null;
+  const since = num(v.since);
+  return (v.by === "host" || v.by === "pool") && since !== null ? {
+    by: v.by,
+    since: since * 1e3
+  } : null;
+}
 function parseIso(v) {
   if (typeof v !== "string" || !v) return null;
   const t = Date.parse(v);
@@ -399,6 +443,8 @@ function parsePoolState(data) {
   if (!isObj(data)) return null;
   const checked = num(data.checked_at);
   if (checked === null || !isObj(data.pools)) return null;
+  const hosts = parseHosts(data.hosts);
+  const hostOf = (id, named) => (typeof named === "string" ? hosts[named] : void 0) ?? Object.values(hosts).find((h) => h.pools.includes(id)) ?? null;
   const pools = {};
   for (const [id, raw] of Object.entries(data.pools)) {
     if (!isObj(raw)) continue;
@@ -449,14 +495,17 @@ function parsePoolState(data) {
       free: num(raw.free),
       queued: num(raw.queued) ?? 0,
       blockedJobs: blocked,
-      slotStates
+      slotStates,
+      draining: parsePoolDrain(raw.draining),
+      hostState: hostOf(id, raw.host)
     };
   }
   return {
     checkedAt: checked * 1e3,
     queueKnown: data.queue_known !== false,
     queueUnknownSince: ms(num(data.queue_unknown_since)),
-    pools
+    pools,
+    hosts
   };
 }
 function currentPoolStarts(doc, now) {
@@ -1762,6 +1811,59 @@ function machinesResult(raw, now, args) {
     machines
   };
 }
+function hostGlob(pattern, host) {
+  const body = pattern.split("").map((c) => c === "*" ? ".*" : c === "?" ? "." : c.replace(/[.+^${}()|[\]\\]/g, "\\$&")).join("");
+  return new RegExp(`^${body}$`).test(host);
+}
+function alertsResult(raw, now, args) {
+  const doc = typeof raw === "object" && raw !== null ? raw : null;
+  const written = typeof doc?.written_at === "number" ? doc.written_at * 1e3 : null;
+  const state = optString(args, "state") ?? "firing";
+  if (state !== "firing" && state !== "resolved" && state !== "all") {
+    throw new ArgError(`state must be "firing", "resolved" or "all"`);
+  }
+  const host = optString(args, "host");
+  if (host !== void 0 && !/^[\w.+*?-]{1,100}$/.test(host)) {
+    throw new ArgError("host must be an agent id or a glob (letters, digits, . _ + - * ?)");
+  }
+  const limit = optInt(args, "limit", 1, 200) ?? 50;
+  if (!doc || !Array.isArray(doc.machines)) {
+    return {
+      as_of: null,
+      stale: true,
+      warning: "Fleet has written no machines file: the machines integration is not set up, or Fleet is not running.",
+      monitor: false,
+      firing: 0,
+      alerts: []
+    };
+  }
+  const age = written === null ? null : Math.max(0, now - written);
+  const connected = doc.connected === true;
+  const stale = age === null || age > MACHINES_STALE_MS || !connected;
+  const asOf = written === null ? null : new Date(written).toISOString();
+  if (!Array.isArray(doc.alerts)) {
+    return {
+      as_of: asOf,
+      stale,
+      warning: "The machines service has sent no alerts: it isn't a Fleet Monitor hub, or Fleet hasn't heard from it yet.",
+      monitor: false,
+      firing: 0,
+      alerts: []
+    };
+  }
+  const all = doc.alerts.filter((a) => typeof a === "object" && a !== null);
+  const picked = all.filter((a) => state === "all" || a.state === state).filter((a) => host === void 0 || typeof a.host === "string" && hostGlob(host, a.host));
+  return {
+    as_of: asOf,
+    age_seconds: age === null ? null : Math.round(age / 1e3),
+    stale,
+    warning: stale ? !connected ? `Fleet is not connected to the hub${typeof doc.error === "string" ? ` (${doc.error})` : ""}: these are the last alerts it sent.` : "The machines file is old: Fleet may not be running." : null,
+    monitor: true,
+    firing: all.filter((a) => a.state === "firing").length,
+    matched: picked.length,
+    alerts: picked.slice(0, limit)
+  };
+}
 
 // mcp/idle.ts
 var DEFAULT_IDLE_FOR_S = 120;
@@ -2945,7 +3047,7 @@ function runnerLogArgs(a) {
 }
 
 // mcp/fleet-mcp.ts
-var SERVER_VERSION = "0.1.0";
+var SERVER_VERSION = "0.2.0";
 var WAIT_POLL_MS = 2e3;
 var WATCH_SAFETY_MS = 15e3;
 var PROGRESS_MS = 25e3;
@@ -3559,6 +3661,35 @@ var TOOLS = [
         detail: {
           type: "boolean",
           default: true
+        }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: "fleet_alerts",
+    description: "Fleet Monitor's alerts (the machines integration pointed at a fleet-hub), as the Machines screen shows them: per alert its rule, host, key (host, or host/volume for a disk), state, severity, metric and latest value, message, when it started / resolved, who acknowledged it, flapping, silenced, and the channels its notification failed to reach. `state` firing (default), resolved (the last 24 h) or all; `host` an agent id or a * / ? glob; `limit` (default 50). Firing first, the most severe first. USE IT to answer \"is anything wrong with the servers\". Read-only: acknowledging and silencing are the app's (or the hub's admin API). `monitor: false` when the service sends no alerts. " + UNTRUSTED_NOTE,
+    inputSchema: {
+      type: "object",
+      properties: {
+        state: {
+          type: "string",
+          enum: [
+            "firing",
+            "resolved",
+            "all"
+          ],
+          default: "firing"
+        },
+        host: {
+          type: "string",
+          description: "An agent id or a glob (`web-*`)."
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 200,
+          default: 50
         }
       },
       additionalProperties: false
@@ -4316,6 +4447,8 @@ function createFleetMcp(files, options = {}) {
         return poolHistoryResult(await files.history(), await files.snapshot(), now(), historyArgs(args));
       case "fleet_machines":
         return machinesResult(await files.machines(), now(), args);
+      case "fleet_alerts":
+        return alertsResult(await files.machines(), now(), args);
       case "fleet_runner_log": {
         const a = runnerLogArgs(args);
         if (!files.paths.logsDir) {

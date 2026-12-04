@@ -19,6 +19,7 @@ type LocalPool = {
   label?: unknown;
   slots?: unknown;
   runner_prefix?: unknown;
+  degraded?: unknown;
 } | null;
 
 const text = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
@@ -66,7 +67,8 @@ export function mergeLocalHealth(
     const prev = base?.hosts?.[id];
     hosts[id] = {
       ok: p.healthy,
-      reason: p.healthy ? "" : text(p.reason) ?? "",
+      reason: p.healthy && p.degraded !== true ? "" : text(p.reason) ?? "",
+      degraded: p.healthy && p.degraded === true,
       since: typeof p.since_epoch === "number" ? p.since_epoch * 1000 : prev?.since ?? null,
       slots: typeof p.slots === "number" ? p.slots : prev?.slots ?? known.get(id)?.slots ?? null,
       busy: prev?.busy ?? null,
@@ -89,11 +91,12 @@ export function mergeLocalHealth(
     const since = hs.filter((h) => h.ok === ok).flatMap((h) => (h.since === null ? [] : [h.since]));
     pools[label] = {
       ok,
-      reason: ok ? "" : hs.map((h) => h.reason).filter(Boolean).join("; "),
+      reason: hs.filter((h) => !ok || h.degraded).map((h) => h.reason).filter(Boolean).join("; "),
       since: since.length ? Math.min(...since) : prev?.since ?? null,
       slots: prev?.slots ?? hs.reduce((n, h) => n + (h.slots ?? 0), 0),
       busy: prev?.busy ?? null,
       paused: hs.every((h) => h.paused),
+      degraded: ok && hs.some((h) => h.degraded),
     };
   }
   const doc: PoolHealthDoc = {

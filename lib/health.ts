@@ -15,6 +15,11 @@ export interface PoolHealth {
   readonly slots: number | null;
   readonly busy: number | null;
   readonly paused: boolean;
+  /**
+   * Healthy, but jobs wait behind a gate past their spill threshold (a VM limit with a free slot):
+   * the watchdog's `degraded`, with `reason` saying why. Absent in older documents: false.
+   */
+  readonly degraded?: boolean;
 }
 
 /** One pool (host) as published, unmerged: the `hosts` map, or the watchdog's local health file. */
@@ -94,6 +99,7 @@ export function parsePoolHealth(raw: string | null, now: number): HealthState {
         slots: num(p.slots),
         busy: num(p.busy),
         paused: p.paused === true,
+        degraded: p.degraded === true,
       };
     }
   }
@@ -108,6 +114,7 @@ export function parsePoolHealth(raw: string | null, now: number): HealthState {
         slots: num(p.slots),
         busy: num(p.busy),
         paused: p.paused === true,
+        degraded: p.degraded === true,
         label: str(p.label) || null,
         runnerPrefix: str(p.runner_prefix) || null,
       };

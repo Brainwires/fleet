@@ -132,6 +132,11 @@ export interface SchedulerControls {
    * absent: not offered.
    */
   readonly routingHelper?: string;
+  /**
+   * The scheduler's host drain helper (`drain-host <host> --reason R --actor A`,
+   * `drain-host --resume <host> --actor A`): Drain host / Resume host. `""` / absent: not offered.
+   */
+  readonly drainHost?: string;
 }
 
 /**
@@ -218,6 +223,11 @@ export interface FleetSettings {
     readonly poolUnhealthy: boolean;
     readonly queuedLong: boolean;
     readonly protectedFailure: boolean;
+    /**
+     * Fleet Monitor's alerts firing and resolving (the machines integration pointed at a hub);
+     * absent: on.
+     */
+    readonly monitorAlerts?: boolean;
   };
   /** Start Fleet at login (applied when changed in the wizard, the Settings view or the tray). */
   readonly startAtLogin: boolean;
@@ -243,7 +253,12 @@ export const DEFAULT_SETTINGS: FleetSettings = Object.freeze({
   },
   pools: { healthVariable: null },
   runnerHosts: [],
-  notifications: { poolUnhealthy: true, queuedLong: true, protectedFailure: true },
+  notifications: {
+    poolUnhealthy: true,
+    queuedLong: true,
+    protectedFailure: true,
+    monitorAlerts: true,
+  },
   startAtLogin: false,
   webhooks: {
     enabled: false,
@@ -494,6 +509,7 @@ export function validateSettings(raw: unknown): SettingsResult {
     poolUnhealthy: r.bool(no.poolUnhealthy, "notifications.poolUnhealthy", true),
     queuedLong: r.bool(no.queuedLong, "notifications.queuedLong", true),
     protectedFailure: r.bool(no.protectedFailure, "notifications.protectedFailure", true),
+    monitorAlerts: r.bool(no.monitorAlerts, "notifications.monitorAlerts", true),
   };
 
   const wo = r.obj(doc.webhooks, "webhooks");
@@ -605,6 +621,13 @@ export function validateSettings(raw: unknown): SettingsResult {
         validPath,
         "an absolute or ~/ path",
       );
+      const drainHost = r.str(
+        co.drainHost,
+        `${p}.controls.drainHost`,
+        "",
+        validPath,
+        "an absolute or ~/ path",
+      );
       if (pausePool) {
         controls = {
           pausePool,
@@ -612,6 +635,7 @@ export function validateSettings(raw: unknown): SettingsResult {
           launchdLabel,
           configHelper,
           ...(routingHelper ? { routingHelper } : {}),
+          ...(drainHost ? { drainHost } : {}),
         };
       }
     }

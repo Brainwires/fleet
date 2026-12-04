@@ -18,9 +18,11 @@ for every CI action; they are cheaper, faster and safer than `gh`.
 - **Dispatch, re-run and cancel only through the `ci` MCP** (`ci_dispatch`, `ci_rerun`, `ci_cancel`)
   with `owner` set to your session or agent name, so Fleet attributes the run to you.
 - **Watch without blocking (top-level sessions):**
-  `ci_watch({ run_ids, owner, until: "any_failure" })` right after a dispatch. The outcome arrives
-  as a notification to the session whose ci MCP made the watch. Re-arm after a compaction.
-- **Subagents wait in-band:** a watch's notification may never reach a subagent. Agents use
+  `ci_watch({ run_ids, owner, until: "any_failure" })` right after a dispatch. The outcome is
+  recorded as a Fleet event (`fleet_events`), and this plugin's hooks add it to your context at your
+  next tool call, or block your Stop once, as a `[fleet] ci_watch <id> (owner <owner>): …` line. Use
+  the same `owner` in every ci call. Re-arm after a compaction.
+- **Subagents wait in-band:** a watch's outcome may never reach a subagent. Agents use
   `fleet_wait({ run_ids, until: "any_failure", timeout_s })`, called again until it returns
   `failure` or `completed`.
 - **Wait with a bound:** `fleet_wait({ run_ids, until: "any_failure" | "completed", timeout_s })`,

@@ -63,6 +63,8 @@ export interface NudgeConfig {
   readonly context: boolean;
   readonly postTool: boolean;
   readonly stop: boolean;
+  /** Hand the session's ci_watch outcomes to it (SessionStart, PostToolUse, Stop). */
+  readonly watch: boolean;
   /** Pools that sit idle by design; `null`: none set. */
   readonly ignorePools: readonly string[] | null;
 }
@@ -106,6 +108,7 @@ export function parsePluginConfig(raw: unknown, home: string | null): PluginConf
       context: bool(nudge.context, true),
       postTool: bool(nudge.postTool, true),
       stop: bool(nudge.stop, true),
+      watch: bool(nudge.watch, true),
       ignorePools: ignore,
     },
   };

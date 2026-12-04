@@ -613,6 +613,29 @@ export function demoHealthValue(fx: DemoFixture, at: number): string {
   });
 }
 
+/** The release ids (sha256 of a host's script set) the demo's hosts run and should run. */
+export const DEMO_RELEASE = "4c7f2a9e1b3d".repeat(6).slice(0, 64);
+export const DEMO_RELEASE_NEXT = "9b2e6d1f0a8c".repeat(6).slice(0, 64);
+/** The demo's draining host (its linux machine) and the one with an upgrade pending (windows). */
+export const DEMO_DRAINING_HOST = "build-linux-1";
+export const DEMO_UPGRADE_HOST = "build-win-1";
+
+/** The scheduler's hosts (one per machine): one draining, one with an upgrade pending. */
+function demoHosts(fx: DemoFixture): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const m of MACHINES) {
+    out[m.id] = {
+      pools: [m.pool],
+      release: DEMO_RELEASE,
+      release_wanted: m.id === DEMO_UPGRADE_HOST ? DEMO_RELEASE_NEXT : DEMO_RELEASE,
+      draining: m.id === DEMO_DRAINING_HOST
+        ? { since: secs(fx.now) - 25 * 60, reason: "kernel upgrade", actor: "fleet-demo" }
+        : null,
+    };
+  }
+  return out;
+}
+
 /** The runner scheduler's pool-state file (lib/pool-state.ts) as it would read at `at`. */
 export function demoPoolState(fx: DemoFixture, at: number): unknown {
   const out: Record<string, unknown> = {};
@@ -620,20 +643,34 @@ export function demoPoolState(fx: DemoFixture, at: number): unknown {
     const busy = busySlots(fx, p.id);
     const queued = queuedFor(fx, p.id);
     const full = busy.length >= p.slots && queued.length > 0;
+    const host = MACHINES.find((m) => m.pool === p.id)!.id;
+    // A draining host's pools start nothing: blocked with a free slot, degraded when all are busy.
+    const drain = host === DEMO_DRAINING_HOST;
+    const since = secs(fx.now) - (drain ? 25 * 60 : full ? 8 * 60 : 6 * 3600);
     out[p.id] = {
       label: p.label,
-      state: full ? "degraded" : "healthy",
-      code: full ? "capacity" : "",
-      reason: full ? `all ${p.slots} slots busy` : "",
+      host,
+      state: drain
+        ? (busy.length >= p.slots ? "degraded" : "blocked")
+        : full
+        ? "degraded"
+        : "healthy",
+      code: drain ? "draining" : full ? "capacity" : "",
+      reason: drain
+        ? `host ${host} is draining: kernel upgrade`
+        : full
+        ? `all ${p.slots} slots busy`
+        : "",
       detail: null,
-      state_since: secs(fx.now) - (full ? 8 * 60 : 6 * 3600),
-      reason_since: secs(fx.now) - (full ? 8 * 60 : 6 * 3600),
+      state_since: since,
+      reason_since: since,
+      draining: drain ? { by: "host", since } : null,
       slots: p.slots,
       busy: busy.length,
       free: Math.max(0, p.slots - busy.length),
       queued: queued.length,
       unvetted: 0,
-      blocked_jobs: full
+      blocked_jobs: full || drain
         ? queued.map(({ repo, job: j }) => ({
           repo,
           run_id: j.run_id,
@@ -655,7 +692,13 @@ export function demoPoolState(fx: DemoFixture, at: number): unknown {
       }),
     };
   }
-  return { checked_at: secs(at) - 2, queue_known: true, queue_unknown_since: null, pools: out };
+  return {
+    checked_at: secs(at) - 2,
+    queue_known: true,
+    queue_unknown_since: null,
+    pools: out,
+    hosts: demoHosts(fx),
+  };
 }
 
 /** The settings document demo mode starts with (validated like any settings file). */
@@ -852,7 +895,11 @@ function sample(fx: DemoFixture, i: number, t: number, k: number): Record<string
       pressure: round1(20 + 30 * busy / 3),
     },
     swap: { usedMb: i === 0 ? 1536 : 0, totalMb: i === 2 ? 4096 : 2048 },
-    disk: [{ name: "system", mount: i === 2 ? "C:\\" : "/", totalGb: 994, freeGb: 412 - 40 * i }],
+    disk: [
+      { name: "system", mount: i === 2 ? "C:\\" : "/", totalGb: 994, freeGb: 412 - 40 * i },
+      // The linux machine's data volume is nearly full (the demo's firing disk alert).
+      ...(i === 1 ? [{ name: "data", mount: "/data", totalGb: 1863, freeGb: 123 }] : []),
+    ],
     net: {
       rxBps: Math.round(2_400_000 + 900_000 * wobble(i, k + 5)),
       txBps: Math.round(600_000 + 300_000 * wobble(i, k + 7)),
@@ -919,7 +966,64 @@ export function demoMachinesDoc(fx: DemoFixture): Record<string, unknown> {
   };
 }
 
-/** The live stream's frames: the document, then each machine's last 15 minutes (sparklines). */
+/**
+ * Fleet Monitor's alerts document (docs/contracts/monitor-api.md) at the fixture's now: the linux
+ * machine's disk over 90 % for 12 minutes (its Slack delivery failed), and the windows machine
+ * silent for 3 minutes earlier today, resolved.
+ */
+export function demoAlertsDoc(fx: DemoFixture): Record<string, unknown> {
+  const started = fx.now - 12 * MIN;
+  return {
+    at: fx.now,
+    alerts: [
+      {
+        id: 2,
+        rule: "disk-90",
+        host: MACHINES[1].id,
+        key: `${MACHINES[1].id}/data`,
+        state: "firing",
+        severity: "warning",
+        metric: "disk.usedPct",
+        value: 93.4,
+        message: `${MACHINES[1].id}: disk data used % 93.4 > 90 for 300 s`,
+        startedAt: started,
+        resolvedAt: null,
+        ackedBy: null,
+        ackedAt: null,
+        flapping: false,
+        notifiedAt: started,
+        deliveries: [{
+          channel: "ops-slack",
+          ok: false,
+          at: started + 900,
+          error: "HTTP 500 after 3 tries",
+        }],
+        silenced: false,
+      },
+      {
+        id: 1,
+        rule: "host-down",
+        host: MACHINES[2].id,
+        key: MACHINES[2].id,
+        state: "resolved",
+        severity: "critical",
+        metric: null,
+        value: 184,
+        message: `${MACHINES[2].id}: back after 184 s without a sample`,
+        startedAt: fx.now - 3 * 3600_000,
+        resolvedAt: fx.now - 3 * 3600_000 + 4 * MIN,
+        ackedBy: null,
+        ackedAt: null,
+        flapping: false,
+        notifiedAt: fx.now - 3 * 3600_000 + 4 * MIN,
+        deliveries: [{ channel: "ops-slack", ok: true, at: fx.now - 3 * 3600_000 + 4 * MIN + 700 }],
+        silenced: false,
+      },
+    ],
+  };
+}
+
+/** The live stream's frames: the document, each machine's last 15 minutes (sparklines), alerts. */
 export function demoMachineFrames(fx: DemoFixture): Frame[] {
   const frames: Frame[] = [{ event: "machines", data: JSON.stringify(demoMachinesDoc(fx)) }];
   MACHINES.forEach((m, i) => {
@@ -929,6 +1033,7 @@ export function demoMachineFrames(fx: DemoFixture): Frame[] {
     );
     frames.push({ event: "samples", data: JSON.stringify({ host: m.id, samples }) });
   });
+  frames.push({ event: "alerts", data: JSON.stringify(demoAlertsDoc(fx)) });
   return frames;
 }
 
@@ -989,6 +1094,8 @@ export function demoMachinesStream(fx: DemoFixture): MachinesStream {
         demoMachineSeries(fx, String(host), String(range)) ??
           { error: "No such machine or range." },
       ),
+    // Demo mode's controls are dry runs: nothing reaches a hub.
+    admin: () => Promise.resolve({ ok: false, status: 0, message: "Demo mode: there is no hub." }),
     stop: () => {},
   };
 }
