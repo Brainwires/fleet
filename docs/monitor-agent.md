@@ -144,6 +144,27 @@ the disks mounted under `/host`, reported with the prefix stripped (`/host/srv` 
 name comes from `/host/etc/hostname`. The `fleet-agent` volume keeps the identity, so the token is
 only used on the first start.
 
+The image (`ghcr.io/brainwires/fleet-agent`, multi-arch amd64 and arm64, tagged with the release's
+version and `latest`; built from `monitor/agent/Dockerfile`) runs the compiled agent as root inside
+the container, which only reads the host (the mount is read-only). Options alone mean `run`, as
+above; a command runs as given:
+
+```sh
+docker exec fleet-agent fleet-agent status
+docker run --rm ghcr.io/brainwires/fleet-agent --version
+```
+
+To join again (after a revoke), stop the container, run
+`docker run --rm -v fleet-agent:/var/lib/fleet-agent ghcr.io/brainwires/fleet-agent join --hub … --token fj_…`
+(add `--name` to keep the id) and start it again; or remove the volume and start it with a new
+`--join`. Without `--root`, the agent in a container reports the container's own view: its
+processes, its network, and its volumes as disks.
+
+**Disks on Linux** are the rows of `df -kPa` without pseudo and virtual filesystems (tmpfs, overlay,
+squashfs, proc, sysfs, cgroup and the like), whose mount point is a directory (a container's file
+bind mounts such as `/etc/hosts` are not disks), one per device: the first mount of a device wins,
+so bind mounts and subvolumes don't count it twice.
+
 ## What each OS reports and needs
 
 None of the probes need root.
@@ -155,7 +176,7 @@ None of the probes need root.
 | memory       | `/proc/meminfo` (MemAvailable)                            | `sysctl hw.memsize` + `vm_stat`            | Win32_OperatingSystem              |
 | pressure     | `/proc/pressure/memory` some avg10, else null             | `memory_pressure -Q` (100 − free %)        | null                               |
 | swap         | `/proc/meminfo`                                           | `sysctl vm.swapusage`                      | Win32_PageFileUsage                |
-| disks        | `df -kP`, local real filesystems                          | `df -kP -l`, without system helper volumes | Win32_LogicalDisk, fixed disks     |
+| disks        | `df -kPa`, local real filesystems, one per device         | `df -kP -l`, without system helper volumes | Win32_LogicalDisk, fixed disks     |
 | network      | `/proc/net/dev` deltas, without lo, docker, veth, bridges | `netstat -ibn` deltas, real interfaces     | TCP/IP interface perf counters     |
 | temperatures | thermal zones and hwmon                                   | none yet                                   | none yet                           |
 | GPU          | `nvidia-smi` when present (2 s timeout)                   | none yet                                   | none yet                           |
@@ -177,3 +198,11 @@ service managers' programs (`df`, `getconf`, `nvidia-smi`, `sysctl`, `top`, `vm_
 `memory_pressure`, `netstat`, `ps`, `sw_vers`, `powershell`, `fltmc`, `id`, `useradd`, `userdel`,
 `chown`, `systemctl`, `launchctl`, `schtasks`, `icacls`). `deno task agent` runs it from source with
 the same grants.
+
+The release binaries (`monitor/compile.sh`) narrow the programs to each OS's own: macOS `df`,
+`sysctl`, `top`, `vm_stat`, `memory_pressure`, `netstat`, `ps`, `sw_vers`, `launchctl`; Windows
+`powershell`, `fltmc`, `schtasks`, `icacls`. **The Linux binary is compiled with every permission**
+(`--allow-all`): Deno refuses any read under `/proc` or `/sys` ("Requires all access") unless the
+program has all of them, and the Linux probes read `/proc/stat`, `/proc/meminfo`, `/proc/[pid]/stat`
+and the thermal zones. For the same reason, `deno task agent` on Linux can only sample through
+`--root` (where the paths start with the root, not `/proc`).

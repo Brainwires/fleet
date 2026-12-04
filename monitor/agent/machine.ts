@@ -29,6 +29,14 @@ export async function readDir(path: string): Promise<string[] | null> {
   }
 }
 
+export async function isDir(path: string): Promise<boolean | null> {
+  try {
+    return (await Deno.stat(path)).isDirectory;
+  } catch {
+    return null;
+  }
+}
+
 export async function run(
   cmd: string,
   args: string[],
@@ -126,6 +134,7 @@ export function probeDeps(log: (m: string) => void): WinDeps & ProbeDeps {
   return {
     readFile,
     readDir,
+    isDir,
     run,
     now: () => Date.now(),
     log,

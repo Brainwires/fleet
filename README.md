@@ -20,13 +20,15 @@ infrastructure is built in.
 Get the latest release from
 [github.com/Brainwires/fleet/releases/latest](https://github.com/Brainwires/fleet/releases/latest):
 
-| OS                    | File                         | Install                                                               |
-| --------------------- | ---------------------------- | --------------------------------------------------------------------- |
-| macOS (Apple Silicon) | `Fleet-arm64-macos.dmg`      | Open the `.dmg` and drag Fleet to Applications (signed and notarized) |
-| Windows x64           | `Fleet-x64-windows.zip`      | Unzip anywhere and run `Fleet-x64.exe`                                |
-| Linux x64             | `Fleet-x64.deb`              | `sudo apt install ./Fleet-x64.deb`                                    |
-| Linux x64             | `Fleet-x64-linux.tar.gz`     | Unpack anywhere and run the `Fleet-x64` binary inside                 |
-| Claude Code plugin    | `fleet-plugin-<version>.zip` | Optional: a marketplace folder with the plugin, its servers bundled   |
+| OS                    | File                            | Install                                                                                                                                              |
+| --------------------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| macOS (Apple Silicon) | `Fleet-arm64-macos.dmg`         | Open the `.dmg` and drag Fleet to Applications (signed and notarized)                                                                                |
+| Windows x64           | `Fleet-x64-windows.zip`         | Unzip anywhere and run `Fleet-x64.exe`                                                                                                               |
+| Linux x64             | `Fleet-x64.deb`                 | `sudo apt install ./Fleet-x64.deb`                                                                                                                   |
+| Linux x64             | `Fleet-x64-linux.tar.gz`        | Unpack anywhere and run the `Fleet-x64` binary inside                                                                                                |
+| Claude Code plugin    | `fleet-plugin-<version>.zip`    | Optional: a marketplace folder with the plugin, its servers bundled                                                                                  |
+| Fleet Monitor agent   | `fleet-agent-<os>-<arch>[.exe]` | Optional: Linux and macOS (`x64`, `arm64`), Windows `x64`; usually installed by the hub's join line ([docs/monitor-agent.md](docs/monitor-agent.md)) |
+| Fleet Monitor hub     | `fleet-hub-<os>-<arch>[.exe]`   | Optional: the same platforms; or the image `ghcr.io/brainwires/fleet-hub` ([docs/monitor.md](docs/monitor.md))                                       |
 
 Each release has a `SHA256SUMS` file. Building from source: [docs/install.md](docs/install.md) and
 [docs/development.md](docs/development.md).
@@ -80,6 +82,16 @@ screen need a runner scheduler integration: see [docs/pool-health.md](docs/pool-
 [docs/machines.md](docs/machines.md). A config-driven runner side, so Fleet can run the self-hosted
 runners as well as watch them, is planned.
 
+## Fleet Monitor (preview)
+
+Fleet Monitor watches the machines you run, with or without runners on them: a small agent on each
+machine (`fleet-agent`, Linux, macOS, Windows or a Docker container) pushes CPU, memory, disks,
+network, temperatures and the top processes to a hub you host (`fleet-hub`, a single binary or a
+Docker image), which keeps the history, evaluates alert rules and notifies Slack, a webhook, email
+or ntfy. Fleet's Machines screen reads the hub. Setting it up, the alert rules and the install
+options: [docs/monitor.md](docs/monitor.md); the agent:
+[docs/monitor-agent.md](docs/monitor-agent.md).
+
 ## Docs
 
 - [install.md](docs/install.md): install and run, the GitHub token, known limits.
@@ -98,6 +110,9 @@ runners as well as watch them, is planned.
 - [stream.md](docs/stream.md): the realtime event stream and the `fleet-stream` CLI.
 - [pool-health.md](docs/pool-health.md): the pool-health variable a scheduler or watchdog publishes.
 - [machines.md](docs/machines.md): the machines service the Machines screen reads.
+- [monitor.md](docs/monitor.md): Fleet Monitor, its hub, installing it, alerts.
+- [monitor-agent.md](docs/monitor-agent.md): Fleet Monitor's agent: join, run, service install,
+  Docker.
 - [data-files.md](docs/data-files.md): what Fleet keeps in its data folder.
 - [permissions.md](docs/permissions.md): the permissions baked into the app.
 - [development.md](docs/development.md): building, testing, packaging and signing, the code layout.

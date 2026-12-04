@@ -5,7 +5,8 @@
  *
  *   deno run -A scripts/release.ts <x.y.z> [--dry-run] [--push]
  *
- * On a clean master: sets the version in deno.json, both MCP servers (`SERVER_VERSION`), the
+ * On a clean master: sets the version in deno.json, both MCP servers and fleet-hub
+ * (`SERVER_VERSION`), the
  * plugin's manifest and both marketplace files; rolls CHANGELOG.md's Unreleased section into
  * `[x.y.z] - YYYY-MM-DD` under a new, empty Unreleased; commits "release: vX.Y.Z" and tags vX.Y.Z
  * (annotated). Pushes master and the tag only with --push; the tag's push starts the release workflow (.github/workflows/release.yml).
@@ -21,8 +22,10 @@ const VERSIONED = [
   "claude-plugin/.claude-plugin/marketplace.json",
   ".claude-plugin/marketplace.json",
 ];
-// The MCP servers report the release in `initialize` (serverInfo.version).
-const SERVERS = ["mcp/fleet-mcp.ts", "mcp/ci-mcp.ts"];
+// The MCP servers report the release in `initialize` (serverInfo.version); fleet-hub reports it in
+// `/health` and its install scripts download the agent of that release. fleet-agent reads its
+// version from deno.json, which is bumped above.
+const SERVERS = ["mcp/fleet-mcp.ts", "mcp/ci-mcp.ts", "monitor/hub/version.ts"];
 const CHANGELOG = "CHANGELOG.md";
 
 const args = Deno.args.filter((a) => !a.startsWith("--"));

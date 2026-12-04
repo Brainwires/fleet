@@ -24,6 +24,9 @@ import {
   createLinuxProber,
   DF_ARGS,
   hostDfRows,
+  linuxCpuModel,
+  linuxDfRows,
+  parseArmCpu,
   parseCpuModel,
   parseLoadavg,
   parseMeminfo,
@@ -36,6 +39,7 @@ import {
   parseStatm,
   parseTemps,
   procRows,
+  PSEUDO_FS,
   rootPath,
 } from "../monitor/agent/probes/linux.ts";
 import {
@@ -163,7 +167,7 @@ Deno.test("df -kP: rows with spaces in the mount, names, GiB", () => {
   assertEquals(diskName("/"), "root");
   assertEquals(diskName("C:\\"), "C");
   assertEquals(DF_ARGS, [
-    "-kP",
+    "-kPa",
     "-x",
     "tmpfs",
     "-x",
@@ -182,6 +186,82 @@ Deno.test("--root: paths are prefixed; df keeps the host's mounts with the prefi
   const rows = hostDfRows(parseDfKP(DF_DOCKER), "/host");
   assertEquals(rows.map((r) => r.mount), ["/", "/boot/efi"]);
   assertEquals(hostDfRows(parseDfKP(DF_DOCKER), "").length, 4);
+});
+
+// df in a plain container: file bind mounts on the host's disk, pseudo filesystems, a bind mount
+// of a directory on the same device as /.
+const DF_CONTAINER = `Filesystem     1024-blocks      Used Available Capacity Mounted on
+/dev/vda1         61202244  20000000  38069452      35% /data
+/dev/vda1         61202244  20000000  38069452      35% /etc/hosts
+/dev/vda1         61202244  20000000  38069452      35% /e2e.sh
+shm                  65536         0     65536       0% /dev/shm
+none               4096000         0   4096000       0% /sys/fs/cgroup
+/dev/vdb1         10255636   1048576   9190676      11% /srv
+/dev/vdb1         10255636   1048576   9190676      11% /srv/again
+efivarfs               128        20       108      16% /sys/firmware/efi/efivars
+`;
+
+Deno.test("linux df: file mounts, pseudo filesystems and repeated devices are not disks", async () => {
+  const files = new Set(["/etc/hosts", "/e2e.sh"]);
+  const isDir = (p: string) => Promise.resolve(files.has(p) ? false : p === "/srv" ? null : true);
+  const rows = await linuxDfRows(parseDfKP(DF_CONTAINER), "", isDir);
+  // /srv can't be stat'ed (null): kept; /srv/again repeats /dev/vdb1: dropped.
+  assertEquals(rows.map((r) => r.mount), ["/data", "/srv"]);
+  // Without isDir the file mounts are deduped away behind /data anyway; pseudo rows still go.
+  assertEquals(
+    (await linuxDfRows(parseDfKP(DF_CONTAINER), "")).map((r) => r.mount),
+    ["/data", "/srv"],
+  );
+  // With a root: the dir check sees the unstripped path, dedupe runs on the host's rows only.
+  const asked: string[] = [];
+  const hostRows = await linuxDfRows(parseDfKP(DF_DOCKER), "/host", (p) => {
+    asked.push(p);
+    return Promise.resolve(p !== "/etc/hostname");
+  });
+  assertEquals(hostRows.map((r) => r.mount), ["/", "/boot/efi"]);
+  assert(asked.includes("/host/boot/efi"));
+  assert(PSEUDO_FS.has("tmpfs") && PSEUDO_FS.has("overlay"));
+});
+
+Deno.test("linux cpuModel: the model line, else the device tree, else the Arm part, else arch", () => {
+  const armInfo = "processor\t: 0\nBogoMIPS\t: 50.00\nCPU implementer\t: 0x41\n" +
+    "CPU architecture: 8\nCPU variant\t: 0x3\nCPU part\t: 0xd0c\nCPU revision\t: 1\n";
+  assertEquals(parseCpuModel(armInfo), "");
+  assertEquals(parseArmCpu(armInfo), "Arm Neoverse-N1");
+  assertEquals(
+    parseArmCpu("CPU implementer\t: 0x61\nCPU part\t: 0x039\n"),
+    "Apple (part 0x039)",
+  );
+  assertEquals(parseArmCpu("CPU implementer\t: 0x61\nCPU part\t: 0x000\n"), "Apple");
+  assertEquals(parseArmCpu("CPU implementer\t: 0x99\n"), "implementer 0x99");
+  assertEquals(parseArmCpu("model name\t: x\n"), "");
+  assertEquals(
+    linuxCpuModel("model name\t: Example CPU\n", "Example Board\0", "x86_64"),
+    "Example CPU",
+  );
+  assertEquals(
+    linuxCpuModel(armInfo, "Example Board Rev 1.0\0", "aarch64"),
+    "Example Board Rev 1.0",
+  );
+  assertEquals(linuxCpuModel(armInfo, null, "aarch64"), "Arm Neoverse-N1");
+  assertEquals(linuxCpuModel("processor\t: 0\n", "\0", "aarch64"), "aarch64");
+  assertEquals(linuxCpuModel(null, null, "aarch64"), "aarch64");
+});
+
+Deno.test("linux prober info: an aarch64 cpuinfo without a model name reads the device tree", async () => {
+  const d = fakeMachine(
+    {
+      "/proc/cpuinfo": "processor\t: 0\nCPU implementer\t: 0x41\nCPU part\t: 0xd08\n",
+      "/proc/device-tree/model": "Example Pi 4 Model B\0",
+    },
+    {},
+    {},
+  );
+  d.arch = "aarch64";
+  assertEquals((await createLinuxProber(d).info()).cpuModel, "Example Pi 4 Model B");
+  const bare = fakeMachine({ "/proc/cpuinfo": "processor\t: 0\n" }, {}, {});
+  bare.arch = "aarch64";
+  assertEquals((await createLinuxProber(bare).info()).cpuModel, "aarch64");
 });
 
 Deno.test("linux: temperatures, nvidia-smi, os-release, cpuinfo", () => {

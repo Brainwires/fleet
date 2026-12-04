@@ -158,6 +158,25 @@ Deno.test("transport: https always; http only to this machine unless --allow-htt
   assert("url" in checkHubUrl("http://192.0.2.10:8790", true));
   assert("error" in checkHubUrl("ftp://monitor.example.com", true));
   assert("error" in checkHubUrl("https://user:pw@monitor.example.com", false));
+  assertEquals(checkHubUrl("https://monitor.example.com:8443", false), {
+    url: "https://monitor.example.com:8443",
+  });
+  // An origin root only: the signature covers the path, so a prefix would never verify.
+  for (
+    const bad of [
+      "https://example.com/monitor",
+      "https://example.com/monitor/",
+      "https://monitor.example.com//",
+      "https://monitor.example.com/?x=1",
+      "https://monitor.example.com/?",
+      "https://monitor.example.com/#top",
+    ]
+  ) {
+    assert("error" in checkHubUrl(bad, false), bad);
+  }
+  const prefixed = checkHubUrl("https://example.com/monitor", false);
+  assert("error" in prefixed);
+  assertStringIncludes(prefixed.error, "no path");
   assertEquals(endpoint("https://example.com/mon/", PUSH_PATH), {
     url: "https://example.com/mon/api/agent/v1/push",
     path: "/mon/api/agent/v1/push",

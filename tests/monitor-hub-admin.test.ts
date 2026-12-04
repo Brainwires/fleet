@@ -7,7 +7,7 @@
 
 import { assert, assertEquals, assertMatch, assertStringIncludes } from "@std/assert";
 import { JOIN_TOKEN } from "../monitor/shared/protocol.ts";
-import { parseArgs, parseTtl, startHub } from "../monitor/hub/main.ts";
+import { openStore, parseArgs, parseTtl, restrictDbFiles, startHub } from "../monitor/hub/main.ts";
 import { timingSafeEqual } from "../monitor/hub/server.ts";
 import { ADMIN_TOKEN, enroll, makeHub, ORIGIN, push, sample, T0 } from "./monitor-hub-helpers.ts";
 
@@ -300,13 +300,17 @@ Deno.test("install scripts: served without a token, they download the hub's rele
     assertStringIncludes(shText, "SHA256SUMS");
     assertStringIncludes(shText, "join --hub");
     assertStringIncludes(shText, "install --yes");
+    // The release's asset names (release.yml): fleet-agent-<linux|macos>-<x64|arm64>.
+    assertStringIncludes(shText, 'ASSET="fleet-agent-$OS-$ARCH"');
+    assertStringIncludes(shText, "ARCH=x64");
+    assertStringIncludes(shText, "ARCH=arm64");
     assert(!shText.includes("bash"), "POSIX sh only");
     const ps = await hub.request("GET", "/install.ps1");
     assertEquals(ps.status, 200);
     const psText = await ps.text();
     assertStringIncludes(psText, "function Install-FleetAgent");
     assertStringIncludes(psText, "Get-FileHash -Algorithm SHA256");
-    assertStringIncludes(psText, "fleet-agent-windows-x86_64.exe");
+    assertStringIncludes(psText, "fleet-agent-windows-x64.exe");
     assertStringIncludes(psText, '$Version = "0.0.0-test"');
     // The shell script parses (when a sh is around to ask).
     try {
@@ -403,4 +407,32 @@ Deno.test("cli parsing: flags and durations", () => {
     parseTtl("1d"),
     parseTtl("soon"),
   ], [3600, 1800, 90, 3600, 86_400, null]);
+});
+
+Deno.test({
+  name: "hub.db and its WAL files are 0600 once opened",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    const dir = await Deno.makeTempDir({ prefix: "fleet-hub-db-" });
+    try {
+      const db = `${dir}/hub.db`;
+      // A database file left world-readable by an earlier run is restricted too.
+      await Deno.writeFile(db, new Uint8Array(), { mode: 0o644 });
+      await Deno.chmod(db, 0o644);
+      const store = await openStore({ dataDir: dir });
+      try {
+        const files = [db, `${db}-wal`, `${db}-shm`];
+        for (const f of files) {
+          assertEquals((await Deno.stat(f)).mode! & 0o777, 0o600, f);
+        }
+      } finally {
+        store.close();
+      }
+      // Missing -wal / -shm files are no error; Windows has nothing to do.
+      await restrictDbFiles(`${dir}/none.db`);
+      await restrictDbFiles(`${dir}/none.db`, "windows");
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  },
 });
