@@ -281,3 +281,32 @@ Deno.test("local health: the mac-box's health.json wins when fresher; paused fro
   );
   assertEquals(mergeLocalHealth(variable, "junk", new Set(), NOW), variable);
 });
+
+Deno.test("local health: a healthy pool's degraded flag and reason survive the merge", async () => {
+  const { mergeLocalHealth } = await import("../lib/local-health.ts");
+  const local = {
+    checked_at_epoch: Math.floor(Date.now() / 1000),
+    pools: {
+      "mac-aarch64": {
+        healthy: true,
+        degraded: true,
+        reason: "degraded: jobs waiting past spill",
+        label: "example-macos-arm64",
+      },
+    },
+  };
+  const m = mergeLocalHealth({ state: "absent" } as never, local, new Set(), Date.now());
+  assert(m.state === "ok" || m.state === "stale");
+  const host = m.doc.hosts?.["mac-aarch64"];
+  assertEquals([host?.ok, host?.degraded, host?.reason], [
+    true,
+    true,
+    "degraded: jobs waiting past spill",
+  ]);
+  const pool = m.doc.pools["example-macos-arm64"];
+  assertEquals([pool.ok, pool.degraded, pool.reason], [
+    true,
+    true,
+    "degraded: jobs waiting past spill",
+  ]);
+});

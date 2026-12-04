@@ -68,7 +68,8 @@
         "since": { "type": ["number", "null"], "minimum": 0 },
         "slots": { "type": ["integer", "null"], "minimum": 0 },
         "busy": { "type": ["integer", "null"], "minimum": 0 },
-        "paused": { "type": "boolean" }
+        "paused": { "type": "boolean" },
+        "degraded": { "type": "boolean" }
       }
     }
   }

@@ -5,6 +5,8 @@
 //   unhealthy — the watchdog reports a failure (registration failing, not clean) or the scheduler
 //               says the host is down (unreachable): red;
 //   blocked   — a free slot, but a gate holds the launch (RAM, disk, a VM limit): amber, with why;
+//               also when the watchdog calls a healthy pool degraded (jobs wait past their spill
+//               threshold behind such a gate), with the watchdog's reason;
 //   busy      — every slot busy with jobs queued (the scheduler's "degraded"): informational blue;
 //   ok        — healthy.
 // The watchdog reports a paused pool as not healthy ("paused by pause-pool.sh (288 s left)"): that
@@ -17,6 +19,8 @@ export interface HealthWord {
   readonly ok: boolean;
   readonly paused: boolean;
   readonly reason: string;
+  /** Healthy, but jobs wait past their spill threshold behind a gate (absent: false). */
+  readonly degraded?: boolean;
 }
 
 /** The scheduler's word on a pool (lib/pool-state.ts `PoolStart`, or the agents' shape). */
@@ -53,6 +57,10 @@ export function poolStatus(
   if (st?.state === "paused") return { state: "paused", reason: st.reason || h.reason };
   if (healthIsPaused(h)) return { state: "paused", reason: h.reason };
   if (!h.ok) return { state: "unhealthy", reason: h.reason };
+  if (h.degraded && st?.state !== "down") {
+    const why = [st?.state === "blocked" ? st.reason : "", h.reason].filter(Boolean);
+    return { state: "blocked", reason: why.join("; ") };
+  }
   switch (st?.state) {
     case "down":
       return { state: "unhealthy", reason: st.reason };
