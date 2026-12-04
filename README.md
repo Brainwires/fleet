@@ -50,9 +50,9 @@ every agent watch loop spends it. Two zero-dependency MCP servers over stdio:
   `fleet_runs` and `fleet_jobs` (compact, filterable listings), `fleet_events` (the event log by
   cursor), `fleet_wait` (event-driven: wait for a failure, completion or idle pools),
   `fleet_pool_health` (why a pool isn't starting jobs), `fleet_pool_history` (usage over time),
-  `fleet_machines` (per-machine telemetry), `fleet_runner_log` (a launcher log, redacted),
-  `fleet_watch_idle` and `fleet_watch_health` (notifications, non-blocking).
-  [MCP for agents](docs/agents-mcp.md).
+  `fleet_machines` (per-machine telemetry), `fleet_alerts` (Fleet Monitor's alerts),
+  `fleet_runner_log` (a launcher log, redacted), `fleet_watch_idle` and `fleet_watch_health`
+  (notifications, non-blocking). [MCP for agents](docs/agents-mcp.md).
 - **`ci`** (guarded and audited): `ci_dispatch`, `ci_rerun`, `ci_cancel` (no stale heads, no
   duplicates, protected runs and other agents' runs left alone), `ci_status`, `ci_logs`,
   `ci_capacity`, `ci_watch` (non-blocking) and `ci_wait` (bounded).

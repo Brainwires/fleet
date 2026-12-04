@@ -191,7 +191,8 @@ critical, 4 warning, 3 info, 2 resolved) and `Tags` headers, and `Authorization:
 `tokenFile` when set.
 
 Fleet shows the alerts on the Machines screen from the stream's `event: alerts`, with ack and
-silence buttons; the admin API is in [docs/contracts/monitor-api.md](contracts/monitor-api.md).
+silence buttons (below); the admin API is in
+[docs/contracts/monitor-api.md](contracts/monitor-api.md).
 
 ### Running it
 
@@ -201,6 +202,28 @@ server, run the compiled `fleet-hub` as its own user with a `dataDir` and an `ad
 owns, under systemd or the like, behind TLS (its own or a proxy's at an origin root). The log goes
 to stderr, one line per event, never with a token or secret in it. `<dataDir>/audit.jsonl` records
 every change (join tokens minted, enrolls, revokes, acks, silences) with who did it and when.
+
+## In the Fleet app
+
+Point `integrations.machines` at the hub with its admin token (above). Then:
+
+- **Machines** lists every enrolled agent as a machine card, live, with its history; a value the
+  agent doesn't report yet (the first CPU reading, unreadable memory) shows as "—".
+- **The Alerts panel** above the cards: the firing alerts first (severity, rule, host or
+  `host/volume`, value, since when, silenced / flapping / acknowledged), a warning when a channel
+  wasn't reached, and the resolved of the last 24 hours collapsed. **Ack** calls
+  `POST /api/monitor/v1/alerts/{id}/ack`; **Silence 1 h** calls `POST /api/monitor/v1/silences` for
+  the alert's rule on its host for 3,600 s. Both confirm in the OS dialog first, send Fleet's actor
+  (`fleet-<user>`) as `by` and `Fleet-Actor`, and are logged to Fleet's event log; the hub's audit
+  log records them too.
+- **OS notifications** when an alert fires and when it resolves, once per alert and state (a
+  reconnect to the hub repeats nothing); none for a silenced or flapping alert. The setting is
+  `notifications.monitorAlerts` (on by default), in Settings → Start and notifications.
+- **Add a server** in Settings → Integrations → Machines: an optional name, then
+  `POST /api/monitor/v1/join-tokens` with a one-hour TTL, and the three join lines with copy buttons
+  and the token's expiry.
+- **Agents** read the alerts with the `fleet` MCP server's `fleet_alerts` (firing / resolved / all,
+  a host glob, a limit), from the `machines.json` Fleet writes ([MCP for agents](agents-mcp.md)).
 
 ## The agent
 

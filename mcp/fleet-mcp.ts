@@ -13,7 +13,7 @@
 // (`deno task mcp` does, for this OS's data folder; the Settings view shows the command for this
 // machine.) Tools: fleet_status, fleet_runs, fleet_jobs, fleet_events, fleet_wait (also
 // `until: "idle"`), fleet_watch_idle, fleet_watch_health, fleet_pool_health, fleet_pool_history,
-// fleet_machines, fleet_runner_log (with --logs-dir). `--runners-dir` (read-only) lets fleet_jobs
+// fleet_machines, fleet_alerts, fleet_runner_log (with --logs-dir). `--runners-dir` (read-only) lets fleet_jobs
 // name a self-hosted job's runner from the scheduler's slot files before GitHub reports it, and
 // the owner filters read the ci server's audit log there (else in the data folder). Every answer
 // carries its freshness (`as_of`, `stale`, `warning`); fleet_status names the watched owners.
@@ -81,6 +81,7 @@ import {
   runnerLogArgs,
 } from "./history-queries.ts";
 import {
+  alertsResult,
   ArgError,
   DEFAULT_WAIT_S,
   eventOut,
@@ -738,6 +739,27 @@ export const TOOLS = [
       properties: {
         machine: { type: "string", description: "A machine's id or name (default: all)." },
         detail: { type: "boolean", default: true },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "fleet_alerts",
+    description:
+      "Fleet Monitor's alerts (the machines integration pointed at a fleet-hub), as the Machines " +
+      "screen shows them: per alert its rule, host, key (host, or host/volume for a disk), state, " +
+      "severity, metric and latest value, message, when it started / resolved, who acknowledged " +
+      "it, flapping, silenced, and the channels its notification failed to reach. `state` " +
+      "firing (default), resolved (the last 24 h) or all; `host` an agent id or a * / ? glob; " +
+      "`limit` (default 50). Firing first, the most severe first. Read-only: acknowledging and " +
+      "silencing are the app's (or the hub's admin API). `monitor: false` when the service sends " +
+      "no alerts. " + UNTRUSTED_NOTE,
+    inputSchema: {
+      type: "object",
+      properties: {
+        state: { type: "string", enum: ["firing", "resolved", "all"], default: "firing" },
+        host: { type: "string", description: "An agent id or a glob (`web-*`)." },
+        limit: { type: "integer", minimum: 1, maximum: 200, default: 50 },
       },
       additionalProperties: false,
     },
@@ -1569,6 +1591,8 @@ export function createFleetMcp(files: FleetFiles, options: ServerOptions = {}) {
         );
       case "fleet_machines":
         return machinesResult(await files.machines(), now(), args as Record<string, unknown>);
+      case "fleet_alerts":
+        return alertsResult(await files.machines(), now(), args as Record<string, unknown>);
       case "fleet_runner_log": {
         const a = runnerLogArgs(args);
         if (!files.paths.logsDir) {

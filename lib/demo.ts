@@ -895,7 +895,11 @@ function sample(fx: DemoFixture, i: number, t: number, k: number): Record<string
       pressure: round1(20 + 30 * busy / 3),
     },
     swap: { usedMb: i === 0 ? 1536 : 0, totalMb: i === 2 ? 4096 : 2048 },
-    disk: [{ name: "system", mount: i === 2 ? "C:\\" : "/", totalGb: 994, freeGb: 412 - 40 * i }],
+    disk: [
+      { name: "system", mount: i === 2 ? "C:\\" : "/", totalGb: 994, freeGb: 412 - 40 * i },
+      // The linux machine's data volume is nearly full (the demo's firing disk alert).
+      ...(i === 1 ? [{ name: "data", mount: "/data", totalGb: 1863, freeGb: 123 }] : []),
+    ],
     net: {
       rxBps: Math.round(2_400_000 + 900_000 * wobble(i, k + 5)),
       txBps: Math.round(600_000 + 300_000 * wobble(i, k + 7)),
@@ -962,7 +966,64 @@ export function demoMachinesDoc(fx: DemoFixture): Record<string, unknown> {
   };
 }
 
-/** The live stream's frames: the document, then each machine's last 15 minutes (sparklines). */
+/**
+ * Fleet Monitor's alerts document (docs/contracts/monitor-api.md) at the fixture's now: the linux
+ * machine's disk over 90 % for 12 minutes (its Slack delivery failed), and the windows machine
+ * silent for 3 minutes earlier today, resolved.
+ */
+export function demoAlertsDoc(fx: DemoFixture): Record<string, unknown> {
+  const started = fx.now - 12 * MIN;
+  return {
+    at: fx.now,
+    alerts: [
+      {
+        id: 2,
+        rule: "disk-90",
+        host: MACHINES[1].id,
+        key: `${MACHINES[1].id}/data`,
+        state: "firing",
+        severity: "warning",
+        metric: "disk.usedPct",
+        value: 93.4,
+        message: `${MACHINES[1].id}: disk data used % 93.4 > 90 for 300 s`,
+        startedAt: started,
+        resolvedAt: null,
+        ackedBy: null,
+        ackedAt: null,
+        flapping: false,
+        notifiedAt: started,
+        deliveries: [{
+          channel: "ops-slack",
+          ok: false,
+          at: started + 900,
+          error: "HTTP 500 after 3 tries",
+        }],
+        silenced: false,
+      },
+      {
+        id: 1,
+        rule: "host-down",
+        host: MACHINES[2].id,
+        key: MACHINES[2].id,
+        state: "resolved",
+        severity: "critical",
+        metric: null,
+        value: 184,
+        message: `${MACHINES[2].id}: back after 184 s without a sample`,
+        startedAt: fx.now - 3 * 3600_000,
+        resolvedAt: fx.now - 3 * 3600_000 + 4 * MIN,
+        ackedBy: null,
+        ackedAt: null,
+        flapping: false,
+        notifiedAt: fx.now - 3 * 3600_000 + 4 * MIN,
+        deliveries: [{ channel: "ops-slack", ok: true, at: fx.now - 3 * 3600_000 + 4 * MIN + 700 }],
+        silenced: false,
+      },
+    ],
+  };
+}
+
+/** The live stream's frames: the document, each machine's last 15 minutes (sparklines), alerts. */
 export function demoMachineFrames(fx: DemoFixture): Frame[] {
   const frames: Frame[] = [{ event: "machines", data: JSON.stringify(demoMachinesDoc(fx)) }];
   MACHINES.forEach((m, i) => {
@@ -972,6 +1033,7 @@ export function demoMachineFrames(fx: DemoFixture): Frame[] {
     );
     frames.push({ event: "samples", data: JSON.stringify({ host: m.id, samples }) });
   });
+  frames.push({ event: "alerts", data: JSON.stringify(demoAlertsDoc(fx)) });
   return frames;
 }
 
@@ -1032,6 +1094,8 @@ export function demoMachinesStream(fx: DemoFixture): MachinesStream {
         demoMachineSeries(fx, String(host), String(range)) ??
           { error: "No such machine or range." },
       ),
+    // Demo mode's controls are dry runs: nothing reaches a hub.
+    admin: () => Promise.resolve({ ok: false, status: 0, message: "Demo mode: there is no hub." }),
     stop: () => {},
   };
 }

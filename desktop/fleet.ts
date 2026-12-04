@@ -73,6 +73,8 @@ import {
 import { expandHome, settings } from "../lib/settings.ts";
 import { agentMachines, MACHINES_EVENT, type MachinesView } from "../lib/machines.ts";
 import { type MachinesStream, startMachinesStream } from "../lib/deno-machines.ts";
+import { alertNotifications } from "../lib/alerts.ts";
+import { type AlertControlDeps, runAlertControl, runJoinToken } from "../lib/alert-runner.ts";
 import {
   routingApiRequest,
   routingCheck,
@@ -289,6 +291,10 @@ function startLive(service: FleetService, host: DesktopExtensionHost, dir: strin
   // setting the integration up needs no restart. The page is told of each change; agents read
   // `machines.json`, rewritten at most every 10 s.
   let machinesSaved = 0;
+  // Fleet Monitor's alerts as OS notifications (settings `notifications.monitorAlerts`): once per
+  // alert and state for this run of Fleet, so a reconnect's fresh alerts document repeats nothing.
+  const alertSeen = new Map<string, number>();
+  const alertsSince = Date.now();
   const saveMachines = (view: MachinesView) => {
     machinesSaved = Date.now();
     void saveAgentMachines(dir, agentMachines(view, Date.now())).catch(() => {});
@@ -322,6 +328,14 @@ function startLive(service: FleetService, host: DesktopExtensionHost, dir: strin
         // No page subscribed: it reads the view when it opens.
       }
       if (!view.configured) return;
+      if (view.alerts) {
+        // Paused in the tray: marked seen all the same, so resuming doesn't replay them.
+        const on = settings().notifications.monitorAlerts !== false &&
+          !service.notificationsPaused;
+        for (const n of alertNotifications(view.alerts, alertSeen, alertsSince, Date.now(), on)) {
+          void postNotification(n).catch(() => {});
+        }
+      }
       clearTimeout(machinesPending);
       const wait = 10_000 - (Date.now() - machinesSaved);
       if (wait <= 0) saveMachines(view);
@@ -508,6 +522,22 @@ function controlDeps(): ControlDeps {
     runProgram,
     // The runners API, when configured, takes pool controls instead of the scripts.
     runners: runnersClient(),
+    actor: fleetActor(),
+    dryRun: DRY_RUN,
+  };
+}
+
+/** Fleet Monitor's controls' machine access: the OS dialog, the event log, the hub's admin API. */
+function alertDeps(): AlertControlDeps {
+  const s = svc();
+  const m = machines;
+  return {
+    confirm: async (o) => {
+      if (!extHost) throw new DesktopCapError("unavailable", "no desktop host");
+      return await extHost.confirm(o);
+    },
+    log: (e) => s.logAction(e),
+    hub: m && (MODE.demo || settings().integrations.machines) ? (req) => m.admin(req) : null,
     actor: fleetActor(),
     dryRun: DRY_RUN,
   };
@@ -850,6 +880,16 @@ export default defineDesktopExtension({
         const r = obj(raw);
         return machines.history(String(r.host ?? ""), r.range);
       },
+    },
+    /** Fleet Monitor: acknowledge an alert, or silence its rule on its host for 1 h (the OS dialog). */
+    alertControl: {
+      timeoutMs: false,
+      handler: (raw: unknown) => runAlertControl(alertDeps(), raw),
+    },
+    /** Fleet Monitor: "Add a server", a join token for an hour and its three join lines. */
+    joinToken: {
+      timeoutMs: 30_000,
+      handler: (raw: unknown) => runJoinToken(alertDeps(), raw),
     },
     /** Routing rules: the helper's schema, the rules in force, their preview and history. */
     routingLoad: {
