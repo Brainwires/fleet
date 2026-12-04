@@ -199,8 +199,10 @@ export class Store {
   /** Open (or create) the database at `path` (`:memory:` for tests). */
   static open(path: string): Store {
     const db = new DatabaseSync(path);
-    if (path !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
+    // busy_timeout first: switching to WAL takes a lock another process (the CLI, or the hub
+    // while the CLI starts) may hold for a moment.
     db.exec("PRAGMA busy_timeout = 5000");
+    if (path !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
     db.exec("PRAGMA foreign_keys = ON");
     db.exec(SCHEMA);
     return new Store(db);

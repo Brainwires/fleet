@@ -135,8 +135,22 @@ export function parseNetDev(text: string): { rx: number; tx: number } {
   return { rx, tx };
 }
 
-/** The df arguments of local real filesystems. */
-export const DF_ARGS = ["-kP", "-x", "tmpfs", "-x", "devtmpfs", "-x", "overlay", "-x", "squashfs"];
+/**
+ * The df arguments of local real filesystems. `-a` lists every mount, not one per device as df
+ * picks it (in a container df's pick is often a file bind mount such as /etc/hosts);
+ * `linuxDfRows` then keeps the directories and the first mount of each device.
+ */
+export const DF_ARGS = [
+  "-kPa",
+  "-x",
+  "tmpfs",
+  "-x",
+  "devtmpfs",
+  "-x",
+  "overlay",
+  "-x",
+  "squashfs",
+];
 
 /**
  * The df rows of the host. With a root, only the rows at or below it, the prefix stripped (the
@@ -149,6 +163,69 @@ export function hostDfRows(rows: DfRow[], root: string): DfRow[] {
   for (const row of rows) {
     if (row.mount === r) out.push({ ...row, mount: "/" });
     else if (row.mount.startsWith(`${r}/`)) out.push({ ...row, mount: row.mount.slice(r.length) });
+  }
+  return out;
+}
+
+/** df sources that are never a disk: pseudo and virtual filesystems df may still list. */
+export const PSEUDO_FS = new Set([
+  "tmpfs",
+  "devtmpfs",
+  "overlay",
+  "squashfs",
+  "shm",
+  "none",
+  "proc",
+  "sysfs",
+  "cgroup",
+  "cgroup2",
+  "udev",
+  "devpts",
+  "mqueue",
+  "ramfs",
+  "efivarfs",
+  "nsfs",
+  "lxcfs",
+  "binfmt_misc",
+  "tracefs",
+  "debugfs",
+  "securityfs",
+  "pstore",
+  "bpf",
+  "autofs",
+  "hugetlbfs",
+  "configfs",
+  "fusectl",
+]);
+
+/** Mount points of the kernel's own trees: never a disk. */
+const PSEUDO_MOUNT = /^\/(proc|sys|dev)(\/|$)/;
+
+/**
+ * The df rows that are disks: mount points that are directories (a container's file bind mounts,
+ * `/etc/hosts` and the like, are files; `isDir` answering null keeps the row), under the root
+ * (`hostDfRows`), not a pseudo filesystem, and one row per device (the first wins: bind mounts and
+ * subvolumes of one device would count it twice).
+ */
+export async function linuxDfRows(
+  rows: DfRow[],
+  root: string,
+  isDir?: (path: string) => Promise<boolean | null>,
+): Promise<DfRow[]> {
+  const dirs: DfRow[] = [];
+  for (const row of rows) {
+    if (isDir && (await isDir(row.mount)) === false) continue;
+    dirs.push(row);
+  }
+  const seen = new Set<string>();
+  const out: DfRow[] = [];
+  for (const row of hostDfRows(dirs, root)) {
+    if (PSEUDO_FS.has(row.fs) || row.fs.startsWith("fuse.lxcfs") || PSEUDO_MOUNT.test(row.mount)) {
+      continue;
+    }
+    if (seen.has(row.fs)) continue;
+    seen.add(row.fs);
+    out.push(row);
   }
   return out;
 }
@@ -283,6 +360,67 @@ export function parseCpuModel(text: string): string {
   return "";
 }
 
+/** Arm cores by `CPU implementer` + `CPU part` (/proc/cpuinfo on aarch64 names no model). */
+const ARM_PARTS: Record<string, string> = {
+  "0x41/0xd03": "Arm Cortex-A53",
+  "0x41/0xd04": "Arm Cortex-A35",
+  "0x41/0xd05": "Arm Cortex-A55",
+  "0x41/0xd07": "Arm Cortex-A57",
+  "0x41/0xd08": "Arm Cortex-A72",
+  "0x41/0xd09": "Arm Cortex-A73",
+  "0x41/0xd0a": "Arm Cortex-A75",
+  "0x41/0xd0b": "Arm Cortex-A76",
+  "0x41/0xd0c": "Arm Neoverse-N1",
+  "0x41/0xd0d": "Arm Cortex-A77",
+  "0x41/0xd40": "Arm Neoverse-V1",
+  "0x41/0xd41": "Arm Cortex-A78",
+  "0x41/0xd46": "Arm Cortex-A510",
+  "0x41/0xd47": "Arm Cortex-A710",
+  "0x41/0xd49": "Arm Neoverse-N2",
+  "0x41/0xd4f": "Arm Neoverse-V2",
+};
+const ARM_IMPLEMENTERS: Record<string, string> = {
+  "0x41": "Arm",
+  "0x42": "Broadcom",
+  "0x43": "Cavium",
+  "0x48": "HiSilicon",
+  "0x4e": "NVIDIA",
+  "0x51": "Qualcomm",
+  "0x61": "Apple",
+  "0xc0": "Ampere",
+};
+
+/** An Arm CPU from /proc/cpuinfo's `CPU implementer` / `CPU part`, or "". */
+export function parseArmCpu(text: string): string {
+  const field = (k: string) =>
+    new RegExp(`^${k}\\s*:\\s*(0x[0-9a-fA-F]+)\\s*$`, "m").exec(text)?.[1].toLowerCase();
+  const impl = field("CPU implementer"), part = field("CPU part");
+  if (!impl) return "";
+  const known = part ? ARM_PARTS[`${impl}/${part}`] : undefined;
+  if (known) return known;
+  const vendor = ARM_IMPLEMENTERS[impl] ?? `implementer ${impl}`;
+  // A virtual machine may report part 0 (Apple's hypervisor does): no part then.
+  return part && Number(part) !== 0 ? `${vendor} (part ${part})` : vendor;
+}
+
+/**
+ * The CPU model for the agent info: /proc/cpuinfo's model line, else the device tree's model (Arm
+ * boards: the board's name), else the Arm implementer and part, else the architecture.
+ */
+export function linuxCpuModel(
+  cpuinfo: string | null,
+  deviceTreeModel: string | null,
+  arch: string,
+): string {
+  const named = cpuinfo ? parseCpuModel(cpuinfo) : "";
+  if (named) return named;
+  // The device tree's strings end in NUL.
+  const board = deviceTreeModel?.replace(/\0/g, "").trim();
+  if (board) return board;
+  const arm = cpuinfo ? parseArmCpu(cpuinfo) : "";
+  return arm || arch;
+}
+
 // ---- the probe set ----
 
 export function createLinuxProber(d: ProbeDeps, root = "", version = ""): Prober {
@@ -327,7 +465,7 @@ export function createLinuxProber(d: ProbeDeps, root = "", version = ""): Prober
     guarded(plog, "disk", [] as Sample["disk"], async () => {
       const r = await d.run("df", DF_ARGS, 5_000);
       if (!r || !r.stdout.trim()) throw new Error("df didn't run");
-      return dfDisks(hostDfRows(parseDfKP(r.stdout), root));
+      return dfDisks(await linuxDfRows(parseDfKP(r.stdout), root, d.isDir));
     });
   const temps = () =>
     guarded(plog, "temps", [] as Sample["temps"], async () => parseTemps(await readTemps(d, root)));
@@ -399,10 +537,15 @@ export function createLinuxProber(d: ProbeDeps, root = "", version = ""): Prober
         btime = stat === null ? null : parseProcStat(stat).btime;
       } catch { /* left null */ }
       const hostFile = root ? (await d.readFile(p("/etc/hostname")))?.trim() : "";
+      let dtModel: string | null = null;
+      if (!cpuinfo || !parseCpuModel(cpuinfo)) {
+        dtModel = await d.readFile(p("/sys/firmware/devicetree/base/model")) ??
+          await d.readFile(p("/proc/device-tree/model"));
+      }
       return {
         os: (osText && parseOsRelease(osText)) || "Linux",
         arch: d.arch,
-        cpuModel: cpuinfo ? parseCpuModel(cpuinfo) : "",
+        cpuModel: linuxCpuModel(cpuinfo, dtModel, d.arch),
         host: hostFile || d.hostname(),
         bootAt: btime ? btime * 1000 : null,
         agentVersion: version,

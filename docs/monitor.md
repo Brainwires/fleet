@@ -13,6 +13,96 @@ The contracts are [docs/contracts/monitor-agent.md](contracts/monitor-agent.md) 
 [docs/contracts/monitor-api.md](contracts/monitor-api.md) (the hub's admin API). This page is the
 guide.
 
+## Install
+
+Every [release](https://github.com/Brainwires/fleet/releases/latest) carries both programs as single
+binaries, `fleet-hub-<os>-<arch>` and `fleet-agent-<os>-<arch>`, for `linux-x64`, `linux-arm64`,
+`macos-x64`, `macos-arm64` and `windows-x64` (with `.exe`), listed in the release's `SHA256SUMS`.
+Both also come as multi-arch (amd64, arm64) Docker images, tagged with the version and `latest`:
+`ghcr.io/brainwires/fleet-hub` and `ghcr.io/brainwires/fleet-agent`.
+
+You rarely download the agent by hand: the hub's join line installs the agent of the hub's own
+release on the machine ([Adding a machine](#adding-a-machine)). The agent's own guide is
+[monitor-agent.md](monitor-agent.md).
+
+### The hub as a binary
+
+```sh
+base=https://github.com/Brainwires/fleet/releases/latest/download
+curl -fsSLO "$base/fleet-hub-linux-x64"
+curl -fsSLO "$base/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
+sudo install -m 755 fleet-hub-linux-x64 /usr/local/bin/fleet-hub
+fleet-hub serve --config /etc/fleet-hub/fleet-hub.json
+```
+
+Run it as its own user, under systemd or the like ([Running it](#running-it)).
+
+### The hub in Docker
+
+```sh
+docker run -d --name fleet-hub --restart unless-stopped -p 8790:8790 \
+  -v fleet-hub:/data -v /etc/fleet-hub:/etc/fleet-hub:ro \
+  ghcr.io/brainwires/fleet-hub serve --config /etc/fleet-hub/fleet-hub.json
+docker exec fleet-hub fleet-hub join-token --name web-1 --config /etc/fleet-hub/fleet-hub.json
+```
+
+The image runs `fleet-hub serve` as a non-root user (uid 1993) in `/data`, a volume: without a
+`dataDir` in the config the database, the audit log and the admin token go to
+`/data/fleet-hub-data/` (`docker exec fleet-hub cat /data/fleet-hub-data/admin-token` shows the
+token). The config file has to exist when the hub starts for its changes to be picked up, and it and
+the secret files it names must be readable by uid 1993. Put TLS in front (a reverse proxy at an
+origin root) or give the hub `listen.cert` / `listen.key`.
+
+### The agent in Docker
+
+On a Linux host, the agent can watch the host from a container:
+
+```sh
+docker run -d --name fleet-agent --restart unless-stopped --pid host --network host \
+  -v /:/host:ro -v fleet-agent:/var/lib/fleet-agent \
+  ghcr.io/brainwires/fleet-agent --root /host --hub https://monitor.example.com --join fj_…
+```
+
+It joins on its first start and keeps its identity in the `fleet-agent` volume
+([monitor-agent.md](monitor-agent.md#docker---root-host)).
+
+### Both with Docker Compose
+
+A hub and an agent watching the hub's own host:
+
+```yaml
+services:
+  hub:
+    image: ghcr.io/brainwires/fleet-hub:latest
+    restart: unless-stopped
+    command: ["serve", "--config", "/etc/fleet-hub/fleet-hub.json"]
+    ports: ["8790:8790"]
+    volumes:
+      - fleet-hub:/data
+      - ./fleet-hub:/etc/fleet-hub:ro # fleet-hub.json and its secret files
+  agent:
+    image: ghcr.io/brainwires/fleet-agent:latest
+    restart: unless-stopped
+    command: ["--root", "/host", "--hub", "https://monitor.example.com", "--join", "${FLEET_JOIN}"]
+    pid: host
+    network_mode: host
+    volumes:
+      - /:/host:ro
+      - fleet-agent:/var/lib/fleet-agent
+
+volumes:
+  fleet-hub:
+  fleet-agent:
+```
+
+Start the hub (`docker compose up -d hub`), mint a token
+(`docker compose exec hub fleet-hub join-token --config /etc/fleet-hub/fleet-hub.json`), put it in
+the project's `.env` file (`FLEET_JOIN=fj_…`) and start the agent (`docker compose up -d agent`).
+Once joined, the agent ignores `--join`, and the used token is worth nothing. The repository's
+end-to-end test (`monitor/e2e/`) is a fuller example: a hub, two agents and a fake Slack / webhook
+receiver.
+
 ## The hub
 
 `fleet-hub` is one binary (or `deno task hub` in this repo) with one SQLite file. Commands:
@@ -196,13 +286,14 @@ silence buttons; the admin API is in [docs/contracts/monitor-api.md](contracts/m
 ### Running it
 
 In this repo: `deno task hub` runs `fleet-hub serve` with the permissions it needs (the network, the
-working directory read, `fleet-hub-data/` written); `deno task hub:compile` builds the binary. For a
-server, run the compiled `fleet-hub` as its own user with a `dataDir` and an `adminTokenFile` it
-owns, under systemd or the like, behind TLS (its own or a proxy's at an origin root). The log goes
-to stderr, one line per event, never with a token or secret in it. `<dataDir>/audit.jsonl` records
-every change (join tokens minted, enrolls, revokes, acks, silences) with who did it and when.
+working directory read, `fleet-hub-data/` written); `deno task hub:compile` builds the binary
+(`monitor/compile.sh hub <target> <file>` cross-compiles it as the release does). For a server, run
+the compiled `fleet-hub` as its own user with a `dataDir` and an `adminTokenFile` it owns, under
+systemd or the like, behind TLS (its own or a proxy's at an origin root). The log goes to stderr,
+one line per event, never with a token or secret in it. `<dataDir>/audit.jsonl` records every change
+(join tokens minted, enrolls, revokes, acks, silences) with who did it and when.
 
 ## The agent
 
-_To be written with the agent: `fleet-agent join | run | install | uninstall | status`, the state
-file, the probes per OS, the service install, and `--root /host` for the Docker image._
+`fleet-agent join | run | install | uninstall | status`, the state folder, the probes per OS, the
+service install and the Docker image: [monitor-agent.md](monitor-agent.md).

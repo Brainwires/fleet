@@ -101,9 +101,27 @@ async function openConfig(path: string | null): Promise<LiveConfig> {
   );
 }
 
-async function openStore(cfg: HubConfig): Promise<Store> {
+/**
+ * The database and its WAL files (`-wal`, `-shm`, when present) made 0600: they hold the agents'
+ * keys and every sample. Nothing on Windows (no POSIX modes).
+ */
+export async function restrictDbFiles(path: string, os = Deno.build.os): Promise<void> {
+  if (os === "windows") return;
+  for (const f of [path, `${path}-wal`, `${path}-shm`]) {
+    try {
+      await Deno.chmod(f, 0o600);
+    } catch (e) {
+      if (!(e instanceof Deno.errors.NotFound)) throw e;
+    }
+  }
+}
+
+export async function openStore(cfg: Pick<HubConfig, "dataDir">): Promise<Store> {
   await Deno.mkdir(cfg.dataDir, { recursive: true });
-  return Store.open(`${cfg.dataDir.replace(/\/+$/, "")}/hub.db`);
+  const path = `${cfg.dataDir.replace(/\/+$/, "")}/hub.db`;
+  const store = Store.open(path);
+  await restrictDbFiles(path);
+  return store;
 }
 
 /** The admin token from its file; a new random one (mode 0600) when the file is missing. */

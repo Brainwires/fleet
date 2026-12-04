@@ -37,6 +37,11 @@ export interface ProbeDeps {
   hostname(): string;
   /** `Deno.build.arch`. */
   arch: string;
+  /**
+   * Whether a path is a directory (following symlinks), or null when it can't be told (missing,
+   * no permission). Optional: without it, nothing is dropped for not being a directory.
+   */
+  isDir?: (path: string) => Promise<boolean | null>;
 }
 
 /** One OS's probe set. `sample` never throws: a failed probe leaves its field null or empty. */

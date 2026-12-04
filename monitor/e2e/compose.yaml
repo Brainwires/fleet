@@ -1,0 +1,102 @@
+# Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0.
+#
+# Fleet Monitor's end-to-end test: the hub, two agents (one plain, one watching the Docker host
+# through `--root /host`, `pid: host` and `/` mounted read-only), a fake Slack / webhook receiver,
+# and the checks. Run it with monitor/e2e/run.sh, which sets the variables below; it builds the hub
+# and agent images from the working tree.
+
+name: fleet-e2e
+
+x-deno-image: &deno-image denoland/deno:2.9.8@sha256:a0d88a7fcbd44f062cba2748e19df67d30290ad12aa203c7c1e0b12462c483f0
+
+services:
+  hub:
+    build:
+      context: ../..
+      dockerfile: monitor/hub/Dockerfile
+    image: fleet-hub:e2e
+    command: ["serve", "--config", "/etc/fleet-hub/fleet-hub.json"]
+    volumes:
+      - hub-data:/data
+      - ${E2E_WORK:?run monitor/e2e/run.sh}/hub:/etc/fleet-hub:ro
+
+  receiver:
+    image: *deno-image
+    entrypoint: [
+      "deno",
+      "run",
+      "--allow-net",
+      "--allow-env=E2E_SECRET,E2E_PORT",
+      "/e2e/receiver.ts",
+    ]
+    environment:
+      E2E_SECRET: ${E2E_SECRET:?run monitor/e2e/run.sh}
+    volumes:
+      - ./receiver.ts:/e2e/receiver.ts:ro
+
+  agent-plain:
+    build:
+      context: ../..
+      dockerfile: monitor/agent/Dockerfile
+    image: fleet-agent:e2e
+    command: [
+      "--hub",
+      "http://hub:8790",
+      "--join",
+      "${E2E_TOKEN_PLAIN:-}",
+      "--allow-http",
+      "--name",
+      "e2e-plain",
+    ]
+    volumes:
+      - agent-plain:/var/lib/fleet-agent
+    depends_on: [hub]
+    profiles: [agents]
+
+  agent-host:
+    image: fleet-agent:e2e
+    command: [
+      "--root",
+      "/host",
+      "--hub",
+      "http://hub:8790",
+      "--join",
+      "${E2E_TOKEN_HOST:-}",
+      "--allow-http",
+      "--name",
+      "e2e-host",
+    ]
+    pid: host
+    volumes:
+      - /:/host:ro
+      - agent-host:/var/lib/fleet-agent
+    depends_on: [hub]
+    profiles: [agents]
+
+  check:
+    image: *deno-image
+    entrypoint: [
+      "deno",
+      "run",
+      "--allow-net",
+      "--allow-env",
+      "--allow-read=/hubdata,/work",
+      "--allow-write=/work",
+      "/e2e/check.ts",
+    ]
+    environment:
+      E2E_HUB: http://hub:8790
+      E2E_RECEIVER: http://receiver:8080
+      E2E_ADMIN_TOKEN_FILE: /hubdata/fleet-hub-data/admin-token
+      E2E_CONFIG: /work/fleet-hub.json
+      E2E_AGENTS: e2e-plain,e2e-host
+    volumes:
+      - ./check.ts:/e2e/check.ts:ro
+      - hub-data:/hubdata:ro
+      - ${E2E_WORK:?run monitor/e2e/run.sh}/hub:/work
+    profiles: [check]
+
+volumes:
+  hub-data:
+  agent-plain:
+  agent-host:

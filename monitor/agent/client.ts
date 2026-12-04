@@ -33,7 +33,7 @@ import type { AgentState, PushResult } from "./state.ts";
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
-/** The hub URL normalized (no trailing slash), or why it can't be used. */
+/** The hub URL as its origin (no path, no trailing slash), or why it can't be used. */
 export function checkHubUrl(
   hub: string,
   allowHttp: boolean,
@@ -45,7 +45,13 @@ export function checkHubUrl(
     return { error: `--hub isn't a URL: ${hub}` };
   }
   if (u.username || u.password) return { error: "--hub must not carry a user or password" };
-  if (u.search || u.hash) return { error: "--hub must not carry a query or fragment" };
+  if (u.search || u.hash || /[?#]/.test(hub)) {
+    return { error: "--hub must not carry a query or fragment" };
+  }
+  // The signature covers the request's path, so the hub is served at an origin root.
+  if (u.pathname !== "/") {
+    return { error: `--hub must be the hub's origin, with no path (got ${u.pathname})` };
+  }
   if (u.protocol === "http:") {
     if (!LOCAL_HOSTS.has(u.hostname) && !allowHttp) {
       return {
@@ -57,7 +63,7 @@ export function checkHubUrl(
   } else if (u.protocol !== "https:") {
     return { error: `--hub must be https:// (got ${u.protocol})` };
   }
-  return { url: `${u.origin}${u.pathname.replace(/\/+$/, "")}` };
+  return { url: u.origin };
 }
 
 /** An endpoint of the hub and the path that gets signed (the URL's pathname). */

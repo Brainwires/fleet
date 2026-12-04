@@ -39,8 +39,8 @@ case "$(uname -s)" in
   *) echo "install.sh: unsupported OS: $(uname -s)" >&2; exit 1 ;;
 esac
 case "$(uname -m)" in
-  x86_64|amd64) ARCH=x86_64 ;;
-  aarch64|arm64) ARCH=aarch64 ;;
+  x86_64|amd64) ARCH=x64 ;;
+  aarch64|arm64) ARCH=arm64 ;;
   *) echo "install.sh: unsupported architecture: $(uname -m)" >&2; exit 1 ;;
 esac
 ASSET="fleet-agent-$OS-$ARCH"
@@ -86,7 +86,7 @@ function Install-FleetAgent {
   $ErrorActionPreference = "Stop"
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
   if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64") { throw "install.ps1: unsupported architecture: $env:PROCESSOR_ARCHITECTURE" }
-  $asset = "fleet-agent-windows-x86_64.exe"
+  $asset = "fleet-agent-windows-x64.exe"
   $base = "${releaseBase("$Version")}"
   $tmp = Join-Path ([IO.Path]::GetTempPath()) ("fleet-agent-" + [IO.Path]::GetRandomFileName())
   New-Item -ItemType Directory -Path $tmp | Out-Null
