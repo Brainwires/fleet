@@ -12,8 +12,13 @@
 // - macOS (launchd): the binary at /usr/local/bin/fleet-agent; the LaunchDaemon
 //   `dev.brainwires.fleet-agent` (root in this preview, KeepAlive), bootstrapped into `system`.
 // - Windows: the binary at `%ProgramFiles%\Fleet Agent\fleet-agent.exe`; the state folder's ACL
-//   limited to LocalService, SYSTEM and Administrators (the 0600 of the other OSes); `sc.exe
-//   create FleetAgent` as LocalService, auto start, restart on failure; started.
+//   limited to LocalService, SYSTEM and Administrators (the 0600 of the other OSes); a scheduled
+//   task "Fleet Agent" (`schtasks /Create /XML`) started at boot as LOCAL SERVICE (S-1-5-19), or
+//   SYSTEM (S-1-5-18) with `install --system`, restarted every minute on failure, no time limit;
+//   run at once. A scheduled task rather than a service: a `deno compile` binary can't answer the
+//   Service Control Manager, so `sc.exe` would report it failed (error 1053) and stop it.
+//   LocalService's access to the perf / CIM classes the probes read isn't verified yet; `--system`
+//   is the fallback.
 // The plans never touch the system by themselves: `applyPlan` takes an injected file system and
 // command runner, so tests apply them to fakes.
 
@@ -24,13 +29,16 @@ export const UNIX_BINARY = "/usr/local/bin/fleet-agent";
 export const LAUNCHD_LABEL = "dev.brainwires.fleet-agent";
 export const LAUNCHD_PLIST = `/Library/LaunchDaemons/${LAUNCHD_LABEL}.plist`;
 export const LAUNCHD_LOG = "/Library/Logs/fleet-agent.log";
-export const WIN_SERVICE = "FleetAgent";
+export const WIN_TASK = "Fleet Agent";
+export const SID_LOCAL_SERVICE = "S-1-5-19";
+export const SID_SYSTEM = "S-1-5-18";
 export const DOCS_URL = "https://github.com/Brainwires/fleet/blob/master/docs/monitor-agent.md";
 
 /** One step of a plan. */
 export type Step =
   | { kind: "copy"; from: string; to: string; mode: number }
-  | { kind: "write"; path: string; content: string; mode: number }
+  /** `utf16`: written as UTF-16LE with a BOM (what `schtasks /XML` reads reliably). */
+  | { kind: "write"; path: string; content: string; mode: number; utf16?: boolean }
   | { kind: "mkdir"; path: string; mode: number }
   | { kind: "remove"; path: string; recursive?: boolean }
   /** `unless`: skipped when that command succeeds. `mayFail`: a failure doesn't stop the plan. */
@@ -42,6 +50,8 @@ export interface PlanOptions {
   /** The state folder the service runs with. */
   stateDir: string;
   env: (name: string) => string | undefined;
+  /** Windows only: run the task as SYSTEM instead of LOCAL SERVICE (`install --system`). */
+  system?: boolean;
 }
 
 export function winProgramDir(env: PlanOptions["env"]): string {
@@ -176,13 +186,63 @@ function macUninstall(o: PlanOptions, purge: boolean): Step[] {
 
 // ---- Windows ----
 
-/** The service's command line: the quoted binary, `run`, the quoted state folder. */
-export function winBinPath(o: PlanOptions): string {
-  return `"${winBinary(o.env)}" run --state "${o.stateDir}"`;
+/** Where install keeps the task's XML (next to the binary; uninstall removes the folder). */
+export function winTaskXmlPath(env: PlanOptions["env"]): string {
+  return `${winProgramDir(env)}\\fleet-agent-task.xml`;
+}
+
+/** The task's arguments: `run` and the quoted state folder. */
+export function winTaskArgs(o: PlanOptions): string {
+  return `run --state "${o.stateDir}"`;
+}
+
+/** The Task Scheduler XML: at boot, LOCAL SERVICE (or SYSTEM), restarted on failure, no limit. */
+export function winTaskXml(o: PlanOptions): string {
+  const sid = o.system ? SID_SYSTEM : SID_LOCAL_SERVICE;
+  return `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Fleet Monitor agent: pushes this machine's stats to the hub.</Description>
+    <URI>\\${xml(WIN_TASK)}</URI>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>${sid}</UserId>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>${xml(winBinary(o.env))}</Command>
+      <Arguments>${xml(winTaskArgs(o))}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+`;
 }
 
 function winInstall(o: PlanOptions): Step[] {
+  const xmlPath = winTaskXmlPath(o.env);
   return [
+    // A reinstall: stop the running agent first so its binary can be replaced.
+    { kind: "run", argv: ["schtasks", "/End", "/TN", WIN_TASK], mayFail: true },
     { kind: "mkdir", path: winProgramDir(o.env), mode: 0o755 },
     { kind: "copy", from: o.binary, to: winBinary(o.env), mode: 0o755 },
     { kind: "mkdir", path: o.stateDir, mode: 0o755 },
@@ -201,51 +261,17 @@ function winInstall(o: PlanOptions): Step[] {
         "/T",
       ],
     },
-    {
-      kind: "run",
-      argv: [
-        "sc.exe",
-        "create",
-        WIN_SERVICE,
-        "binPath=",
-        winBinPath(o),
-        "start=",
-        "auto",
-        "obj=",
-        "NT AUTHORITY\\LocalService",
-        "DisplayName=",
-        "Fleet Agent",
-      ],
-    },
-    {
-      kind: "run",
-      argv: [
-        "sc.exe",
-        "description",
-        WIN_SERVICE,
-        "Fleet Monitor agent: pushes this machine's stats to the hub.",
-      ],
-    },
-    {
-      kind: "run",
-      argv: [
-        "sc.exe",
-        "failure",
-        WIN_SERVICE,
-        "reset=",
-        "86400",
-        "actions=",
-        "restart/10000/restart/10000/restart/60000",
-      ],
-    },
-    { kind: "run", argv: ["sc.exe", "start", WIN_SERVICE] },
+    { kind: "write", path: xmlPath, content: winTaskXml(o), mode: 0o644, utf16: true },
+    // /F: a reinstall replaces the task.
+    { kind: "run", argv: ["schtasks", "/Create", "/XML", xmlPath, "/TN", WIN_TASK, "/F"] },
+    { kind: "run", argv: ["schtasks", "/Run", "/TN", WIN_TASK] },
   ];
 }
 
 function winUninstall(o: PlanOptions, purge: boolean): Step[] {
   const steps: Step[] = [
-    { kind: "run", argv: ["sc.exe", "stop", WIN_SERVICE], mayFail: true },
-    { kind: "run", argv: ["sc.exe", "delete", WIN_SERVICE] },
+    { kind: "run", argv: ["schtasks", "/End", "/TN", WIN_TASK], mayFail: true },
+    { kind: "run", argv: ["schtasks", "/Delete", "/TN", WIN_TASK, "/F"] },
     { kind: "remove", path: winProgramDir(o.env), recursive: true },
   ];
   if (purge) steps.push({ kind: "remove", path: o.stateDir, recursive: true });
@@ -305,11 +331,24 @@ export function describePlan(steps: Step[]): string {
   return out.join("\n");
 }
 
+/** `text` as UTF-16LE with a byte order mark, CRLF line ends (Windows' own XML form). */
+export function utf16le(text: string): Uint8Array {
+  const s = `﻿${text.replace(/\r?\n/g, "\r\n")}`;
+  const out = new Uint8Array(s.length * 2);
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    out[i * 2] = c & 0xff;
+    out[i * 2 + 1] = c >> 8;
+  }
+  return out;
+}
+
 /** What applying a plan needs. */
 export interface ApplyDeps {
   copyFile(from: string, to: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
   writeTextFile(path: string, text: string): Promise<void>;
+  writeFile(path: string, bytes: Uint8Array): Promise<void>;
   chmod(path: string, mode: number): Promise<void>;
   mkdir(path: string, mode: number): Promise<void>;
   /** Removes a file or folder; a missing one is fine. */
@@ -339,7 +378,8 @@ export async function applyPlan(
           break;
         }
         case "write":
-          await d.writeTextFile(s.path, s.content);
+          if (s.utf16) await d.writeFile(s.path, utf16le(s.content));
+          else await d.writeTextFile(s.path, s.content);
           if (d.modes) await d.chmod(s.path, s.mode);
           break;
         case "mkdir":

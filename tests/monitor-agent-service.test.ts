@@ -1,7 +1,7 @@
 // Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0.
 //
 // fleet-agent install / uninstall (monitor/agent/service.ts): the systemd unit, the LaunchDaemon
-// plist and the Windows `sc.exe` commands as the spec has them, the printout the user confirms,
+// plist and the Windows scheduled task's XML and `schtasks` commands, the printout the user confirms,
 // and the plans applied to a fake file system and command runner (nothing is installed). Plus the
 // CLI's argument parsing and its version (deno.json's).
 
@@ -18,7 +18,8 @@ import {
   SYSTEMD_UNIT_PATH,
   systemdUnit,
   uninstallPlan,
-  winBinPath,
+  utf16le,
+  winTaskXml,
 } from "../monitor/agent/service.ts";
 import { parseArgs, VERSION } from "../monitor/agent/main.ts";
 import denoJson from "../deno.json" with { type: "json" };
@@ -117,7 +118,7 @@ Deno.test("service: the macOS LaunchDaemon (root, KeepAlive)", () => {
   ]);
 });
 
-Deno.test("service: Windows sc.exe as LocalService with failure restarts, the state ACL", () => {
+Deno.test("service: Windows scheduled task (XML) as LOCAL SERVICE, --system, the state ACL", () => {
   const steps = installPlan("windows", WIN);
   assertEquals(steps.find((s) => s.kind === "copy"), {
     kind: "copy",
@@ -125,37 +126,47 @@ Deno.test("service: Windows sc.exe as LocalService with failure restarts, the st
     to: "C:\\Program Files\\Fleet Agent\\fleet-agent.exe",
     mode: 0o755,
   });
-  assertEquals(
-    winBinPath(WIN),
-    '"C:\\Program Files\\Fleet Agent\\fleet-agent.exe" run --state "C:\\ProgramData\\Fleet Agent"',
-  );
+  const xmlPath = "C:\\Program Files\\Fleet Agent\\fleet-agent-task.xml";
+  const xml = winTaskXml(WIN);
+  assertEquals(steps.find((s) => s.kind === "write"), {
+    kind: "write",
+    path: xmlPath,
+    content: xml,
+    mode: 0o644,
+    utf16: true,
+  });
+  for (
+    const part of [
+      '<?xml version="1.0" encoding="UTF-16"?>',
+      "<BootTrigger>\n      <Enabled>true</Enabled>\n    </BootTrigger>",
+      "<UserId>S-1-5-19</UserId>\n      <RunLevel>LeastPrivilege</RunLevel>",
+      "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+      "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+      "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+      "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+      "<RestartOnFailure>\n      <Interval>PT1M</Interval>\n      <Count>999</Count>\n    </RestartOnFailure>",
+      "<Command>C:\\Program Files\\Fleet Agent\\fleet-agent.exe</Command>",
+      "<Arguments>run --state &quot;C:\\ProgramData\\Fleet Agent&quot;</Arguments>",
+    ]
+  ) assertStringIncludes(xml, part);
+  const sys = winTaskXml({ ...WIN, system: true });
+  assertStringIncludes(sys, "<UserId>S-1-5-18</UserId>");
+  assertFalse(sys.includes("S-1-5-19"));
   const r = runs(steps);
-  assertEquals(r.find((a) => a[1] === "create"), [
-    "sc.exe",
-    "create",
-    "FleetAgent",
-    "binPath=",
-    winBinPath(WIN),
-    "start=",
-    "auto",
-    "obj=",
-    "NT AUTHORITY\\LocalService",
-    "DisplayName=",
-    "Fleet Agent",
+  assertEquals(r[0], ["schtasks", "/End", "/TN", "Fleet Agent"]);
+  assertEquals(r.slice(-2), [
+    ["schtasks", "/Create", "/XML", xmlPath, "/TN", "Fleet Agent", "/F"],
+    ["schtasks", "/Run", "/TN", "Fleet Agent"],
   ]);
-  assertEquals(r.find((a) => a[1] === "failure")?.slice(0, 4), [
-    "sc.exe",
-    "failure",
-    "FleetAgent",
-    "reset=",
-  ]);
-  assertEquals(r.at(-1), ["sc.exe", "start", "FleetAgent"]);
+  assertFalse(r.some((a) => a[0] === "sc.exe"));
   const acl = r.find((a) => a[0] === "icacls")!;
   assert(acl.includes("/inheritance:r") && acl.includes("*S-1-5-19:(OI)(CI)M"));
   assertEquals(runs(uninstallPlan("windows", WIN, false)), [
-    ["sc.exe", "stop", "FleetAgent"],
-    ["sc.exe", "delete", "FleetAgent"],
+    ["schtasks", "/End", "/TN", "Fleet Agent"],
+    ["schtasks", "/Delete", "/TN", "Fleet Agent", "/F"],
   ]);
+  // The XML is written as UTF-16LE with a BOM and CRLF line ends.
+  assertEquals([...utf16le("a\nb")], [0xff, 0xfe, 0x61, 0, 0x0d, 0, 0x0a, 0, 0x62, 0]);
 });
 
 Deno.test("service: the printout shows every file's content and every command", () => {
@@ -166,8 +177,8 @@ Deno.test("service: the printout shows every file's content and every command", 
   assertStringIncludes(text, "(unless id -u fleet-agent succeeds)");
   assertStringIncludes(text, "copy /tmp/fleet-agent -> /usr/local/bin/fleet-agent (mode 0755)");
   assertEquals(
-    argvText(["sc.exe", "DisplayName=", "Fleet Agent"]),
-    "sc.exe DisplayName= 'Fleet Agent'",
+    argvText(["schtasks", "/Run", "/TN", "Fleet Agent"]),
+    "schtasks /Run /TN 'Fleet Agent'",
   );
   assertThrows(() => installPlan("plan9", LINUX), Error, "isn't supported");
 });
@@ -180,6 +191,7 @@ function fakeApply(fail: string[] = [], ok: string[] = []): ApplyDeps & { ops: s
     copyFile: (a, b) => (ops.push(`copy ${a} ${b}`), Promise.resolve()),
     rename: (a, b) => (ops.push(`rename ${a} ${b}`), Promise.resolve()),
     writeTextFile: (p) => (ops.push(`write ${p}`), Promise.resolve()),
+    writeFile: (p, b) => (ops.push(`write ${p} (${b.length} bytes)`), Promise.resolve()),
     chmod: (p, m) => (ops.push(`chmod ${p} ${m.toString(8)}`), Promise.resolve()),
     mkdir: (p) => (ops.push(`mkdir ${p}`), Promise.resolve()),
     remove: (p, r) => (ops.push(`remove ${p}${r ? " -r" : ""}`), Promise.resolve()),
@@ -225,6 +237,13 @@ Deno.test("service: apply runs the steps in order on a fake machine", async () =
   const gone = fakeApply(["launchctl bootout system/dev.brainwires.fleet-agent"]);
   assertEquals(await applyPlan(uninstallPlan("darwin", MAC, true), gone), { ok: true });
   assertEquals(gone.ops.at(-1), `remove ${MAC.stateDir} -r`);
+  // Windows: the task XML goes as bytes (UTF-16LE), then schtasks registers and runs it.
+  const win = fakeApply();
+  assertEquals(await applyPlan(installPlan("windows", WIN), { ...win, modes: false }), {
+    ok: true,
+  });
+  assert(win.ops.some((o) => /^write .*fleet-agent-task\.xml \(\d+ bytes\)$/.test(o)));
+  assertEquals(win.ops.at(-1), "run schtasks /Run /TN Fleet Agent");
   // Reinstalling from the installed binary copies nothing.
   const self = fakeApply([], ["id -u fleet-agent"]);
   await applyPlan(installPlan("linux", { ...LINUX, binary: "/usr/local/bin/fleet-agent" }), self);
@@ -244,6 +263,7 @@ Deno.test("cli: arguments, and the version is deno.json's", () => {
   assertEquals(parseArgs(["join", "--hub"]), "--hub needs a value");
   assertEquals(parseArgs(["join", "--nope"]), "unknown option: --nope");
   assertEquals(parseArgs(["install", "--yes=1"]), "--yes takes no value");
+  assertEquals(parseArgs(["install", "--system"]), { command: "install", flags: { system: true } });
   assertEquals(parseArgs(["run", "extra", "more"]), "unexpected argument: extra");
   assertEquals(VERSION, denoJson.version);
 });

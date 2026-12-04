@@ -12,12 +12,16 @@ Every request after joining is signed with the agent's own Ed25519 key, which ne
 machine. The agent talks to the hub over `https://` only; plain `http://` is refused unless the hub
 is on this machine (`localhost`, `127.0.0.1`, `::1`) or `--allow-http` was given at join.
 
+**The hub URL must be an origin root** (`https://monitor.example.com`), with no path prefix: the
+signature covers the request's path, so a reverse proxy that serves the hub under a prefix and
+strips it would make every signed request fail to verify.
+
 ## Commands
 
 ```sh
 fleet-agent join --hub <url> --token <fj_…> [--name <id>] [--state <dir>] [--allow-http]
 fleet-agent run [--state <dir>] [--root /host] [--hub <url> --join <fj_…> [--name <id>]]
-fleet-agent install [--yes] [--state <dir>]
+fleet-agent install [--yes] [--state <dir>] [--system]
 fleet-agent uninstall [--yes] [--purge] [--state <dir>]
 fleet-agent status [--state <dir>]
 fleet-agent --version
@@ -110,9 +114,19 @@ sudo fleet-agent install
 - **macOS (launchd):** the binary goes to `/usr/local/bin/fleet-agent`; the LaunchDaemon
   `/Library/LaunchDaemons/dev.brainwires.fleet-agent.plist` runs it as root with `KeepAlive`, and is
   bootstrapped into the system domain.
-- **Windows:** the binary goes to `%ProgramFiles%\Fleet Agent\fleet-agent.exe`; the state folder's
-  ACL is limited as above; `sc.exe create FleetAgent` runs it as LocalService, starts it
-  automatically and restarts it on failure. To reinstall, uninstall first.
+- **Windows (Task Scheduler):** the binary goes to `%ProgramFiles%\Fleet Agent\fleet-agent.exe`; the
+  state folder's ACL is limited as above; the task XML is written next to the binary
+  (`fleet-agent-task.xml`, UTF-16) and registered with
+  `schtasks /Create /XML <file> /TN "Fleet Agent" /F`, then started with `schtasks /Run`. The task
+  starts at boot (BootTrigger) as LOCAL SERVICE (`S-1-5-19`, RunLevel LeastPrivilege), with no time
+  limit, restarts every minute on failure (up to 999 times), ignores a second instance, and runs on
+  battery. `uninstall` runs `schtasks /End` then `schtasks /Delete /F`. It is a scheduled task
+  rather than a Windows service because a compiled Deno binary can't answer the Service Control
+  Manager.
+
+  **Not verified yet:** whether LOCAL SERVICE can read the performance counters and CIM classes the
+  Windows probes use. If the samples come back empty, reinstall with `install --system` (Windows
+  only), which runs the task as SYSTEM (`S-1-5-18`) instead.
 
 ## Docker (`--root /host`)
 
@@ -161,5 +175,5 @@ than 5 seconds to answer.
 `LOCALAPPDATA`, `USERPROFILE`, `ProgramData`, `ProgramFiles`), and running only the probes' and the
 service managers' programs (`df`, `getconf`, `nvidia-smi`, `sysctl`, `top`, `vm_stat`,
 `memory_pressure`, `netstat`, `ps`, `sw_vers`, `powershell`, `fltmc`, `id`, `useradd`, `userdel`,
-`chown`, `systemctl`, `launchctl`, `sc.exe`, `icacls`). `deno task agent` runs it from source with
+`chown`, `systemctl`, `launchctl`, `schtasks`, `icacls`). `deno task agent` runs it from source with
 the same grants.

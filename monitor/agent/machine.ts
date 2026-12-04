@@ -149,6 +149,7 @@ export function applyDeps(log: (line: string) => void): ApplyDeps {
     copyFile: (from, to) => Deno.copyFile(from, to),
     rename: (from, to) => Deno.rename(from, to),
     writeTextFile: (path, text) => Deno.writeTextFile(path, text),
+    writeFile: (path, bytes) => Deno.writeFile(path, bytes),
     chmod: (path, mode) => Deno.chmod(path, mode),
     mkdir: (path, mode) => Deno.mkdir(path, { recursive: true, mode }),
     async remove(path, recursive) {

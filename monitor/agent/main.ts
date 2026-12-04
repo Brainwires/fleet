@@ -5,7 +5,7 @@
 //
 //   fleet-agent join --hub <url> --token <fj_…> [--name <id>] [--state <dir>] [--allow-http]
 //   fleet-agent run [--state <dir>] [--root /host] [--hub <url> --join <fj_…> [--name] [--allow-http]]
-//   fleet-agent install [--yes] [--state <dir>]
+//   fleet-agent install [--yes] [--state <dir>] [--system]   (--system: Windows, run as SYSTEM)
 //   fleet-agent uninstall [--yes] [--purge] [--state <dir>]
 //   fleet-agent status [--state <dir>]
 //   fleet-agent --version
@@ -43,12 +43,12 @@ export const USAGE = `fleet-agent ${VERSION}: Fleet Monitor's agent (docs/monito
 
   fleet-agent join --hub <url> --token <fj_…> [--name <id>] [--state <dir>] [--allow-http]
   fleet-agent run [--state <dir>] [--root /host] [--hub <url> --join <fj_…> [--name <id>]]
-  fleet-agent install [--yes] [--state <dir>]
+  fleet-agent install [--yes] [--state <dir>] [--system]
   fleet-agent uninstall [--yes] [--purge] [--state <dir>]
   fleet-agent status [--state <dir>]
   fleet-agent --version`;
 
-const BOOLEAN = new Set(["yes", "purge", "allow-http", "version", "help"]);
+const BOOLEAN = new Set(["yes", "purge", "allow-http", "version", "help", "system"]);
 const VALUED = new Set(["hub", "token", "join", "name", "state", "root"]);
 
 export interface Args {
@@ -227,6 +227,10 @@ function confirm(yes: boolean): boolean {
 
 async function doService(flags: Args["flags"], install: boolean): Promise<number> {
   const os = Deno.build.os;
+  if (flags.system && (os !== "windows" || !install)) {
+    console.error("fleet-agent: --system is for `install` on Windows only");
+    return 2;
+  }
   if (!await machine.privileged()) {
     console.error(
       `fleet-agent: ${install ? "install" : "uninstall"} needs root (sudo) or an elevated shell`,
@@ -250,7 +254,7 @@ async function doService(flags: Args["flags"], install: boolean): Promise<number
   }
   let steps;
   try {
-    const o = { binary, stateDir: dir, env };
+    const o = { binary, stateDir: dir, env, system: flags.system === true };
     steps = install ? installPlan(os, o) : uninstallPlan(os, o, flags.purge === true);
   } catch (e) {
     console.error(`fleet-agent: ${(e as Error).message}`);
