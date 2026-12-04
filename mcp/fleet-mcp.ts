@@ -751,7 +751,7 @@ export const TOOLS = [
       "severity, metric and latest value, message, when it started / resolved, who acknowledged " +
       "it, flapping, silenced, and the channels its notification failed to reach. `state` " +
       "firing (default), resolved (the last 24 h) or all; `host` an agent id or a * / ? glob; " +
-      "`limit` (default 50). Firing first, the most severe first. Read-only: acknowledging and " +
+      '`limit` (default 50). Firing first, the most severe first. USE IT to answer "is anything wrong with the servers". Read-only: acknowledging and ' +
       "silencing are the app's (or the hub's admin API). `monitor: false` when the service sends " +
       "no alerts. " + UNTRUSTED_NOTE,
     inputSchema: {
