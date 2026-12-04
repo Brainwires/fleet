@@ -1,0 +1,9 @@
+{
+  "rules": [
+    {
+      "id": "a",
+      "kind": "absence",
+      "metric": "cpu.pct"
+    }
+  ]
+}

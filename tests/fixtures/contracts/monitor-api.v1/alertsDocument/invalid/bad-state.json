@@ -1,0 +1,30 @@
+{
+  "at": 1796385600000,
+  "alerts": [
+    {
+      "id": 7,
+      "rule": "disk-90",
+      "host": "web-1",
+      "key": "web-1/root",
+      "state": "pending",
+      "severity": "warning",
+      "metric": "disk.usedPct",
+      "value": 93.2,
+      "message": "web-1: disk root used % 93.2 > 90 for 300 s",
+      "startedAt": 1796385600000,
+      "resolvedAt": null,
+      "ackedBy": null,
+      "ackedAt": null,
+      "flapping": false,
+      "notifiedAt": 1796385600000,
+      "deliveries": [
+        {
+          "channel": "ops-slack",
+          "ok": true,
+          "at": 1796385600800
+        }
+      ],
+      "silenced": false
+    }
+  ]
+}

@@ -1,0 +1,56 @@
+{
+  "info": {
+    "os": "Linux 6.1",
+    "arch": "x86_64",
+    "cpuModel": "Example CPU",
+    "host": "web-1",
+    "bootAt": 1796299200000,
+    "agentVersion": "0.1.0"
+  },
+  "samples": [
+    {
+      "t": 1796385600000,
+      "cpu": {
+        "pct": 12.5,
+        "cores": [
+          10,
+          15
+        ],
+        "load": [
+          0.5,
+          0.4,
+          0.3
+        ]
+      },
+      "mem": {
+        "totalMb": 16384,
+        "usedMb": 8192,
+        "availMb": 8192,
+        "pressure": null
+      },
+      "swap": {
+        "usedMb": 0,
+        "totalMb": 2048
+      },
+      "disk": [
+        {
+          "name": "root",
+          "mount": "/",
+          "totalGb": 100,
+          "freeGb": 40
+        }
+      ],
+      "net": {
+        "rxBps": 1000,
+        "txBps": 500
+      },
+      "temps": [
+        {
+          "name": "cpu",
+          "c": 55
+        }
+      ],
+      "gpu": null
+    }
+  ]
+}

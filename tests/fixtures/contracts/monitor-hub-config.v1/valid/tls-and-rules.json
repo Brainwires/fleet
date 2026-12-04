@@ -1,0 +1,29 @@
+{
+  "listen": {
+    "port": 443,
+    "cert": "/etc/fleet-hub/cert.pem",
+    "key": "/etc/fleet-hub/key.pem"
+  },
+  "publicUrl": "https://monitor.example.com/",
+  "rules": [
+    {
+      "id": "cpu-hot",
+      "kind": "threshold",
+      "metric": "cpu.pct",
+      "op": ">=",
+      "value": 95,
+      "forS": 600,
+      "hosts": [
+        "web-*",
+        "db-?"
+      ],
+      "severity": "critical",
+      "renotifyS": 3600
+    },
+    {
+      "id": "quiet",
+      "kind": "absence",
+      "forS": 60
+    }
+  ]
+}

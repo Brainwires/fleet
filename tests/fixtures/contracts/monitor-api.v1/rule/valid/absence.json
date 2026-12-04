@@ -1,0 +1,11 @@
+{
+  "id": "host-down",
+  "kind": "absence",
+  "forS": 120,
+  "hosts": [
+    "*"
+  ],
+  "severity": "critical",
+  "channels": [],
+  "renotifyS": 3600
+}

@@ -1,0 +1,7 @@
+{
+  "rule": "disk-90",
+  "host": "web-1",
+  "forS": 3600,
+  "reason": "resizing the volume",
+  "by": "jo"
+}

@@ -1,0 +1,10 @@
+{
+  "token": "fj_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "expiresAt": 1796389200000,
+  "name": null,
+  "commands": {
+    "sh": "curl -fsSL https://monitor.example.com/install.sh | sudo sh -s -- --hub https://monitor.example.com --join fj_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "powershell": "iwr -useb https://monitor.example.com/install.ps1 | iex; Install-FleetAgent -Hub https://monitor.example.com -Join fj_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "docker": "docker run -d --name fleet-agent --restart unless-stopped --pid host --network host -v /:/host:ro -v fleet-agent:/var/lib/fleet-agent ghcr.io/brainwires/fleet-agent:1.2.3 --root /host --hub https://monitor.example.com --join fj_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  }
+}

@@ -4,7 +4,8 @@
 // draft 2020-12 within the subset tests/json-schema.ts validates; every conformance fixture in
 // tests/fixtures/contracts/ is accepted (valid/) or refused (invalid/) by its schema; Fleet's own
 // parsers accept every valid fixture; the requests Fleet builds conform; and the error-code table in
-// docs/contracts/runners-api.md is the one lib/runners-api.ts maps. No network.
+// docs/contracts/runners-api.md is the one lib/runners-api.ts maps; and fleet-hub (monitor/hub) reads
+// every valid monitor fixture and refuses every invalid one, while what it answers conforms. No network.
 //
 // Fixture layout (plain JSON, for the runner side's tests too):
 //   tests/fixtures/contracts/<schema>/{valid,invalid}/*.json         the schema's root
@@ -45,6 +46,11 @@ import {
   toJsonRun,
 } from "../lib/runners-api.ts";
 import { parseLauncherName } from "../lib/runner-logs.ts";
+import { parseMachinesDoc, parseSeries } from "../lib/machines.ts";
+import { validateConfig } from "../monitor/hub/config.ts";
+import { parseInfo, parseSample } from "../monitor/hub/server.ts";
+import { webhookBody } from "../monitor/hub/channels.ts";
+import { enroll, makeHub, push, sample, T0 } from "./monitor-hub-helpers.ts";
 
 const ROOT = new URL("../", import.meta.url);
 const FIXTURES = new URL("tests/fixtures/contracts/", ROOT);
@@ -140,6 +146,9 @@ Deno.test("contracts: every schema is draft 2020-12, licensed, and within the va
   assertEquals(names, [
     "ci-audit-line.v1",
     "ci-notice-line.v1",
+    "monitor-agent-api.v1",
+    "monitor-api.v1",
+    "monitor-hub-config.v1",
     "pool-health.v1",
     "pool-state.v1",
     "runners-api.v1",
@@ -355,5 +364,162 @@ Deno.test("contracts: the error-code table in the doc is the one Fleet maps", as
   for (const e of API_ERRORS) {
     const row = new RegExp(`\\|\\s*\`${e.code}\`\\s*\\|\\s*${e.status}\\s*\\|\\s*${e.exit}\\s*\\|`);
     assert(row.test(doc), `docs/contracts/runners-api.md has no row for ${e.code}`);
+  }
+});
+
+// ---- Fleet Monitor: the hub's config, the agent protocol and the admin API ----
+
+Deno.test("contracts: fleet-hub's config validation agrees with monitor-hub-config.v1", () => {
+  for (const f of set("monitor-hub-config.v1").valid) {
+    assert(validateConfig(f.value).ok, `${f.file}: validateConfig refused it`);
+  }
+  for (const f of set("monitor-hub-config.v1").invalid) {
+    assert(!validateConfig(f.value).ok, `${f.file}: validateConfig accepted it`);
+  }
+});
+
+Deno.test("contracts: fleet-hub reads every valid agent-protocol fixture, bounded, still conforming", async () => {
+  const root = await loadSchema("monitor-agent-api.v1");
+  const conforms = (v: unknown, def: string, file: string) =>
+    assertEquals(validate(v, { $ref: `#/$defs/${def}` }, root), [], file);
+  for (const f of set("monitor-agent-api.v1/sample").valid) {
+    const s = parseSample(f.value);
+    assert(s, `${f.file}: parseSample refused it`);
+    conforms(s, "sample", `${f.file} after parseSample`);
+    assertEquals(s.t, (f.value as { t: number }).t, f.file);
+  }
+  for (const f of set("monitor-agent-api.v1/agentInfo").valid) {
+    const i = parseInfo(f.value);
+    assert(i, `${f.file}: parseInfo refused it`);
+    conforms(i, "agentInfo", `${f.file} after parseInfo`);
+  }
+  for (const f of set("monitor-agent-api.v1/enrollRequest").valid) {
+    assert(parseInfo((f.value as { info: unknown }).info), f.file);
+  }
+  for (const f of set("monitor-agent-api.v1/pushRequest").valid) {
+    for (const raw of (f.value as { samples: unknown[] }).samples) assert(parseSample(raw), f.file);
+  }
+});
+
+Deno.test("contracts: what fleet-hub answers conforms to its schemas and to Fleet's readers", async () => {
+  const agentApi = await loadSchema("monitor-agent-api.v1");
+  const adminApi = await loadSchema("monitor-api.v1");
+  const check = (root: Schema, v: unknown, def: string) =>
+    assertEquals(validate(v, { $ref: `#/$defs/${def}` }, root), [], def);
+  const hub = makeHub({}, [
+    {
+      id: "cpu",
+      kind: "threshold",
+      metric: "cpu.pct",
+      op: ">",
+      value: 50,
+      forS: 0,
+      hosts: ["*"],
+      severity: "warning",
+      channels: [],
+      renotifyS: null,
+    },
+  ]);
+  try {
+    // The agent protocol's answers.
+    const minted = await (await hub.admin("POST", "/api/monitor/v1/join-tokens", { name: "web-1" }))
+      .json();
+    check(adminApi, minted, "joinTokenResponse");
+    const a = await enroll(hub, "web-1", minted.token);
+    const pushed = await push(hub, a, [sample(T0, { cpu: { pct: 90, cores: [90], load: null } })]);
+    check(agentApi, pushed, "pushAnswer");
+    const bad = await hub.request("POST", "/api/agent/v1/enroll", {
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        token: minted.token,
+        publicKey: a.keys.publicKey,
+        name: "x",
+        info: {},
+      }),
+    });
+    check(agentApi, await bad.json(), "error");
+    // The machines API, as Fleet reads it.
+    const machines = await (await hub.admin("GET", "/api/telemetry/machines")).json();
+    const doc = parseMachinesDoc(machines);
+    assert(doc && doc.machines.length === 1 && doc.machines[0].online, "Fleet reads the document");
+    assertEquals(doc.machines[0].latest?.cpu.pct, 90);
+    const history = await (await hub.admin("GET", "/api/telemetry/history?host=web-1&range=1h"))
+      .json();
+    const series = parseSeries(history);
+    assert(series && series.t.length === 1, "Fleet reads the history");
+    // The admin API.
+    check(
+      adminApi,
+      await (await hub.request("GET", "/api/monitor/v1/health")).json(),
+      "healthResponse",
+    );
+    check(adminApi, await (await hub.request("GET", "/api/monitor/v1/agents")).json(), "error");
+    const agents = await (await hub.admin("GET", "/api/monitor/v1/agents")).json();
+    check(adminApi, agents, "agentsResponse");
+    check(adminApi, agents.agents[0], "agent");
+    const alerts = await (await hub.admin("GET", "/api/monitor/v1/alerts?state=all")).json();
+    check(adminApi, alerts, "alertsDocument");
+    assertEquals(alerts.alerts.length, 1, "the cpu rule fired");
+    check(adminApi, hub.engine.document(), "alertsDocument");
+    const ack =
+      await (await hub.admin("POST", `/api/monitor/v1/alerts/${alerts.alerts[0].id}/ack`, {
+        by: "jo",
+      })).json();
+    check(adminApi, ack, "ackResponse");
+    const silence = await (await hub.admin("POST", "/api/monitor/v1/silences", {
+      host: "web-*",
+      forS: 60,
+      reason: "test",
+      by: "jo",
+    })).json();
+    check(adminApi, silence, "silenceResponse");
+    check(
+      adminApi,
+      await (await hub.admin("GET", "/api/monitor/v1/silences")).json(),
+      "silencesResponse",
+    );
+    check(
+      adminApi,
+      await (await hub.admin("DELETE", `/api/monitor/v1/silences/${silence.silence.id}`)).json(),
+      "deleteResponse",
+    );
+    const rules = await (await hub.admin("GET", "/api/monitor/v1/rules")).json();
+    check(adminApi, rules, "rulesResponse");
+    check(
+      adminApi,
+      await (await hub.admin("GET", "/api/monitor/v1/config/check")).json(),
+      "configCheckResponse",
+    );
+    check(
+      adminApi,
+      await (await hub.admin("DELETE", "/api/monitor/v1/agents/web-1")).json(),
+      "revokeResponse",
+    );
+    // The webhook channel's payload.
+    assertEquals(hub.notifications.length, 1);
+    check(adminApi, JSON.parse(webhookBody(hub.notifications[0])), "webhookPayload");
+  } finally {
+    hub.close();
+  }
+});
+
+Deno.test("contracts: the error-code tables in the monitor docs are the ones the schemas list", async () => {
+  for (
+    const [schema, doc] of [
+      ["monitor-agent-api.v1", "docs/contracts/monitor-agent.md"],
+      ["monitor-api.v1", "docs/contracts/monitor-api.md"],
+    ] as const
+  ) {
+    const text = await Deno.readTextFile(new URL(doc, ROOT));
+    const defs = (await loadSchema(schema)).$defs as Record<
+      string,
+      { properties: { error: { enum: string[] } } }
+    >;
+    for (const code of defs.error.properties.error.enum) {
+      assert(
+        new RegExp(`\\|\\s*\`${code}\`\\s*\\|`).test(text),
+        `${doc} has no row for ${code}`,
+      );
+    }
   }
 });

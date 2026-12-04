@@ -1,0 +1,13 @@
+{
+  "id": "disk-90",
+  "kind": "threshold",
+  "metric": "disk.usedPct",
+  "op": ">",
+  "value": 90,
+  "forS": 300,
+  "severity": "warning",
+  "channels": [
+    "ops-slack"
+  ],
+  "renotifyS": null
+}

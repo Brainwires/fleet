@@ -16,7 +16,9 @@
     "icons": "deno run --allow-write=icons,public tools/make-icons.ts",
     "hooks": "deno run --no-config --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR --allow-run=deno tools/dev-task.ts hooks",
     "mcp": "deno run --no-config --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR --allow-run=deno tools/dev-task.ts mcp",
-    "stream": "deno run --no-config --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR --allow-run=deno tools/dev-task.ts stream"
+    "stream": "deno run --no-config --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR --allow-run=deno tools/dev-task.ts stream",
+    "hub": "deno run --allow-net --allow-read=. --allow-write=fleet-hub-data monitor/hub/main.ts serve",
+    "hub:compile": "deno compile --output dist/fleet-hub --allow-net --allow-read --allow-write monitor/hub/main.ts"
   },
   "minimumDependencyAge": {
     "exclude": [

@@ -4,17 +4,19 @@
 
 Fleet reads and drives things it doesn't own: a runners service (scheduler or dispatcher), a
 machines service, a pool-health variable a watchdog publishes, a webhook receiver's spool, and the
-`ci` MCP server's ledger. Each is a contract, written down here so either side can change without
-breaking the other. These documents are normative; the user guides elsewhere in `docs/` link to
-them.
+`ci` MCP server's ledger; Fleet Monitor's hub and agent talk to each other and to Fleet. Each is a
+contract, written down here so either side can change without breaking the other. These documents
+are normative; the user guides elsewhere in `docs/` link to them.
 
-| Contract                               | Version | What                                                                                                     | Schema                                                                                                                               |
-| -------------------------------------- | ------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| [Runners admin API](runners-api.md)    | v1      | Pool state, pause / resume, host drain, routing rules, runner settings, launcher logs, events, over HTTP | [`runners-api.v1`](../../schemas/runners-api.v1.schema.json), [`pool-state.v1`](../../schemas/pool-state.v1.schema.json)             |
-| [Machines API](machines-api.md)        | v1      | Hardware telemetry per machine: the live stream, the machines document, history                          | (in the document)                                                                                                                    |
-| [Pool-health variable](pool-health.md) | v1      | Health per label and per pool, routing per label, alerts, as an organization Actions variable            | [`pool-health.v1`](../../schemas/pool-health.v1.schema.json)                                                                         |
-| [Webhook spool](webhook-spool.md)      | v1      | `events.jsonl`: verified workflow_job / workflow_run deliveries                                          | [`webhook-spool-line.v1`](../../schemas/webhook-spool-line.v1.schema.json)                                                           |
-| [CI ledger](ci-ledger.md)              | v1      | `ci-audit.log` and `ci-notices.jsonl`: the `ci` server's audit and watch notices                         | [`ci-audit-line.v1`](../../schemas/ci-audit-line.v1.schema.json), [`ci-notice-line.v1`](../../schemas/ci-notice-line.v1.schema.json) |
+| Contract                                   | Version | What                                                                                                     | Schema                                                                                                                                   |
+| ------------------------------------------ | ------- | -------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| [Runners admin API](runners-api.md)        | v1      | Pool state, pause / resume, host drain, routing rules, runner settings, launcher logs, events, over HTTP | [`runners-api.v1`](../../schemas/runners-api.v1.schema.json), [`pool-state.v1`](../../schemas/pool-state.v1.schema.json)                 |
+| [Machines API](machines-api.md)            | v1      | Hardware telemetry per machine: the live stream, the machines document, history                          | (in the document)                                                                                                                        |
+| [Pool-health variable](pool-health.md)     | v1      | Health per label and per pool, routing per label, alerts, as an organization Actions variable            | [`pool-health.v1`](../../schemas/pool-health.v1.schema.json)                                                                             |
+| [Webhook spool](webhook-spool.md)          | v1      | `events.jsonl`: verified workflow_job / workflow_run deliveries                                          | [`webhook-spool-line.v1`](../../schemas/webhook-spool-line.v1.schema.json)                                                               |
+| [CI ledger](ci-ledger.md)                  | v1      | `ci-audit.log` and `ci-notices.jsonl`: the `ci` server's audit and watch notices                         | [`ci-audit-line.v1`](../../schemas/ci-audit-line.v1.schema.json), [`ci-notice-line.v1`](../../schemas/ci-notice-line.v1.schema.json)     |
+| [Monitor agent protocol](monitor-agent.md) | v1      | Fleet Monitor's agent ↔ hub: enroll with a join token, signed pushes of samples                          | [`monitor-agent-api.v1`](../../schemas/monitor-agent-api.v1.schema.json)                                                                 |
+| [Monitor admin API](monitor-api.md)        | v1      | `fleet-hub`'s admin API: agents, join tokens, alerts, silences, rules; its config file                   | [`monitor-api.v1`](../../schemas/monitor-api.v1.schema.json), [`monitor-hub-config.v1`](../../schemas/monitor-hub-config.v1.schema.json) |
 
 ## Schemas and fixtures
 

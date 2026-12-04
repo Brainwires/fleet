@@ -1,0 +1,8 @@
+{
+  "id": 3,
+  "rule": null,
+  "host": "web-*",
+  "reason": "deploy",
+  "by": "jo",
+  "createdAt": 1796385600000
+}
