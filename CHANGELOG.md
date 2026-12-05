@@ -8,6 +8,8 @@ All notable changes to Fleet are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-04
+
 ### Changed
 
 - **ci_cancel: a superseded dispatch on a protected branch.** Your own `workflow_dispatch` run on a
