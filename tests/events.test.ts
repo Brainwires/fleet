@@ -442,6 +442,15 @@ Deno.test("events: an alert that stays raised is logged once; a new reason, its 
   // Another pool, and another alert on this pool: each logged once.
   assertEquals(step(62, { at: at(62), pool: "win-amd64", msg: reroute }), [reroute]);
   assertEquals(step(182, { at: at(182), pool: "win-amd64", msg: reroute }), []);
+  // A one-off line about another run (a spill, a re-route) is a new alert, not a repeat.
+  const spill = (run: number, rel: string) =>
+    `spilled to GitHub: Brainwires/rtci run ${run} (branch rel/${rel}) job 'Test (macOS, default features)' was queued 38m`;
+  assertEquals(step(63, { at: at(63), pool: "mac-aarch64", msg: spill(47378498203, "0.6.5") }), [
+    spill(47378498203, "0.6.5"),
+  ]);
+  assertEquals(step(64, { at: at(64), pool: "mac-aarch64", msg: spill(47470351452, "0.6.6") }), [
+    spill(47470351452, "0.6.6"),
+  ]);
   // The words changed beyond their numbers: a meaningful change, logged.
   const ram = blocked(15, 1, "waiting for RAM: 14 of 16 GB in use");
   assertEquals(step(190, { at: at(190), pool: "mac-aarch64", msg: ram }), [ram]);
