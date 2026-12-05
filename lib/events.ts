@@ -180,14 +180,15 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
 /**
- * An alert's signature: its words without their numbers (counts, minutes, ids, times), lowercased,
- * so "BLOCKED for 15 min" and "BLOCKED for 45 min" are one alert and a new reason is another.
+ * An alert's signature: its words without their numbers (counts, minutes, ids, times; a name like
+ * arm64 keeps its digits), lowercased,
+ * so "BLOCKED for 15 min" and "BLOCKED for 45 min" are one alert and a new reason is another. A
+ * run id stays: it names one occurrence, so a spill or re-route of another run is a new alert, not
+ * a repeat of the last one (the same run's re-raise still is).
  */
 export function alertSignature(msg: string): string {
-  return msg.toLowerCase().replace(/\d+(?:[.:]\d+)*/g, "#").replace(/\s+/g, " ").trim().slice(
-    0,
-    160,
-  );
+  return msg.toLowerCase().replace(/(?<!\brun )\b\d+(?:[.:]\d+)*/g, "#").replace(/\s+/g, " ")
+    .trim().slice(0, 160);
 }
 
 /** The original alert a RECOVERED line names (`… (raised N min ago: <alert>`), or `null`. */

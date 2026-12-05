@@ -15,6 +15,14 @@ All notable changes to Fleet are documented here. The format is based on
   of the same workflow on that branch, so a dispatch's concurrency group no longer holds the new
   gate until the stale one finishes. Push runs and runs on the tip are still never cancelled.
 
+### Fixed
+
+- **One-off scheduler alerts were hidden for a day.** Fleet logs a standing alert once until it
+  recovers, matching alerts with their numbers blanked. That also blanked run ids, so a "spilled to
+  GitHub" or re-route line about one run counted as a repeat of the last one about another run and
+  was dropped. The run id now stays in the match: the same run's re-raise is still logged once,
+  another run's alert is logged.
+
 ## [0.2.0] - 2026-12-04
 
 ### Added
