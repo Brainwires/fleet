@@ -3047,7 +3047,7 @@ function runnerLogArgs(a) {
 }
 
 // mcp/fleet-mcp.ts
-var SERVER_VERSION = "0.2.0";
+var SERVER_VERSION = "0.2.1";
 var WAIT_POLL_MS = 2e3;
 var WATCH_SAFETY_MS = 15e3;
 var PROGRESS_MS = 25e3;

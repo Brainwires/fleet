@@ -2817,10 +2817,13 @@ var CiTools = class {
       this.ownership()
     ]);
     if (run.status === "completed") throw new Refusal(`run ${runId} already completed`);
-    if (isProtectedRun(repo, run, await this.repoDefault(repo, signal), s)) {
-      throw new Refusal(`run ${runId} is on protected branch ${run.head_branch}: never cancelled here`);
-    }
     const own = owners.get(runId) ?? null;
+    if (isProtectedRun(repo, run, await this.repoDefault(repo, signal), s)) {
+      const why = await this.#supersededDispatch(repo, run, own, owner, supersededBy, signal);
+      if (why !== null) {
+        throw new Refusal(`run ${runId} is on protected branch ${run.head_branch}: never cancelled here${why}`);
+      }
+    }
     if (own && own.owner !== owner && supersededBy === null) {
       throw new Refusal(`run ${runId} belongs to ${own.owner} (${own.purpose}): pass superseded_by with the run that replaces it, or ask its owner`);
     }
@@ -2829,6 +2832,35 @@ var CiTools = class {
       run,
       own
     };
+  }
+  /**
+   * The one exception to "never on a protected branch": the caller's own workflow_dispatch run on
+   * a commit that is no longer the branch's tip, with `superseded_by` naming a newer run of the
+   * same workflow on the same branch at another commit. A dispatch's concurrency group otherwise
+   * holds the newer run until the stale one finishes. null when the exception holds, else why not
+   * (appended to the refusal).
+   */
+  async #supersededDispatch(repo, run, own, owner, by, signal) {
+    if (run.event !== "workflow_dispatch") return "";
+    if (own?.owner !== owner) return " (only its own dispatcher may cancel a superseded dispatch)";
+    if (by === null) {
+      return " (a superseded dispatch of yours: pass superseded_by with the newer run)";
+    }
+    let newer;
+    try {
+      newer = await this.run(repo, by, signal);
+    } catch (err) {
+      if (err instanceof GitHubError && err.kind === "not-found") {
+        return ` (superseded_by ${by} is not a run of ${repo})`;
+      }
+      throw err;
+    }
+    if (newer.id === run.id || newer.workflow_id !== run.workflow_id || newer.head_branch !== run.head_branch || newer.head_sha === run.head_sha || !(Date.parse(newer.created_at) > Date.parse(run.created_at))) {
+      return ` (superseded_by ${by} isn't a newer run of the same workflow on this branch at another commit)`;
+    }
+    const ref = await this.deps.github.get(`/repos/${repo}/git/ref/heads/${run.head_branch ?? ""}`, signal);
+    if (ref.object?.sha === run.head_sha) return " (it is on the branch's tip)";
+    return null;
   }
   async #checkSuperseding(repo, runId, by, signal) {
     if (by === runId) throw new Refusal("superseded_by is this run");
@@ -3431,7 +3463,7 @@ if (false) {
 }
 
 // mcp/ci-mcp.ts
-var SERVER_VERSION = "0.2.0";
+var SERVER_VERSION = "0.2.1";
 var TOOL_DEADLINE_MS = 55e3;
 var MAX_WAIT_S2 = 300;
 var DEFAULT_WAIT_S2 = 120;
@@ -3707,7 +3739,7 @@ var TOOLS2 = [
   },
   {
     name: "ci_cancel",
-    description: "Cancel a run, guarded: refused on a protected branch (the repo's default branch and Fleet's protected-branch rules), and refused for a run another agent dispatched unless `superseded_by` names the run that replaces it. `reason` is required and logged (audit log and a Fleet event). Never cancel a default-branch run (it is refused); never `gh run cancel` around this.",
+    description: "Cancel a run, guarded: refused on a protected branch (the repo's default branch and Fleet's protected-branch rules; the one exception is your own workflow_dispatch run on a commit that is no longer the branch's tip, with `superseded_by` naming a newer run of the same workflow on that branch), and refused for a run another agent dispatched unless `superseded_by` names the run that replaces it. `reason` is required and logged (audit log and a Fleet event). Never `gh run cancel` around this.",
     inputSchema: {
       type: "object",
       properties: {

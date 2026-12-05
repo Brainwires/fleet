@@ -50,7 +50,7 @@ import {
 } from "./ci-tools.ts";
 import { UNTRUSTED_NOTE } from "./fleet-mcp.ts";
 
-const SERVER_VERSION = "0.2.0";
+const SERVER_VERSION = "0.2.1";
 
 /** Every tool but ci_wait answers within this (the contract says 60 s). */
 const TOOL_DEADLINE_MS = 55_000;
@@ -250,9 +250,11 @@ export const TOOLS = [
     name: "ci_cancel",
     description:
       "Cancel a run, guarded: refused on a protected branch (the repo's default branch and " +
-      "Fleet's protected-branch rules), and refused for a run another agent dispatched unless " +
+      "Fleet's protected-branch rules; the one exception is your own workflow_dispatch run on a " +
+      "commit that is no longer the branch's tip, with `superseded_by` naming a newer run of the " +
+      "same workflow on that branch), and refused for a run another agent dispatched unless " +
       "`superseded_by` names the run that replaces it. `reason` is required and logged (audit log " +
-      "and a Fleet event). Never cancel a default-branch run (it is refused); never `gh run " +
+      "and a Fleet event). Never `gh run " +
       "cancel` around this.",
     inputSchema: {
       type: "object",
