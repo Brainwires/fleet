@@ -8,6 +8,8 @@ All notable changes to Fleet are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-07
+
 ### Fixed
 
 - **One failed safety poll no longer marks everything stale.** With webhooks live, the 15-minute
