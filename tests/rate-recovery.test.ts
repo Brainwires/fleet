@@ -288,3 +288,107 @@ async function assertRejectsGh(fn: () => Promise<unknown>): Promise<GitHubError>
   }
   throw new Error("did not reject");
 }
+
+Deno.test("service: with webhooks live a failed safety poll isn't stale data, and a 5xx is retried in a minute, backing off", async () => {
+  const clock = fakeClock(NOW);
+  let failing = false;
+  const polls: number[] = [];
+  const healthy = fakeFetch(standardRoutes(), {
+    remaining: 4800,
+    limit: 5000,
+    reset: Math.floor(NOW / 1000) + 24 * 3600,
+  });
+  const fetch = ((input: string, init?: RequestInit) => {
+    // A poll's requests all go out at one clock time: a new time is a new poll.
+    if (polls.at(-1) !== clock.now()) polls.push(clock.now());
+    if (!failing) return healthy.fetch(input, init);
+    return Promise.resolve(
+      new Response(JSON.stringify({ message: "Server Error" }), { status: 502 }),
+    );
+  }) as typeof globalThis.fetch;
+  const svc = createFleetService({
+    ghToken: () => Promise.resolve(TOKEN),
+    secrets: {
+      get: () => Promise.resolve(null),
+      set: () => Promise.resolve(),
+      delete: () => Promise.resolve(),
+    },
+    fetch,
+    now: clock.now,
+    notify: () => {},
+    load: () => Promise.resolve(null),
+    save: () => Promise.resolve(),
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    warn: () => {},
+  });
+  svc.setHooksEnabled(true);
+  svc.hookVerified(NOW);
+  await svc.start();
+  await clock.settle();
+  assertEquals(svc.snapshot().poll.ok, true);
+  assertEquals(svc.snapshot().hooks.state, "live");
+  assertEquals(svc.snapshot().poll.intervalMs, RECONCILE_MS, "the safety net's interval");
+
+  // GitHub answers 502 to the safety poll; deliveries keep arriving.
+  failing = true;
+  const failedAt = NOW + 30_000;
+  await clock.advanceTo(failedAt);
+  svc.hookVerified(clock.now());
+  await svc.refresh();
+  assertEquals(svc.snapshot().poll.ok, false);
+  // Retried after 1 min, then 2, then 4: not at the next 15-min slot.
+  const live = async (to: number) => {
+    for (let t = clock.now() + 30_000; t <= to; t += 30_000) {
+      await clock.advanceTo(t);
+      svc.hookVerified(t);
+    }
+    await clock.advanceTo(to);
+  };
+  polls.length = 0;
+  await live(failedAt + 61_000);
+  assertEquals(polls.length, 1, "the first retry, 1 min on");
+  const first = polls[0];
+  await live(first + 2 * 60_000 + 1000);
+  assertEquals(polls.length, 2, "the second, 2 min after the first");
+  await live(polls[1] + 4 * 60_000 + 1000);
+  assertEquals(polls.length, 3, "then 4 min");
+  // Past 5 min of failures with deliveries arriving: not stale (the poll is a safety net).
+  assert(clock.now() - failedAt > POLL_STALE_MS);
+  assertFalse(svc.snapshot().poll.stale, "a failing safety poll with live webhooks isn't stale");
+  // GitHub recovers: the next retry succeeds and the failures are forgotten.
+  failing = false;
+  await live(polls[2] + 8 * 60_000 + 1000);
+  assertEquals(svc.snapshot().poll.ok, true);
+  svc.stop();
+});
+
+Deno.test("poller: failing polls are stale after 5 min, or with webhooks live after two poll intervals", async () => {
+  let t = NOW;
+  let failing = false;
+  const { fetch: ok } = fakeFetch(standardRoutes());
+  const fetch =
+    ((input: string, init?: RequestInit) =>
+      failing
+        ? Promise.resolve(new Response("{}", { status: 502 }))
+        : ok(input, init)) as typeof globalThis.fetch;
+  const p = new Poller({
+    client: createGitHubClient({ token: TOKEN, fetch, now: () => t }),
+    auth: "gh",
+    now: () => t,
+  });
+  p.intervalMs = RECONCILE_MS;
+  assertEquals((await p.poll()).ok, true);
+  failing = true;
+  t += 60_000;
+  assertEquals((await p.poll()).ok, false);
+  const stale = () => p.snapshot().poll.stale;
+  t = NOW + POLL_STALE_MS + 1000;
+  assertEquals(stale(), true, "polling only: 5 min");
+  p.hooksLive = true;
+  assertEquals(stale(), false, "webhooks live: not yet");
+  t = NOW + 2 * RECONCILE_MS - 1000;
+  assertEquals(stale(), false);
+  t = NOW + 2 * RECONCILE_MS + 1000;
+  assertEquals(stale(), true, "two safety intervals without a good poll");
+});
