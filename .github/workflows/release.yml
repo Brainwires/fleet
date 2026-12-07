@@ -22,8 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Same version as the `jsr:@denext/denext@^4.18.0` pin in deno.json (and ci.yml).
-  DENEXT_VERSION: v4.18.0
+  # Same version as the `jsr:@denext/denext@4.25.1` pin in deno.json (and ci.yml).
+  DENEXT_VERSION: v4.25.1
   # Fleet Monitor's binaries: the Deno of the denoland/deno image monitor/*/Dockerfile pin.
   DENO_VERSION: v2.9.8
   DENO_DIR: ${{ github.workspace }}/../deno-dir
