@@ -343,9 +343,12 @@ export function jobFailed(j: Pick<GhJob, "status" | "conclusion">): boolean {
   return j.status === "completed" && FAILED.has(j.conclusion ?? "");
 }
 
-/** A job that picks the other jobs' runners (a `pick runners` job, the pick-runners action). */
+/**
+ * A job that picks the other jobs' runners: `pick runners`, the pick-runners action, or one naming
+ * the platform (`pick macOS runners`) or a matrix suffix (`pick runners (linux)`).
+ */
 export function isPickerJob(j: Pick<GhJob, "name">): boolean {
-  return /^pick[ -]?runners?\b/i.test(j.name.trim());
+  return /^pick(?:[ -]+[\w.]+){0,2}[ -]+runners?\b/i.test(j.name.trim());
 }
 
 /** What to ask GitHub for a re-run. */

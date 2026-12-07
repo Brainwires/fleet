@@ -8,6 +8,13 @@ All notable changes to Fleet are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **`ci_rerun` with `reroute` finds pickers that name a platform.** It only recognized a job named
+  `pick runners`, so a run whose picker is `pick macOS runners` (or `pick runners (linux)`) answered
+  "no picker job" and re-ran on the old routing. Up to two words may now sit between `pick` and
+  `runners`.
+
 ## [0.2.2] - 2026-12-07
 
 ### Fixed
