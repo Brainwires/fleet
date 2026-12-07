@@ -46,7 +46,8 @@ const FALLBACK = "Fall back to gh / the GitHub API for anything that matters.";
 
 /**
  * How fresh the snapshot is. Stale when Fleet hasn't written it for 5 min (not running), when its
- * polls have been failing for over 5 min (`poll.stale`, live webhooks or not), or when its data is
+ * polls have been failing too long (`poll.stale`: 5 min, or with webhooks live two safety-poll
+ * intervals, lib/poller.ts), or when its data is
  * too old for what refreshes it: with webhooks live a quiet fleet changes nothing (the heartbeat
  * says Fleet is still listening); with webhooks on but quiet, the safety poll (`poll.interval_ms`)
  * still refreshes it, so it is stale only past that interval plus 5 min; polling only, past 5 min.
@@ -68,8 +69,9 @@ export function freshness(snap: AgentSnapshot | null, now: number): Freshness {
   const age = Number.isFinite(updated) ? now - updated : Infinity;
   const writtenAge = Number.isFinite(written) ? now - written : Infinity;
   const running = writtenAge < RUNNING_WITHIN_MS;
-  // Failing polls make the data stale even with live webhooks: deliveries update jobs, but the
-  // pools, runners and any missed delivery (a job left queued) are reconciled only by polling.
+  // Failing polls make the data stale even with live webhooks once they have failed long enough
+  // (Fleet sets `poll.stale`): deliveries update jobs, but the pools, runners and any missed
+  // delivery (a job left queued) are reconciled only by polling.
   const pollStale = snap.poll?.stale === true;
   const hooksState = snap.hooks?.state ?? "off";
   const interval = typeof snap.poll?.interval_ms === "number" ? snap.poll.interval_ms : 0;

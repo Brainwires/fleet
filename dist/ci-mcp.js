@@ -3463,7 +3463,7 @@ if (false) {
 }
 
 // mcp/ci-mcp.ts
-var SERVER_VERSION = "0.2.1";
+var SERVER_VERSION = "0.2.2";
 var TOOL_DEADLINE_MS = 55e3;
 var MAX_WAIT_S2 = 300;
 var DEFAULT_WAIT_S2 = 120;

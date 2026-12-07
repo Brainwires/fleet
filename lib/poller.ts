@@ -79,9 +79,13 @@ const FORBIDDEN_FORGET_MS = 3 * FORBIDDEN_RETRY_MS;
 const FORBIDDEN_SHOWN = 10;
 /**
  * While polls fail, the polled data (pools, runners, the queue) is marked stale once the last
- * successful poll is this old: webhooks may still update jobs, but nothing reconciles them.
+ * successful poll is this old: nothing else updates it. With webhooks live the poll is only a
+ * safety net (deliveries keep jobs current), so it is stale only once the last good poll is
+ * {@linkcode POLL_STALE_INTERVALS} safety intervals old: one failed poll isn't stale data.
  */
 export const POLL_STALE_MS = 5 * 60_000;
+/** With webhooks live: failing polls make the data stale after this many poll intervals. */
+export const POLL_STALE_INTERVALS = 2;
 /** The run statuses that count as active. */
 export const ACTIVE_STATUSES = ["queued", "in_progress", "waiting"] as const;
 /** Lengths remembered per job. */
@@ -172,6 +176,7 @@ export class Poller {
   #lastError = "";
   #ok = true;
   #intervalMs = 15_000;
+  #hooksLive = false;
   #rounds = 0;
   #finishedRuns: ObservedRun[] = [];
   #annotations = new Map<number, string>();
@@ -195,6 +200,11 @@ export class Poller {
   /** The poll interval the scheduler uses (shown in the status line). */
   set intervalMs(ms: number) {
     this.#intervalMs = ms;
+  }
+
+  /** Whether webhook deliveries are arriving (the poll is then a safety net). */
+  set hooksLive(live: boolean) {
+    this.#hooksLive = live;
   }
 
   /** Why polling is slowed (shown as a banner). */
@@ -760,9 +770,15 @@ export class Poller {
     return [...seen.values()].slice(0, FORBIDDEN_SHOWN);
   }
 
-  /** Polls are failing and the last good one is over {@linkcode POLL_STALE_MS} old (or none). */
+  /**
+   * Polls are failing and the last good one is too old (or none): over {@linkcode POLL_STALE_MS},
+   * or with webhooks live over {@linkcode POLL_STALE_INTERVALS} poll intervals.
+   */
   #stale(): boolean {
-    return !this.#ok && (this.#lastOk === null || this.#now() - this.#lastOk > POLL_STALE_MS);
+    const limit = this.#hooksLive
+      ? Math.max(POLL_STALE_MS, POLL_STALE_INTERVALS * this.#intervalMs)
+      : POLL_STALE_MS;
+    return !this.#ok && (this.#lastOk === null || this.#now() - this.#lastOk > limit);
   }
 
   /** Drop a run's URLs from the client's ETag cache. */
