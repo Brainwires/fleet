@@ -14,6 +14,10 @@ All notable changes to Fleet are documented here. The format is based on
   `pick runners`, so a run whose picker is `pick macOS runners` (or `pick runners (linux)`) answered
   "no picker job" and re-ran on the old routing. Up to two words may now sit between `pick` and
   `runners`.
+- **macOS: no more stray tray tooltips near the pointer.** With Fleet's window closed, the tray
+  tooltip ("N running · M queued" and its reasons) could pop up wherever the pointer was. Fleet is
+  now built on denext 4.25.1, whose runtime shows the tray tooltip only while the pointer is on the
+  menu bar icon.
 
 ## [0.2.2] - 2026-12-07
 
