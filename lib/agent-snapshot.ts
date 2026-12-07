@@ -220,7 +220,8 @@ export interface AgentSnapshot {
     readonly last_success_at: string | null;
     readonly interval_ms: number;
     readonly slow: string | null;
-    /** Polls are failing and the last good one is over 5 min old: pools and the queue are stale. */
+    /** Polls are failing and the last good one is too old (5 min; with webhooks live, two poll
+     * intervals): pools and the queue are stale. */
     readonly stale?: boolean;
     /** Endpoints refused for permissions (403), each a line naming it. */
     readonly forbidden?: readonly string[];

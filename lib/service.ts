@@ -62,6 +62,11 @@ export const TOKEN_KEY = "github-token";
  * a bug gets here): the next poll goes ahead without it, and its late result is ignored.
  */
 export const POLL_STUCK_MS = 2 * 60_000;
+/**
+ * A failed poll (a 5xx, the network) is retried after this long, doubling with each failure in a
+ * row up to the poll interval, instead of waiting for the next interval (15 min with webhooks).
+ */
+export const POLL_RETRY_MS = 60_000;
 /** The usage history is written at most this often (and on quit). */
 export const HISTORY_SAVE_MS = 2 * 60_000;
 
@@ -257,6 +262,8 @@ export function createFleetService(deps: ServiceDeps): FleetService {
   let auth: AuthState = "pending";
   let timer: number | null = null;
   let lastPoll = -Infinity;
+  /** Failed polls in a row (a good poll resets it): the retry's backoff. */
+  let failedPolls = 0;
   let polling: Promise<void> | null = null;
   /** When the poll in flight started, and its generation (a dropped stuck poll's result is ignored). */
   let pollingSince = 0;
@@ -353,6 +360,7 @@ export function createFleetService(deps: ServiceDeps): FleetService {
     if (!poller) return emptySnapshot();
     const pl = plan();
     poller.intervalMs = pl.intervalMs;
+    poller.hooksLive = hooks() === "live";
     poller.slow = pl.slow;
     poller.auth = auth;
     const base = poller.snapshot();
@@ -551,8 +559,11 @@ export function createFleetService(deps: ServiceDeps): FleetService {
     if (!poller) return;
     const backoff = client?.backoffUntil() ?? null;
     const pl = plan();
+    const retryAt = failedPolls > 0
+      ? lastPoll + Math.min(pl.intervalMs, POLL_RETRY_MS * 2 ** (failedPolls - 1))
+      : Infinity;
     const due = Math.max(
-      Math.min(lastPoll + pl.intervalMs, gapPollAt() ?? Infinity),
+      Math.min(lastPoll + pl.intervalMs, gapPollAt() ?? Infinity, retryAt),
       backoff ?? 0,
       pl.notBefore ?? 0,
     );
@@ -700,6 +711,7 @@ export function createFleetService(deps: ServiceDeps): FleetService {
       const r = await p.poll();
       if (gen !== pollGen) return; // dropped as stuck: a newer poll owns the state
       if (p !== poller) return; // the token changed meanwhile
+      failedPolls = r.ok || r.authFailed ? 0 : failedPolls + 1;
       if (r.authFailed) {
         auth = "invalid";
         poller = null;

@@ -39,9 +39,11 @@ a `Retry-After` in seconds or as a date, or GitHub's message naming a secondary 
 off until the reset or `Retry-After` (else 1 min, doubling to 15 min; never over an hour), then
 polls at the normal interval again. A 403 that is a permission refusal (no admin read on runners,
 say) skips only that endpoint, retried every 10 min, while the others keep polling; the status names
-it (`no access (403)` banner, `poll.forbidden` in `snapshot.json`). While polls fail and the last
-good one is over 5 min old, the pool cards and lanes are dimmed and marked stale, and
-`snapshot.json` says `poll.stale` (and `stale` on each pool).
+it (`no access (403)` banner, `poll.forbidden` in `snapshot.json`). Any other failed poll (a 5xx,
+the network) is retried after 1 min, doubling with each failure in a row up to the poll interval.
+While polls fail and the last good one is over 5 min old (with webhooks live, over two poll
+intervals: the poll is then a safety net, and one failure isn't stale data), the pool cards and
+lanes are dimmed and marked stale, and `snapshot.json` says `poll.stale` (and `stale` on each pool).
 
 ## Webhooks
 

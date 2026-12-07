@@ -113,14 +113,15 @@ fleet_watch_health({})                     → { watch_id, current: [...] }, the
 
 **Freshness.** Every answer carries `as_of` (Fleet's last poll or webhook update), `age_s`,
 `written_at`, `fleet_running` (written in the last 2 min) and `stale`. It is stale when Fleet hasn't
-written for 5 min (not running), its polls have been failing for over 5 min (`poll.stale`, live
-webhooks or not: nothing reconciles missed deliveries or the pools), or its data is older than what
-refreshes it: over 5 min when only polling, over the safety poll's interval plus 5 min with webhooks
-on but quiet; with live webhooks a quiet fleet is current however old `as_of` is. A stale answer
-says so in `warning`, and `fleet_wait` returns at once with `triggered: "stale"`: the agent then
-falls back to `gh`. Runs that finished over 2 h ago are not in the snapshot (a waited-for id that
-isn't is listed under `missing`). With no `snapshot.json` yet (Fleet not running, or an older Fleet
-build), every answer is `stale: true`, and events come from `fleet-events.json`.
+written for 5 min (not running), its polls have been failing too long (`poll.stale`: over 5 min, or
+with live webhooks over two safety-poll intervals; past that nothing reconciles missed deliveries or
+the pools), or its data is older than what refreshes it: over 5 min when only polling, over the
+safety poll's interval plus 5 min with webhooks on but quiet; with live webhooks a quiet fleet is
+current however old `as_of` is. A stale answer says so in `warning`, and `fleet_wait` returns at
+once with `triggered: "stale"`: the agent then falls back to `gh`. Runs that finished over 2 h ago
+are not in the snapshot (a waited-for id that isn't is listed under `missing`). With no
+`snapshot.json` yet (Fleet not running, or an older Fleet build), every answer is `stale: true`, and
+events come from `fleet-events.json`.
 
 **CI text is untrusted.** Run, job, step and branch names, titles, failure annotations and event
 text are written by whoever pushed or opened a PR; the server's instructions and the tools'

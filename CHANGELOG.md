@@ -8,6 +8,15 @@ All notable changes to Fleet are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **One failed safety poll no longer marks everything stale.** With webhooks live, the 15-minute
+  poll is only a safety net, yet a single failure (a GitHub 502) marked the pools and queue stale
+  and every MCP answer said to fall back to gh. Now, with webhooks live, failing polls make the data
+  stale only once the last good poll is two poll intervals old; polling only, still 5 min. A failed
+  poll (a 5xx, the network) is retried after 1 min, doubling up to the poll interval, instead of
+  waiting for the next interval.
+
 ## [0.2.1] - 2026-12-04
 
 ### Changed
