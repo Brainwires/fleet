@@ -298,8 +298,10 @@ up. Events: job queued / started (pool, runner) / finished (conclusion; for a fa
 step and the first failure annotation, except on a fork or `pull_request_target` run, whose text is
 someone else's), STALLED (running past 75 min) and QUEUED-LONG (queued past 25 min with no runner;
 logged as info and marked "capacity wait" when its pool is full), each repeated every 30 min while
-it lasts, run completed, a burst of cancelled jobs from one run as one line ("run N cancelled (14
-jobs)"), pool health changes, the health variable's alerts, health transitions (kind `health`:
+it lasts, HOSTED-MACOS SATURATED (kind `queued-long`, once per job: a GitHub-hosted macOS job waited
+past 10 min with no runner, or GitHub cancelled it with "not acquired by Runner of type hosted"),
+run completed, a burst of cancelled jobs from one run as one line ("run N cancelled (14 jobs)"),
+pool health changes, the health variable's alerts, health transitions (kind `health`:
 `HEALTH pool mac-aarch64: blocked on disk: …` once when a problem starts or changes,
 `RECOVERED pool
 mac-aarch64 (was …; 12 min)` once when it clears; the rules are under

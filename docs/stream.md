@@ -11,13 +11,13 @@ HTTP endpoint (`lib/stream.ts`), on by default, **bound to 127.0.0.1 only**.
 | `GET /events/ws` | a WebSocket; one text message per stream message |
 
 **Messages.** One per Fleet event: the journal's events exactly as `fleet_events` returns them (job
-queued / started / finished with the failed step, STALLED, QUEUED-LONG including capacity waits, run
-completed / cancelled, pool health changes, alerts, your actions), plus `pool` on job lines; `hooks`
-when the webhook state changes (live / stale / off; not journaled, no `seq`); and a compact `status`
-heartbeat every `stream.heartbeatSeconds` (default 60: running / queued counts, severity, each
-pool's state and `busy/slots`, webhooks, `last_seq`), so a quiet stream still shows Fleet is alive.
-A connection starts with `hello` (`last_seq`, `heartbeat_s`) and a `status`. Over SSE each message
-is a record with `event: <type>` and, for events, `id: <seq>`.
+queued / started / finished with the failed step, STALLED, QUEUED-LONG including capacity waits and
+HOSTED-MACOS SATURATED, run completed / cancelled, pool health changes, alerts, your actions), plus
+`pool` on job lines; `hooks` when the webhook state changes (live / stale / off; not journaled, no
+`seq`); and a compact `status` heartbeat every `stream.heartbeatSeconds` (default 60: running /
+queued counts, severity, each pool's state and `busy/slots`, webhooks, `last_seq`), so a quiet
+stream still shows Fleet is alive. A connection starts with `hello` (`last_seq`, `heartbeat_s`) and
+a `status`. Over SSE each message is a record with `event: <type>` and, for events, `id: <seq>`.
 
 | Query           | Meaning                                                                                                                                                                                                                                                |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

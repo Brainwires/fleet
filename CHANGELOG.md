@@ -8,6 +8,13 @@ All notable changes to Fleet are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **GitHub-hosted macOS saturation is logged.** A job for GitHub-hosted macOS that waits past 10 min
+  with no runner, or that GitHub cancels with "not acquired by Runner of type hosted", gets one
+  `queued-long` warning (`HOSTED-MACOS SATURATED: …`) in the event log and to agents. Fleet now
+  reads the annotation of a hosted macOS job cancelled before it had a runner.
+
 ## [0.2.3] - 2026-12-07
 
 ### Fixed

@@ -93,6 +93,13 @@ export function classifyJob(job: GhJob): JobClass | null {
   return { lane, target: "github", pool: GITHUB_POOL };
 }
 
+/** A job for GitHub-hosted macOS (`macos-latest`, `macos-15`, ...), not for one of our pools. */
+export function isHostedMacJob(job: Pick<GhJob, "labels">): boolean {
+  const labels = job.labels ?? [];
+  return !labels.includes("self-hosted") && !labels.some(isPoolLabel) &&
+    labels.some((l) => /^macos\b/i.test(l));
+}
+
 /** A GitHub-hosted job's image: its first runs-on label not a pool's (`ubuntu-22.04`), or `null`. */
 export function githubImage(labels: readonly string[] | undefined): string | null {
   return (labels ?? []).find((l) => l !== "self-hosted" && !isPoolLabel(l)) ?? null;
