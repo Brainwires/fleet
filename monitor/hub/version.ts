@@ -3,4 +3,4 @@
 // `SERVER_VERSION = "…"` per file). `GET /api/monitor/v1/health` reports it, and the install scripts
 // the hub serves download the agent of the same release.
 
-export const SERVER_VERSION = "0.2.2";
+export const SERVER_VERSION = "0.2.3";

@@ -8,6 +8,8 @@ All notable changes to Fleet are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-07
+
 ### Fixed
 
 - **`ci_rerun` with `reroute` finds pickers that name a platform.** It only recognized a job named
