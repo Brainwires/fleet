@@ -1579,7 +1579,7 @@ function jobFailed(j) {
   return j.status === "completed" && FAILED.has(j.conclusion ?? "");
 }
 function isPickerJob(j) {
-  return /^pick[ -]?runners?\b/i.test(j.name.trim());
+  return /^pick(?:[ -]+[\w.]+){0,2}[ -]+runners?\b/i.test(j.name.trim());
 }
 function planRerun(jobs, want, reroute, protectedRun) {
   const failed = jobs.filter(jobFailed);
@@ -3463,7 +3463,7 @@ if (false) {
 }
 
 // mcp/ci-mcp.ts
-var SERVER_VERSION = "0.2.2";
+var SERVER_VERSION = "0.2.3";
 var TOOL_DEADLINE_MS = 55e3;
 var MAX_WAIT_S2 = 300;
 var DEFAULT_WAIT_S2 = 120;
