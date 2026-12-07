@@ -266,7 +266,12 @@ Deno.test("guards: [skip ci] markers, picker jobs", () => {
   assertEquals(skipCiMarker("fix: skip the ci step"), null);
   assert(isPickerJob({ name: "pick runners" }));
   assert(isPickerJob({ name: "Pick-runner" }));
+  assert(isPickerJob({ name: "pick macOS runners" }));
+  assert(isPickerJob({ name: "pick runners (macos)" }));
+  assert(isPickerJob({ name: "Pick linux-x64 runner" }));
   assertFalse(isPickerJob({ name: "check" }));
+  assertFalse(isPickerJob({ name: "pick a lock" }));
+  assertFalse(isPickerJob({ name: "picker runners" }));
 });
 
 Deno.test("guards: the allowlist pre-check names what every pool accepts", () => {
