@@ -6,7 +6,14 @@
 // finished" and their lengths the usual-length history. Every GitHub call goes through the
 // injected client (ETag cache, rate limit, back-off); a failed call keeps the last good data.
 
-import { type ActiveRun, durationKey, median, runProvenance, time } from "./classify.ts";
+import {
+  type ActiveRun,
+  durationKey,
+  isHostedMacJob,
+  median,
+  runProvenance,
+  time,
+} from "./classify.ts";
 import type { GitHubClient } from "./github.ts";
 import { API, endpoint, GitHubError } from "./github.ts";
 import type {
@@ -541,7 +548,10 @@ export class Poller {
     return true;
   }
 
-  /** The first failure annotation of each newly failed job (one request per failure, once). */
+  /**
+   * The first failure annotation of each newly failed job, and of each hosted macOS job cancelled
+   * before it had a runner (one request per job, once).
+   */
   async #readAnnotations(): Promise<void> {
     const failed: { repo: string; id: number }[] = [];
     const all = [
@@ -554,8 +564,10 @@ export class Poller {
     for (const { repo, jobs } of all) {
       for (const j of jobs) {
         if (
-          j.status === "completed" && FAILED_CONCLUSIONS.has(j.conclusion ?? "") &&
-          !this.#annotated.has(j.id)
+          j.status === "completed" && !this.#annotated.has(j.id) &&
+          (FAILED_CONCLUSIONS.has(j.conclusion ?? "") ||
+            // GitHub's "not acquired by Runner of type hosted" (a hosted macOS job it gave up on).
+            (j.conclusion === "cancelled" && !j.runner_name && isHostedMacJob(j)))
         ) {
           this.#annotated.add(j.id);
           failed.push({ repo, id: j.id });

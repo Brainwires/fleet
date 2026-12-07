@@ -6,6 +6,7 @@ import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import {
   diffObservation,
   EventLog,
+  HOSTED_MAC_QUEUE_MS,
   isProblem,
   LOG_LIMIT,
   newTracker,
@@ -169,6 +170,68 @@ Deno.test("events: one cancelled job is its own line; a run completing gets its 
   diffObservation(t, obs(NOW + 3000, []));
   assertEquals(Object.keys(t.jobs).length, 0);
   assertEquals(Object.keys(t.runs).length, 0);
+});
+
+Deno.test("events: GitHub-hosted macOS saturated: a 10 min wait or GitHub's not-acquired, once", () => {
+  const t = newTracker();
+  const soon = new Date(NOW - HOSTED_MAC_QUEUE_MS + 60_000).toISOString();
+  const mac = job(1, { labels: ["macos-latest"], created_at: soon });
+  const linux = job(2, { labels: ["ubuntu-latest"], created_at: soon });
+  const ours = job(3, { labels: ["self-hosted", "denext-macos-arm64"], created_at: soon });
+  diffObservation(t, obs(NOW, [{ jobs: [mac, linux, ours] }]));
+  let ev = diffObservation(t, obs(NOW + 2 * 60_000, [{ jobs: [mac, linux, ours] }]));
+  assertEquals(ev.map((e) => [e.kind, e.sev, e.job_id]), [["queued-long", "warn", 1]]);
+  assertStringIncludes(
+    ev[0].text,
+    "HOSTED-MACOS SATURATED: 11 min with no hosted runner (macos-latest)",
+  );
+  // Once per job, even after GitHub gives up on it.
+  const gaveUp: GhJob = { ...mac, status: "completed", conclusion: "cancelled" };
+  const note = "The job was not acquired by Runner of type hosted even after multiple attempts";
+  ev = diffObservation(
+    t,
+    obs(NOW + 15 * 60_000, [{ jobs: [gaveUp] }], { annotations: new Map([[1, note]]) }),
+  );
+  assertEquals(ev.filter((e) => e.text.startsWith("HOSTED-MACOS")), []);
+
+  // GitHub's annotation on a job not yet logged: logged, once, also when it arrives a poll later.
+  const t2 = newTracker();
+  const fresh = job(4, { labels: ["macos-15"] });
+  diffObservation(t2, obs(NOW, [{ jobs: [fresh] }]));
+  const cancelled: GhJob = { ...fresh, status: "completed", conclusion: "cancelled" };
+  ev = diffObservation(t2, obs(NOW + 60_000, [{ jobs: [cancelled] }]));
+  assertEquals(ev.filter((e) => e.text.startsWith("HOSTED-MACOS")), []);
+  ev = diffObservation(
+    t2,
+    obs(NOW + 2 * 60_000, [{ jobs: [cancelled] }], { annotations: new Map([[4, note]]) }),
+  );
+  assertEquals(ev.map((e) => [e.kind, e.sev]), [["queued-long", "warn"]]);
+  assertStringIncludes(
+    ev[0].text,
+    "GitHub never placed it on a hosted runner (macos-15, cancelled)",
+  );
+  assertEquals(
+    diffObservation(
+      t2,
+      obs(NOW + 3 * 60_000, [{ jobs: [cancelled] }], { annotations: new Map([[4, note]]) }),
+    ),
+    [],
+  );
+  // Another annotation, or a job that had a runner, is not saturation.
+  const t3 = newTracker();
+  const other = job(5, { labels: ["macos-15"] });
+  const ran = job(6, { labels: ["macos-15"] });
+  diffObservation(t3, obs(NOW, [{ jobs: [other, ran] }]));
+  ev = diffObservation(
+    t3,
+    obs(NOW + 60_000, [{
+      jobs: [
+        { ...other, status: "completed", conclusion: "cancelled" },
+        { ...ran, status: "completed", conclusion: "cancelled", runner_name: "GitHub Actions 1" },
+      ],
+    }], { annotations: new Map([[5, "The operation was canceled."], [6, note]]) }),
+  );
+  assertEquals(ev.filter((e) => e.text.startsWith("HOSTED-MACOS")), []);
 });
 
 Deno.test("events: STALLED past 75 min and QUEUED-LONG past 25 min, once, then every 30 min", () => {

@@ -17,7 +17,7 @@
 // The first observation (and the first after a restart with state older than RESEED_MS) only
 // records: no flood of "queued" / "started" lines for everything already in flight.
 
-import { classifyJob, poolIsFull, runProvenance, time } from "./classify.ts";
+import { classifyJob, isHostedMacJob, poolIsFull, runProvenance, time } from "./classify.ts";
 import type { GhJob, GhRun } from "./github-types.ts";
 import type { HealthState } from "./health.ts";
 import type { Observation } from "./poller.ts";
@@ -87,6 +87,10 @@ export type NewEvent = Omit<FleetEvent, "seq">;
 export const STALL_MS = 75 * 60_000;
 /** Queued with no runner longer than this is QUEUED-LONG. */
 export const QUEUE_LONG_MS = 25 * 60_000;
+/** Queued on GitHub-hosted macOS with no runner longer than this: GitHub's macOS is saturated. */
+export const HOSTED_MAC_QUEUE_MS = 10 * 60_000;
+/** GitHub's annotation on a hosted job it gave up placing. */
+export const NOT_ACQUIRED = /not acquired by Runner of type hosted/i;
 /** STALLED / QUEUED-LONG repeat this often. */
 export const REPEAT_MS = 30 * 60_000;
 /** Tracker state older than this at a restart is re-seeded silently (no catch-up flood). */
@@ -98,6 +102,8 @@ interface TrackedJob {
   status: string;
   /** When the last STALLED / QUEUED-LONG line went out. */
   warnedAt?: number;
+  /** GitHub-hosted macOS saturation already logged for this job (a long wait, or not acquired). */
+  hostedMac?: true;
 }
 
 /** The tracker's state: plain JSON. */
@@ -298,6 +304,16 @@ export function diffObservation(state: TrackerState, obs: Observation): NewEvent
         tracked.status = job.status;
         tracked.warnedAt = undefined;
       }
+      // GitHub-hosted macOS saturated: a long wait for a hosted runner, or GitHub gave up placing
+      // the job (its annotation). Once per job; the scheduler reads the same signs to route
+      // macOS jobs to our pools.
+      if (!tracked.hostedMac && isHostedMacJob(job)) {
+        const sat = hostedMacSaturation(job, ghNow, obs.annotations.get(job.id));
+        if (sat) {
+          tracked.hostedMac = true;
+          lines.push(ev("warn", "queued-long", sat));
+        }
+      }
       // Timers: STALLED and QUEUED-LONG, then every REPEAT_MS.
       const late = host ? null : lateNow(job, ghNow, obs.health);
       if (late && (tracked.warnedAt === undefined || now - tracked.warnedAt >= REPEAT_MS)) {
@@ -404,6 +420,23 @@ function jobPoolFull(job: GhJob, health: HealthState): boolean {
     };
   }
   return poolIsFull({ id: c.pool, state, slots: h.slots, busy: h.busy ?? 0, ...shared });
+}
+
+/** Why a GitHub-hosted macOS job shows GitHub's macOS saturated, or `null`. */
+function hostedMacSaturation(job: GhJob, now: number, note: string | undefined): string | null {
+  const image = job.labels?.find((l) => /^macos\b/i.test(l)) ?? "macos";
+  if (job.status === "completed") {
+    if (job.runner_name || !note || !NOT_ACQUIRED.test(note)) return null;
+    return `HOSTED-MACOS SATURATED: GitHub never placed it on a hosted runner (${image}, ${
+      job.conclusion ?? "cancelled"
+    })`;
+  }
+  if (job.runner_name) return null;
+  const created = time(job.created_at);
+  if (created === null || now - created <= HOSTED_MAC_QUEUE_MS) return null;
+  return `HOSTED-MACOS SATURATED: ${
+    Math.floor((now - created) / 60_000)
+  } min with no hosted runner (${image})`;
 }
 
 /** A job late right now: running past STALL_MS, or queued with no runner past QUEUE_LONG_MS. */
