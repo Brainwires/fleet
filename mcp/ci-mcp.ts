@@ -218,7 +218,9 @@ export const TOOLS = [
       "job, with the jobs that need it, or every failed job, per call). With `reroute` (default " +
       "true) and a runner-picker job in the run, the picker is re-run instead, so GitHub re-runs " +
       "every job that needs it with routing computed afresh (a job stranded on a saturated GitHub " +
-      "family can move to our pools); the answer counts the passing jobs that re-run. On a " +
+      "family can move to our pools); the answer counts the passing jobs that re-run and, when " +
+      "the picker's policy variable is set, `hosted_saturation`: the GitHub-hosted families the " +
+      "picker will keep this run off. On a " +
       "protected branch passing jobs are never re-run: reroute is skipped and a passing job id is " +
       "refused. A full-gate run (see ci_dispatch) re-runs only on a commit the flake hunt passed. " +
       "Audited like every mutation. Use it, never `gh run rerun`; then ci_watch the run.",

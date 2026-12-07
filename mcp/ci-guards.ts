@@ -362,6 +362,8 @@ export type RerunPlan =
     readonly reroute: string;
     /** Passing jobs GitHub will run again (a picker re-run takes its dependents along). */
     readonly passingRerun: number;
+    /** The picker is re-run, so routing is computed afresh. */
+    readonly picker?: true;
   };
 
 /**
@@ -422,6 +424,7 @@ export function planRerun(
       reroute: `picker "${capText(p.name, 40)}" re-run: GitHub re-runs every job that needs it` +
         (pickers.length > 1 ? ` (${pickers.length - 1} other picker job(s) not re-run)` : ""),
       passingRerun: passingCount,
+      picker: true,
     };
   }
   return plainPlan(
@@ -461,6 +464,50 @@ export function githubFamily(labels: readonly string[]): string {
     if (x.startsWith("windows")) return "windows";
   }
   return "other";
+}
+
+/**
+ * What the picker's `hosted_saturation` policy (PICK_POLICY, keyed macos / windows / linux) does
+ * to a re-run of `repo` run `runId`: a family stays off GitHub's runners while its entry hasn't
+ * expired, and after that for the runs it lists. One line per family it applies to, `[]` for none;
+ * `null` when the value isn't JSON.
+ */
+export function hostedSaturationFor(
+  value: string,
+  repo: string,
+  runId: number,
+  nowSec: number,
+): string[] | null {
+  let doc: unknown;
+  try {
+    doc = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!doc || typeof doc !== "object") return null;
+  const sat = (doc as Record<string, unknown>).hosted_saturation;
+  if (!sat || typeof sat !== "object") return [];
+  const out: string[] = [];
+  for (const [family, raw] of Object.entries(sat as Record<string, unknown>)) {
+    if (!raw || typeof raw !== "object") continue;
+    const e = raw as Record<string, unknown>;
+    const why = typeof e.reason === "string" && e.reason ? `: ${capText(e.reason, 120)}` : "";
+    const runs = Array.isArray(e.runs) ? e.runs : [];
+    const listed = runs.some((x) =>
+      x && typeof x === "object" && (x as { run_id?: unknown }).run_id === runId &&
+      String((x as { repo?: unknown }).repo ?? "").toLowerCase() === repo.toLowerCase()
+    );
+    const expires = typeof e.expires === "number" ? e.expires : 0;
+    if (listed) out.push(`${capText(family, 20)}: off GitHub's runners (this run is listed)${why}`);
+    else if (expires > nowSec) {
+      out.push(
+        `${capText(family, 20)}: off GitHub's runners until ${
+          new Date(expires * 1000).toISOString().slice(0, 16)
+        }Z${why}`,
+      );
+    }
+  }
+  return out;
 }
 
 /** A GitHub-hosted family counts as saturated once a job has queued this long. */

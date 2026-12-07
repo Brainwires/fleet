@@ -843,6 +843,7 @@ function IntegrationsSection(
               set((d) => ({
                 ...d,
                 pools: {
+                  ...d.pools,
                   healthVariable: v.trim() || hv?.name
                     ? { org: v.trim(), name: hv?.name ?? "" }
                     : null,
@@ -858,6 +859,7 @@ function IntegrationsSection(
               set((d) => ({
                 ...d,
                 pools: {
+                  ...d.pools,
                   healthVariable: v.trim() || hv?.org
                     ? { org: hv?.org ?? "", name: v.trim() }
                     : null,
