@@ -1,14 +1,14 @@
 {
   "version": "0.2.2",
   "tasks": {
-    "dev": "deno run -A jsr:@denext/denext@^4.18.0/cli dev .",
-    "export": "deno run -A jsr:@denext/denext@^4.18.0/cli export .",
-    "desktop": "deno run -A jsr:@denext/denext@^4.18.0/cli desktop run .",
-    "desktop:build": "deno run -A jsr:@denext/denext@^4.18.0/cli desktop build .",
-    "desktop:package": "deno run -A jsr:@denext/denext@^4.18.0/cli desktop package .",
+    "dev": "deno run -A jsr:@denext/denext@4.25.1/cli dev .",
+    "export": "deno run -A jsr:@denext/denext@4.25.1/cli export .",
+    "desktop": "deno run -A jsr:@denext/denext@4.25.1/cli desktop run .",
+    "desktop:build": "deno run -A jsr:@denext/denext@4.25.1/cli desktop build .",
+    "desktop:package": "deno run -A jsr:@denext/denext@4.25.1/cli desktop package .",
     "desktop:package:internal": "deno run -A scripts/package-internal.ts",
-    "desktop:package:windows": "deno run -A jsr:@denext/denext@^4.18.0/cli run -A scripts/package-windows.ts --arch x86_64",
-    "test": "deno run -A jsr:@denext/denext@^4.18.0/cli test",
+    "desktop:package:windows": "deno run -A jsr:@denext/denext@4.25.1/cli run -A scripts/package-windows.ts --arch x86_64",
+    "test": "deno run -A jsr:@denext/denext@4.25.1/cli test",
     "check": "deno fmt --check && deno lint && deno task test",
     "release": "deno run -A scripts/release.ts",
     "bundle:mcp": "deno run -A scripts/bundle-mcp.ts",
@@ -47,23 +47,23 @@
     ]
   },
   "imports": {
-    "denext": "jsr:@denext/denext@^4.18.0",
-    "denext/jsx-runtime": "jsr:@denext/denext@^4.18.0/jsx-runtime",
-    "denext/jsx-dev-runtime": "jsr:@denext/denext@^4.18.0/jsx-dev-runtime",
-    "denext/server": "jsr:@denext/denext@^4.18.0/server",
-    "denext/client": "jsr:@denext/denext@^4.18.0/client",
-    "denext/testing": "jsr:@denext/denext@^4.18.0/testing",
-    "denext/mobile": "jsr:@denext/denext@^4.18.0/mobile",
-    "denext/desktop": "jsr:@denext/denext@^4.18.0/desktop",
-    "denext/desktop/client": "jsr:@denext/denext@^4.18.0/desktop/client",
-    "denext/desktop/app": "jsr:@denext/denext@^4.18.0/desktop/app",
-    "denext/desktop/window": "jsr:@denext/denext@^4.18.0/desktop/window",
+    "denext": "jsr:@denext/denext@4.25.1",
+    "denext/jsx-runtime": "jsr:@denext/denext@4.25.1/jsx-runtime",
+    "denext/jsx-dev-runtime": "jsr:@denext/denext@4.25.1/jsx-dev-runtime",
+    "denext/server": "jsr:@denext/denext@4.25.1/server",
+    "denext/client": "jsr:@denext/denext@4.25.1/client",
+    "denext/testing": "jsr:@denext/denext@4.25.1/testing",
+    "denext/mobile": "jsr:@denext/denext@4.25.1/mobile",
+    "denext/desktop": "jsr:@denext/denext@4.25.1/desktop",
+    "denext/desktop/client": "jsr:@denext/denext@4.25.1/desktop/client",
+    "denext/desktop/app": "jsr:@denext/denext@4.25.1/desktop/app",
+    "denext/desktop/window": "jsr:@denext/denext@4.25.1/desktop/window",
     "@std/assert": "jsr:@std/assert@^1",
     "@std/path": "jsr:@std/path@^1"
   },
   "lint": {
     "plugins": [
-      "jsr:@denext/denext@^4.18.0/lint-plugin"
+      "jsr:@denext/denext@4.25.1/lint-plugin"
     ]
   },
   "fmt": {
