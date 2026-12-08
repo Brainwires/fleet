@@ -5,6 +5,7 @@
 // the per-call deadline, the audit ledger and how Fleet turns it into events and run owners.
 
 import { assert, assertEquals, assertFalse, assertMatch, assertStringIncludes } from "@std/assert";
+import { ORG_SETTINGS_DOC } from "./fixture-settings.ts";
 import type { AgentJob, AgentRun, AgentSnapshot } from "../lib/agent-snapshot.ts";
 import {
   CI_AUDIT_FILE,
@@ -492,6 +493,53 @@ Deno.test("ci_rerun: reroute re-runs the picker job so routing is recomputed", a
   assertEquals(r.passing_jobs_rerun, 1);
   const [a] = e.audit();
   assert(a.kind === "audit" && a.op === "rerun" && a.ok && a.purpose === "rerun");
+});
+
+Deno.test("ci_rerun: a picker re-run reports the picker's hosted saturation policy", async () => {
+  const e = rerunEnv("fix/thing");
+  const nowSec = Math.floor(NOW / 1000);
+  e.files.set(
+    `${DATA}/fleet-settings.json`,
+    JSON.stringify({
+      ...ORG_SETTINGS_DOC,
+      pools: {
+        ...ORG_SETTINGS_DOC.pools,
+        pickPolicyVariable: { org: "Brainwires", name: "PICK_POLICY" },
+      },
+    }),
+  );
+  const PICK = "/orgs/Brainwires/actions/variables/PICK_POLICY";
+  const policy = (sat: unknown) => ({ name: "PICK_POLICY", value: JSON.stringify(sat) });
+  e.gh.routes.set(
+    PICK,
+    policy({
+      jobs: {},
+      hosted_saturation: {
+        macos: { expires: nowSec + 600, reason: "not acquired", runs: [] },
+        windows: { expires: nowSec - 600, runs: [{ repo: REPO, run_id: 500, seen: nowSec - 900 }] },
+        linux: { expires: nowSec - 600, runs: [{ repo: REPO, run_id: 9, seen: nowSec - 900 }] },
+      },
+    }),
+  );
+  const r = await T(e).rerun({ run_id: 500, repo: REPO, owner: "agent-7" });
+  assertEquals(r.ok, true);
+  const sat = r.hosted_saturation as string[];
+  assertEquals(sat.length, 2);
+  assertStringIncludes(sat[0], "macos: off GitHub's runners until");
+  assertStringIncludes(sat[0], "not acquired");
+  assertStringIncludes(sat[1], "windows: off GitHub's runners (this run is listed)");
+
+  e.gh.routes.set(PICK, policy({ jobs: {} }));
+  const none = await T(e).rerun({ run_id: 500, repo: REPO, owner: "agent-7" });
+  assertStringIncludes(String(none.hosted_saturation), "none");
+  e.gh.routes.set(PICK, { name: "PICK_POLICY", value: "{" });
+  const bad = await T(e).rerun({ run_id: 500, repo: REPO, owner: "agent-7" });
+  assertStringIncludes(String(bad.hosted_saturation), "unknown");
+  // Without the setting, or without a picker re-run, nothing is read or reported.
+  const plain = await T(rerunEnv("fix/thing")).rerun({ run_id: 500, repo: REPO, owner: "agent-7" });
+  assertEquals(plain.hosted_saturation, undefined);
+  const noReroute = await T(e).rerun({ run_id: 500, repo: REPO, owner: "agent-7", reroute: false });
+  assertEquals(noReroute.hosted_saturation, undefined);
 });
 
 Deno.test("ci_rerun: a protected run re-runs only its failed jobs", async () => {

@@ -14,6 +14,10 @@ All notable changes to Fleet are documented here. The format is based on
   with no runner, or that GitHub cancels with "not acquired by Runner of type hosted", gets one
   `queued-long` warning (`HOSTED-MACOS SATURATED: …`) in the event log and to agents. Fleet now
   reads the annotation of a hosted macOS job cancelled before it had a runner.
+- **`ci_rerun` says whether the re-run stays off GitHub's runners.** With the new
+  `pools.pickPolicyVariable` setting naming the runner picker's policy variable, a re-run that
+  re-runs the picker answers `hosted_saturation`: the GitHub-hosted families the picker will keep
+  the run off (the family's saturation hasn't expired, or the policy lists this run), or "none".
 
 ## [0.2.3] - 2026-12-07
 

@@ -17,7 +17,7 @@ import {
   parseCiText,
 } from "../lib/ci-ledger.ts";
 import { runProvenance } from "../lib/classify.ts";
-import type { GhJob, GhRun } from "../lib/github-types.ts";
+import type { GhJob, GhRun, GhVariable } from "../lib/github-types.ts";
 import { DEFAULT_SETTINGS, type FleetSettings, validateSettings } from "../lib/settings.ts";
 import {
   type Allowlist,
@@ -27,6 +27,7 @@ import {
   flakeHuntRefusal,
   type FullGate,
   fullRepoArg,
+  hostedSaturationFor,
   inputsArg,
   isFullGate,
   isProtectedRun,
@@ -795,6 +796,9 @@ export class CiTools {
       const auditError = await this.audit({ op: "rerun", ok: false, ...base, refused: why });
       return withAudit({ ok: false, refused: why }, auditError);
     }
+    const saturation = plan.picker
+      ? await this.#hostedSaturation(s, repo, runId, signal)
+      : undefined;
     const path = plan.kind === "failed"
       ? `/repos/${repo}/actions/runs/${runId}/rerun-failed-jobs`
       : `/repos/${repo}/actions/jobs/${plan.jobId}/rerun`;
@@ -814,9 +818,33 @@ export class CiTools {
         ? "re-run failed jobs"
         : `re-run job ${plan.jobId} (and the jobs that need it)`,
       reroute: plan.reroute,
+      ...(saturation === undefined ? {} : { hosted_saturation: saturation }),
       passing_jobs_rerun: plan.passingRerun,
       html_url: run.html_url,
     }, auditError);
+  }
+
+  /**
+   * Which GitHub-hosted families the re-run picker will keep off GitHub's runners, from the
+   * picker policy variable (settings `pools.pickPolicyVariable`); `undefined` when none is set.
+   */
+  async #hostedSaturation(
+    s: FleetSettings,
+    repo: string,
+    runId: number,
+    signal?: AbortSignal,
+  ): Promise<string[] | string | undefined> {
+    const pv = s.pools.pickPolicyVariable;
+    if (!pv) return undefined;
+    const v = await this.deps.github.get<GhVariable>(
+      `/orgs/${pv.org}/actions/variables/${pv.name}`,
+      signal,
+    ).catch(() => null);
+    const lines = typeof v?.value === "string"
+      ? hostedSaturationFor(v.value, repo, runId, Math.floor(this.deps.now() / 1000))
+      : null;
+    if (lines === null) return `unknown: ${pv.name} unreadable`;
+    return lines.length ? lines : "none: the picker may use GitHub's runners";
   }
 
   /** Whether the ledger's dispatch of this run was targeted (`only` among its inputs). */

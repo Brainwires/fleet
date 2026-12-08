@@ -16,6 +16,19 @@ that instead. Name it in the settings:
 Fleet reads it with `GET /orgs/{org}/actions/variables/{name}` every poll (conditional, so an
 unchanged value is free). The token needs read access to the organization's Actions variables.
 
+## The picker's policy variable (optional)
+
+A runner picker that keeps jobs off a saturated GitHub-hosted family can publish that in its own org
+variable, under a top-level `hosted_saturation` key: per family (`macos`, `windows`, `linux`),
+`expires` (epoch seconds) and optionally `reason` and `runs` (`[{ repo, run_id }]`, runs it keeps
+off that family even after `expires`). Name it in the settings and `ci_rerun` reports, when it
+re-runs a picker, which families the re-run stays off (`hosted_saturation`):
+
+```json
+"pools": { "healthVariable": { "org": "example-org", "name": "POOL_HEALTH" },
+           "pickPolicyVariable": { "org": "example-org", "name": "PICK_POLICY" } }
+```
+
 ## The variable's value
 
 One JSON object, version 1: `v`, `checked_at`, health per runs-on label (`pools`), optionally per

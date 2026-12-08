@@ -189,7 +189,7 @@ export interface RunnerSchedulerIntegration {
   readonly controls: SchedulerControls | null;
 }
 
-/** The pool-health variable (an org Actions variable, docs/pool-health.md). */
+/** An org Actions variable: the pool-health one (docs/pool-health.md) or the picker's policy. */
 export interface PoolHealthVariable {
   readonly org: string;
   readonly name: string;
@@ -217,6 +217,8 @@ export interface FleetSettings {
   readonly pools: {
     /** The pool list and health from this variable; `null`: grouped from the runners' labels. */
     readonly healthVariable: PoolHealthVariable | null;
+    /** The runner picker's policy, for `ci_rerun` to report hosted saturation; `null`: not read. */
+    readonly pickPolicyVariable: PoolHealthVariable | null;
   };
   readonly runnerHosts: readonly RunnerHostRule[];
   readonly notifications: {
@@ -251,7 +253,7 @@ export const DEFAULT_SETTINGS: FleetSettings = Object.freeze({
     rules: [{ branch: DEFAULT_BRANCH_TOKEN, cancel: "warn", duplicateDispatch: "warn" }],
     otherDuplicateDispatch: "warn",
   },
-  pools: { healthVariable: null },
+  pools: { healthVariable: null, pickPolicyVariable: null },
   runnerHosts: [],
   notifications: {
     poolUnhealthy: true,
@@ -472,18 +474,20 @@ export function validateSettings(raw: unknown): SettingsResult {
   };
 
   const po = r.obj(doc.pools, "pools");
-  let healthVariable: PoolHealthVariable | null = null;
-  if (po.healthVariable !== undefined && po.healthVariable !== null) {
-    const hv = r.obj(po.healthVariable, "pools.healthVariable");
-    const org = r.req(hv.org, "pools.healthVariable.org", (s) => LOGIN.test(s), "a GitHub org");
+  const orgVariable = (x: unknown, path: string): PoolHealthVariable | null => {
+    if (x === undefined || x === null) return null;
+    const v = r.obj(x, path);
+    const org = r.req(v.org, `${path}.org`, (s) => LOGIN.test(s), "a GitHub org");
     const name = r.req(
-      hv.name,
-      "pools.healthVariable.name",
+      v.name,
+      `${path}.name`,
       (s) => VARIABLE.test(s),
       "an Actions variable name",
     );
-    if (org && name) healthVariable = { org, name };
-  }
+    return org && name ? { org, name } : null;
+  };
+  const healthVariable = orgVariable(po.healthVariable, "pools.healthVariable");
+  const pickPolicyVariable = orgVariable(po.pickPolicyVariable, "pools.pickPolicyVariable");
 
   const runnerHosts = r.list(doc.runnerHosts, "runnerHosts", 50, (x, p) => {
     if (!isObj(x)) return (r.err(p, "must be an object"), null);
@@ -715,7 +719,7 @@ export function validateSettings(raw: unknown): SettingsResult {
       owners,
       repos,
       branches,
-      pools: { healthVariable },
+      pools: { healthVariable, pickPolicyVariable },
       runnerHosts,
       notifications,
       startAtLogin,
