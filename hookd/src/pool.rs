@@ -54,6 +54,7 @@ struct PoolRuntime {
     config: PoolConfig,
     slots: Vec<SlotState>,
     pending: VecDeque<QueuedJob>,
+    paused_reason: Option<String>,
 }
 
 /// Serializable snapshot returned by `GET /state` for Fleet's UI and MCP servers.
@@ -65,6 +66,8 @@ pub struct PoolStateSnapshot {
     pub busy: usize,
     pub warm: usize,
     pub queued: usize,
+    pub paused: bool,
+    pub pause_reason: Option<String>,
     pub oldest_queued_s: Option<u64>,
     pub active_jobs: Vec<ActiveSlotSnapshot>,
 }
@@ -117,6 +120,7 @@ impl PoolManager {
                     config,
                     slots: vec![SlotState::Idle; count],
                     pending: VecDeque::new(),
+                    paused_reason: None,
                 }
             })
             .collect();
@@ -134,6 +138,28 @@ impl PoolManager {
 
     pub fn busy_slots(&self) -> usize {
         self.running_index.len()
+    }
+
+    /// True if `job_id` is still tracked as actively running on a slot (not cancelled/completed).
+    pub fn is_job_running(&self, job_id: u64) -> bool {
+        self.running_index.contains_key(&job_id)
+    }
+
+    /// Pause a pool (fail-closed: running jobs finish, but no new jobs start until resumed).
+    pub fn pause_pool(&mut self, pool_name: &str, reason: impl Into<String>) -> bool {
+        if let Some(p) = self.pools.iter_mut().find(|p| p.config.name == pool_name) {
+            p.paused_reason = Some(reason.into());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resume a paused pool and immediately drain eligible pending jobs.
+    pub fn resume_pool(&mut self, pool_name: &str, now_s: u64) -> Option<Vec<ClaimedJob>> {
+        let p = self.pools.iter_mut().find(|p| p.config.name == pool_name)?;
+        p.paused_reason = None;
+        Some(self.drain_pending(now_s))
     }
 
     pub fn budget(&self) -> HostBudgetSnapshot {
@@ -301,6 +327,9 @@ impl PoolManager {
         job: &QueuedJob,
         now_s: u64,
     ) -> Option<ClaimedJob> {
+        if self.pools[pool_idx].paused_reason.is_some() {
+            return None;
+        }
         let pool_cfg = self.pools[pool_idx].config.clone();
         if !self.budget_allows(&pool_cfg) {
             return None;
@@ -377,6 +406,8 @@ impl PoolManager {
                     busy,
                     warm,
                     queued: p.pending.len(),
+                    paused: p.paused_reason.is_some(),
+                    pause_reason: p.paused_reason.clone(),
                     oldest_queued_s,
                     active_jobs,
                 }
@@ -395,9 +426,14 @@ mod tests {
         PoolConfig {
             name: name.to_string(),
             labels: vec![label.to_string()],
+            extra_labels: vec![],
             slots,
             mem_gb,
             uses_vm,
+            work_folder: "_work".to_string(),
+            jit: false,
+            ready_marker: "DENEXT_RUNNER_READY".to_string(),
+            ready_timeout_seconds: 300,
             working_dir: PathBuf::from("/tmp"),
             command: CommandConfig {
                 cmd: "true".to_string(),
@@ -515,5 +551,21 @@ mod tests {
         let drained = mgr.drain_pending(1_190);
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].job.job_id, 2);
+    }
+
+    #[test]
+    fn paused_pool_holds_jobs_until_resumed() {
+        let mut mgr = PoolManager::new(
+            RunnerConfig::default(),
+            vec![pool("linux", "acme-linux", 1, 0, false)],
+        );
+        assert!(mgr.pause_pool("linux", "VERDICT: NOT CLEAN"));
+        assert!(matches!(
+            mgr.on_job_queued(job(1, 10, "acme-linux"), 100),
+            EnqueueOutcome::Queued { depth: 1, .. }
+        ));
+        let drained = mgr.resume_pool("linux", 110).unwrap();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].job.job_id, 1);
     }
 }

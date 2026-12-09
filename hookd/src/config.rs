@@ -3,9 +3,10 @@
 //!
 //! Supports two unified capabilities in one per-host config:
 //! 1. `[repos.<name>.<branch|tags>]`: direct push/tag pipelines (drop-in compatible
-//!    with `rmd-ci`'s `webhook.toml`).
-//! 2. `[runner]` + `[[pools]]`: instant, webhook-driven GitHub Actions runner pools
-//!    with host RAM/VM budgets, ref allowlists, and warm-slot run affinity.
+//!    with `webhook.toml`).
+//! 2. `[github]` + `[runner]` + `[[pools]]`: instant, webhook-driven GitHub Actions
+//!    runner pools with GitHub App JIT minting, host RAM/VM budgets, ref allowlists,
+//!    warm-slot run affinity, and conditional-ETag safety-net reconciliation.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,9 @@ use serde::Deserialize;
 pub struct WebhookConfig {
     #[serde(default)]
     pub server: ServerConfig,
+    /// Optional GitHub API / GitHub App configuration for JIT runner minting and reconciliation.
+    #[serde(default)]
+    pub github: Option<GitHubConfig>,
     /// Direct push/tag deployments keyed by GitHub repo short name (`repository.name`)
     /// or full name (`owner/name`).
     #[serde(default)]
@@ -96,6 +100,61 @@ fn default_bind() -> String {
 
 fn default_spool_max_bytes() -> u64 {
     20 * 1024 * 1024
+}
+
+/// GitHub API authentication (GitHub App installation token preferred; PAT fallback)
+/// and safety-net reconciliation settings.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitHubConfig {
+    /// GitHub REST API base URL (overridable for tests or GitHub Enterprise).
+    #[serde(default = "default_github_api_url")]
+    pub api_url: String,
+    /// GitHub App ID (paired with `installation_id` and private key).
+    #[serde(default)]
+    pub app_id: Option<u64>,
+    /// GitHub App installation ID for the target organization.
+    #[serde(default)]
+    pub installation_id: Option<u64>,
+    /// Environment variable holding the GitHub App private key (PEM or single-line base64 PEM).
+    #[serde(default)]
+    pub private_key_env: Option<String>,
+    /// File containing the GitHub App private key (PEM or single-line base64 PEM).
+    #[serde(default)]
+    pub private_key_file: Option<PathBuf>,
+    /// Fallback environment variable holding a fine-grained PAT (if not using a GitHub App).
+    #[serde(default)]
+    pub token_env: Option<String>,
+    /// Fallback file holding a fine-grained PAT.
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    /// Organization runner group id for JIT runner registration (default 1 = Default group).
+    #[serde(default = "default_runner_group_id")]
+    pub runner_group_id: u64,
+    /// Prefix for ephemeral JIT runner names (`<prefix>-<pool>-<slot>-<epoch>`).
+    #[serde(default = "default_runner_name_prefix")]
+    pub runner_name_prefix: String,
+    /// Interval in seconds for conditional-ETag safety-net queue reconciliation (0 = disabled).
+    #[serde(default = "default_reconcile_seconds")]
+    pub reconcile_seconds: u64,
+    /// Repositories (`owner/name`) scanned during startup & periodic reconciliation.
+    #[serde(default)]
+    pub reconcile_repos: Vec<String>,
+}
+
+fn default_github_api_url() -> String {
+    "https://api.github.com".to_string()
+}
+
+fn default_runner_group_id() -> u64 {
+    1
+}
+
+fn default_runner_name_prefix() -> String {
+    "fleet".to_string()
+}
+
+fn default_reconcile_seconds() -> u64 {
+    300
 }
 
 /// Host-wide runner settings and resource budgets.
@@ -198,6 +257,9 @@ pub struct PoolConfig {
     /// Labels that a queued job must request for this pool to match.
     /// Every label listed here must appear in the job's `labels` array.
     pub labels: Vec<String>,
+    /// Additional labels attached to minted JIT runners (optional).
+    #[serde(default)]
+    pub extra_labels: Vec<String>,
     /// Concurrent slots for this pool.
     #[serde(default = "default_slots")]
     pub slots: usize,
@@ -207,6 +269,18 @@ pub struct PoolConfig {
     /// Whether each busy slot counts against `runner.max_vms`.
     #[serde(default)]
     pub uses_vm: bool,
+    /// Runner work directory passed to GitHub's `generate-jitconfig` (default `_work`).
+    #[serde(default = "default_work_folder")]
+    pub work_folder: String,
+    /// Enable the `READY` -> mint JIT -> stdin handoff -> `VERDICT` launcher protocol.
+    #[serde(default)]
+    pub jit: bool,
+    /// Marker printed by the launcher once its disposable sandbox is ready for the JIT config.
+    #[serde(default = "default_ready_marker")]
+    pub ready_marker: String,
+    /// Seconds to wait for `ready_marker` before aborting the sandbox boot.
+    #[serde(default = "default_ready_timeout_seconds")]
+    pub ready_timeout_seconds: u64,
     /// Working directory for the launcher command.
     pub working_dir: PathBuf,
     /// Command executed to launch an ephemeral sandbox/runner for a claimed job.
@@ -222,10 +296,33 @@ impl PoolConfig {
                 .iter()
                 .all(|req| job_labels.iter().any(|l| l.eq_ignore_ascii_case(req)))
     }
+
+    /// Labels to register on a minted JIT runner (`self-hosted` + `labels` + `extra_labels`, deduplicated).
+    pub fn jit_labels(&self) -> Vec<String> {
+        let mut out = vec!["self-hosted".to_string()];
+        for l in self.labels.iter().chain(self.extra_labels.iter()) {
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(l)) {
+                out.push(l.clone());
+            }
+        }
+        out
+    }
 }
 
 fn default_slots() -> usize {
     1
+}
+
+fn default_work_folder() -> String {
+    "_work".to_string()
+}
+
+fn default_ready_marker() -> String {
+    "DENEXT_RUNNER_READY".to_string()
+}
+
+fn default_ready_timeout_seconds() -> u64 {
+    300
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -286,11 +383,19 @@ mod tests {
     }
 
     #[test]
-    fn parses_push_tags_and_runner_pools() {
+    fn parses_push_tags_github_and_runner_pools() {
         let toml_str = r#"
 [server]
 bind = "127.0.0.1"
 port = 3033
+
+[github]
+app_id = 12345
+installation_id = 67890
+runner_group_id = 3
+runner_name_prefix = "acme"
+reconcile_seconds = 180
+reconcile_repos = ["acme/app"]
 
 [runner]
 host_id = "arm-box"
@@ -311,13 +416,24 @@ name = "linux-arm64"
 labels = ["acme-linux-arm64"]
 slots = 2
 mem_gb = 6
+jit = true
 working_dir = "/srv/runners"
 command = { cmd = "bash", args = ["launch.sh", "--slot", "${SLOT}", "--job", "${JOB_ID}"] }
 "#;
         let config: WebhookConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(config.server.port, 3033);
+        let gh = config.github.as_ref().expect("github config");
+        assert_eq!(gh.app_id, Some(12345));
+        assert_eq!(gh.installation_id, Some(67890));
+        assert_eq!(gh.runner_group_id, 3);
+        assert_eq!(gh.reconcile_repos, vec!["acme/app"]);
         assert_eq!(config.runner.host_id, "arm-box");
         assert_eq!(config.pools.len(), 1);
+        assert!(config.pools[0].jit);
+        assert_eq!(
+            config.pools[0].jit_labels(),
+            vec!["self-hosted", "acme-linux-arm64"]
+        );
         assert!(config.pools[0].matches_labels(&[
             "self-hosted".to_string(),
             "acme-linux-arm64".to_string()

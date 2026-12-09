@@ -11,17 +11,19 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicI32;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
-use crate::executor::{execute_deployment, execute_pool_command};
+use crate::executor::{execute_deployment, execute_jit_launcher, execute_pool_command};
 use crate::pool::{ClaimedJob, EnqueueOutcome, HostBudgetSnapshot, PoolStateSnapshot, QueuedJob};
 use crate::signature::verify_signature;
 use crate::state::{now_epoch_s, AppState, DeploymentState};
@@ -425,6 +427,91 @@ async fn handle_workflow_run(state: &AppState, payload: WebhookPayload) -> Json<
     msg(format!("workflow_run {action} noted"), None)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PauseRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+fn authorize_admin(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(expected) = &state.admin_token else {
+        return true;
+    };
+    let Some(auth) = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    auth.as_bytes().ct_eq(expected.as_bytes()).into()
+}
+
+pub async fn pause_pool_handler(
+    State(state): State<AppState>,
+    AxumPath(pool_name): AxumPath<String>,
+    headers: HeaderMap,
+    body: Option<Json<PauseRequest>>,
+) -> impl IntoResponse {
+    if !authorize_admin(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: "unauthorized".to_string(),
+            }),
+        )
+            .into_response();
+    }
+    let reason = body
+        .and_then(|b| b.0.reason)
+        .filter(|r| !r.trim().is_empty())
+        .unwrap_or_else(|| "paused by operator".to_string());
+    if state.pools.lock().await.pause_pool(&pool_name, reason) {
+        msg(format!("paused pool {pool_name}"), None).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!("unknown pool '{pool_name}'"),
+            }),
+        )
+            .into_response()
+    }
+}
+
+pub async fn resume_pool_handler(
+    State(state): State<AppState>,
+    AxumPath(pool_name): AxumPath<String>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !authorize_admin(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: "unauthorized".to_string(),
+            }),
+        )
+            .into_response();
+    }
+    let now = now_epoch_s();
+    let drained = state.pools.lock().await.resume_pool(&pool_name, now);
+    match drained {
+        Some(jobs) => {
+            for next in jobs {
+                spawn_claimed_job(state.clone(), next);
+            }
+            msg(format!("resumed pool {pool_name}"), None).into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!("unknown pool '{pool_name}'"),
+            }),
+        )
+            .into_response(),
+    }
+}
+
 pub fn spawn_claimed_job(state: AppState, claimed: ClaimedJob) {
     tokio::spawn(async move {
         let mut vars = HashMap::new();
@@ -447,20 +534,144 @@ pub fn spawn_claimed_job(state: AppState, claimed: ClaimedJob) {
         );
         vars.insert("LABELS".to_string(), claimed.job.labels.join(","));
 
-        let res = execute_pool_command(&claimed.pool.working_dir, &claimed.pool.command, &vars).await;
-        match res {
-            Ok(()) => info!(
-                pool = %claimed.pool.name,
-                slot = claimed.slot,
-                job_id = claimed.job.job_id,
-                "pool launcher finished"
-            ),
-            Err(e) => error!(
-                pool = %claimed.pool.name,
-                slot = claimed.slot,
-                job_id = claimed.job.job_id,
-                "pool launcher failed: {e}"
-            ),
+        if claimed.pool.jit {
+            let Some(gh) = state.github.clone() else {
+                error!(
+                    pool = %claimed.pool.name,
+                    "pool has jit=true but [github] is not configured"
+                );
+                let now = now_epoch_s();
+                let drained = state
+                    .pools
+                    .lock()
+                    .await
+                    .on_job_finished(claimed.job.job_id, now);
+                for next in drained {
+                    spawn_claimed_job(state.clone(), next);
+                }
+                return;
+            };
+            let org = state
+                .config
+                .runner
+                .org
+                .clone()
+                .unwrap_or_else(|| {
+                    claimed
+                        .job
+                        .repo_full_name
+                        .split('/')
+                        .next()
+                        .unwrap_or("")
+                        .to_string()
+                });
+            let minted_id = Arc::new(Mutex::new(None::<u64>));
+            let minted_id_for_cb = minted_id.clone();
+            let state_for_cb = state.clone();
+            let gh_for_cb = gh.clone();
+            let org_for_cb = org.clone();
+            let pool_for_cb = claimed.pool.clone();
+            let slot_for_cb = claimed.slot;
+            let job_id_for_cb = claimed.job.job_id;
+
+            let res = execute_jit_launcher(
+                &claimed.pool.working_dir,
+                &claimed.pool.command,
+                &vars,
+                &claimed.pool.ready_marker,
+                Duration::from_secs(claimed.pool.ready_timeout_seconds),
+                move || async move {
+                    // Verify the job was not already completed/cancelled while the sandbox booted.
+                    if !state_for_cb.pools.lock().await.is_job_running(job_id_for_cb) {
+                        info!(job_id = job_id_for_cb, "job finished during sandbox boot; aborting");
+                        return Ok(None);
+                    }
+                    let name = gh_for_cb.runner_name_for(
+                        &pool_for_cb.name,
+                        slot_for_cb,
+                        now_epoch_s(),
+                    );
+                    let labels = pool_for_cb.jit_labels();
+                    let reg = gh_for_cb
+                        .generate_jit_config(&org_for_cb, &name, &labels, &pool_for_cb.work_folder)
+                        .await?;
+                    info!(
+                        pool = %pool_for_cb.name,
+                        slot = slot_for_cb,
+                        runner = %reg.runner_name,
+                        runner_id = reg.runner_id,
+                        "minted ephemeral JIT runner"
+                    );
+                    *minted_id_for_cb.lock().await = Some(reg.runner_id);
+                    Ok(Some(reg.encoded_jit_config))
+                },
+            )
+            .await;
+
+            match res {
+                Ok(verdict) => {
+                    if !verdict.clean {
+                        let reason = format!(
+                            "sandbox NOT CLEAN (exit {:?}); paused fail-closed until resumed",
+                            verdict.exit_code
+                        );
+                        error!(pool = %claimed.pool.name, "{reason}");
+                        state
+                            .pools
+                            .lock()
+                            .await
+                            .pause_pool(&claimed.pool.name, reason);
+                    } else if verdict.runner_outdated {
+                        let reason =
+                            "runner binary outdated (exit 7); paused until image/runner updated"
+                                .to_string();
+                        error!(pool = %claimed.pool.name, "{reason}");
+                        state
+                            .pools
+                            .lock()
+                            .await
+                            .pause_pool(&claimed.pool.name, reason);
+                    } else {
+                        info!(
+                            pool = %claimed.pool.name,
+                            slot = claimed.slot,
+                            job_id = claimed.job.job_id,
+                            exit = ?verdict.exit_code,
+                            reached_ready = verdict.reached_ready,
+                            aborted = verdict.aborted,
+                            "jit launcher finished CLEAN"
+                        );
+                    }
+                    if let Some(rid) = *minted_id.lock().await {
+                        let _ = gh.delete_runner_if_offline(&org, rid).await;
+                    }
+                }
+                Err(e) => {
+                    error!(
+                        pool = %claimed.pool.name,
+                        slot = claimed.slot,
+                        job_id = claimed.job.job_id,
+                        "jit launcher error: {e}"
+                    );
+                }
+            }
+        } else {
+            let res =
+                execute_pool_command(&claimed.pool.working_dir, &claimed.pool.command, &vars).await;
+            match res {
+                Ok(()) => info!(
+                    pool = %claimed.pool.name,
+                    slot = claimed.slot,
+                    job_id = claimed.job.job_id,
+                    "pool launcher finished"
+                ),
+                Err(e) => error!(
+                    pool = %claimed.pool.name,
+                    slot = claimed.slot,
+                    job_id = claimed.job.job_id,
+                    "pool launcher failed: {e}"
+                ),
+            }
         }
 
         // Ensure slot is released even if the `workflow_job` completed webhook was missed.

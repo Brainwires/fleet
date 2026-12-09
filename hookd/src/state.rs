@@ -11,6 +11,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::WebhookConfig;
 use crate::executor::kill_process_tree;
+use crate::github::GitHubClient;
 use crate::pool::PoolManager;
 use crate::spool::WebhookSpool;
 
@@ -18,17 +19,26 @@ use crate::spool::WebhookSpool;
 pub struct AppState {
     pub config: Arc<WebhookConfig>,
     pub secret: Arc<String>,
+    /// Optional admin bearer token (`FLEET_HOOKD_ADMIN_TOKEN`) protecting pause/resume endpoints.
+    pub admin_token: Option<Arc<String>>,
     pub started_at_s: u64,
     /// In-flight push/tag builds keyed by "repo/ref".
     pub active: Arc<RwLock<HashMap<String, DeploymentState>>>,
     /// Local GitHub Actions runner pool scheduler.
     pub pools: Arc<Mutex<PoolManager>>,
+    /// Optional GitHub client for JIT runner minting and ETag queue reconciliation.
+    pub github: Option<Arc<GitHubClient>>,
     /// Optional JSONL spool for Fleet.
     pub spool: Option<Arc<WebhookSpool>>,
 }
 
 impl AppState {
-    pub fn new(config: WebhookConfig, secret: String) -> Self {
+    pub fn new(
+        config: WebhookConfig,
+        secret: String,
+        github: Option<Arc<GitHubClient>>,
+        admin_token: Option<String>,
+    ) -> Self {
         let spool = config
             .server
             .spool_file
@@ -38,9 +48,11 @@ impl AppState {
         Self {
             config: Arc::new(config),
             secret: Arc::new(secret),
+            admin_token: admin_token.map(Arc::new),
             started_at_s: now_epoch_s(),
             active: Arc::new(RwLock::new(HashMap::new())),
             pools: Arc::new(Mutex::new(pools)),
+            github,
             spool,
         }
     }

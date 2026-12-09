@@ -15,6 +15,18 @@ port = 3033
 # spool_file = "/var/lib/fleet-hookd/events.jsonl"
 # spool_max_bytes = 20971520
 
+# Optional: GitHub App authentication (preferred, independent 5,000+/hr rate limit)
+# for ephemeral JIT runner minting and conditional-ETag queue reconciliation.
+[github]
+app_id = 123456
+installation_id = 789012
+# Reads raw PEM or single-line base64 PEM from $FLEET_HOOKD_GITHUB_APP_KEY (or private_key_file).
+private_key_env = "FLEET_HOOKD_GITHUB_APP_KEY"
+runner_group_id = 1
+runner_name_prefix = "fleet"
+reconcile_seconds = 300
+reconcile_repos = ["acme/my-app"]
+
 [runner]
 host_id = "linux-arm64-host"
 org = "acme"
@@ -30,12 +42,16 @@ commands = [
   { cmd = "bash", args = ["scripts/build-release.sh", "${VERSION}"] },
 ]
 
-# 2. Instant webhook-driven GitHub Actions runner pools.
+# 2. Instant webhook-driven GitHub Actions runner pools (with JIT minting + READY/stdin handoff).
 [[pools]]
 name = "linux-arm64"
 labels = ["acme-linux-arm64"]
 slots = 2
 mem_gb = 6
 uses_vm = false
+jit = true
+work_folder = "_work"
+ready_marker = "DENEXT_RUNNER_READY"
+ready_timeout_seconds = 300
 working_dir = "/srv/runners"
-command = { cmd = "bash", args = ["launch-linux-arm64.sh", "--slot", "${SLOT}"] }
+command = { cmd = "bash", args = ["launchers/docker-job.sh", "--pool", "${POOL_NAME}", "--slot", "${SLOT}", "--image", "acme-runner-arm64:latest"] }

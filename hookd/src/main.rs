@@ -14,6 +14,7 @@
 
 mod config;
 mod executor;
+mod github;
 mod handlers;
 mod pool;
 mod routes;
@@ -35,8 +36,12 @@ async fn main() -> Result<()> {
 
     let config_path = resolve_config_path();
     let secret = load_secret().context("loading webhook secret")?;
+    let admin_token = std::env::var("FLEET_HOOKD_ADMIN_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
-    let server = server::DaemonServer::new(Path::new(&config_path), secret, None, None)
+    let server = server::DaemonServer::new(Path::new(&config_path), secret, admin_token, None, None)
         .with_context(|| format!("loading config {config_path}"))?;
     server.run().await
 }
