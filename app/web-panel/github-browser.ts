@@ -326,7 +326,7 @@ export class GitHubBrowser<O = unknown> {
     });
     view.on("url", ({ url, canGoBack, canGoForward }) => {
       if (!staysInView(url)) return this.#leaveGitHub(view, url, true, canGoBack);
-      this.#history.committed();
+      this.#history.committed(url, this.#gate.waiting);
       this.#lastGitHub = url;
       this.#handedOff = "";
       this.#offPage = false;
@@ -350,15 +350,20 @@ export class GitHubBrowser<O = unknown> {
 
   /** A main-frame load event: the reveal gate, the loading bar (quiet for a reopen's reload). */
   #onLoad(view: WebViewHandle, { state, url, error }: WebViewEventMap["load"]): void {
-    if (state !== "loading") return this.#loadEnded(state, error?.message);
+    if (state !== "loading") return this.#loadEnded(state, url, error?.message);
     if (url && !staysInView(url)) return this.#leaveGitHub(view, url, false, false);
     this.#gate.load(state);
     if (this.#quiet === undefined) this.#set({ loading: true, error: null });
   }
 
   /** A load reached `state` (the page painted, finished or failed). */
-  #loadEnded(state: "interactive" | "complete" | "failed", error: string | undefined): void {
-    this.#gate.load(state);
+  #loadEnded(
+    state: "interactive" | "complete" | "failed",
+    url: string | undefined,
+    error: string | undefined,
+  ): void {
+    const revealed = this.#gate.load(state);
+    if (revealed && url && staysInView(url)) this.#history.settle(url);
     this.#endQuiet();
     if (state === "failed") {
       this.#set({ loading: false, waiting: false, error: error || "The page did not load." });
