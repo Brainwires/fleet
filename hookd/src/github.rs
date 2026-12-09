@@ -1,0 +1,589 @@
+// Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0.
+//! GitHub App authentication, ephemeral JIT runner minting, and conditional-ETag
+//! queue reconciliation for `fleet-hookd`.
+//!
+//! Security properties:
+//! - Prefers a GitHub App installation token (independent 5,000+/hr rate limit,
+//!   auto-refreshed 10 min before expiry and on 401).
+//! - Neither private keys, JWTs, tokens, nor `encoded_jit_config` are ever logged.
+//! - Reconciliation uses `If-None-Match` ETags so unchanged polls return free 304s.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use base64::Engine as _;
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH, USER_AGENT};
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use tracing::{debug, warn};
+
+use crate::config::GitHubConfig;
+use crate::pool::QueuedJob;
+use crate::state::now_epoch_s;
+
+const API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
+const API_VERSION: &str = "2022-11-28";
+const UA: &str = "fleet-hookd/0.2";
+/// Refresh cached installation tokens this many seconds before GitHub's 1-hour expiry.
+const REFRESH_MARGIN_S: u64 = 600;
+
+/// Single-use JIT runner registration returned by GitHub.
+/// Deliberately omits `Debug` printing of `encoded_jit_config` so secrets never hit logs.
+pub struct JitRegistration {
+    pub runner_id: u64,
+    pub runner_name: String,
+    pub encoded_jit_config: String,
+}
+
+enum AuthMode {
+    App {
+        app_id: u64,
+        installation_id: u64,
+        encoding_key: EncodingKey,
+        cached: Mutex<Option<CachedToken>>,
+    },
+    StaticToken(String),
+}
+
+struct CachedToken {
+    token: String,
+    expires_at_s: u64,
+}
+
+#[derive(Serialize)]
+struct AppJwtClaims {
+    iat: u64,
+    exp: u64,
+    iss: String,
+}
+
+#[derive(Deserialize)]
+struct AccessTokenResponse {
+    token: String,
+}
+
+#[derive(Serialize)]
+struct JitRequest<'a> {
+    name: &'a str,
+    runner_group_id: u64,
+    labels: &'a [String],
+    work_folder: &'a str,
+}
+
+#[derive(Deserialize)]
+struct JitResponse {
+    runner: JitRunnerInfo,
+    encoded_jit_config: String,
+}
+
+#[derive(Deserialize)]
+struct JitRunnerInfo {
+    id: u64,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RunnerDetail {
+    status: String,
+    busy: bool,
+}
+
+#[derive(Deserialize)]
+struct WorkflowRunsResponse {
+    workflow_runs: Vec<WorkflowRunSummary>,
+}
+
+#[derive(Deserialize)]
+struct WorkflowRunSummary {
+    id: u64,
+    head_branch: Option<String>,
+    head_sha: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WorkflowJobsResponse {
+    jobs: Vec<WorkflowJobSummary>,
+}
+
+#[derive(Deserialize)]
+struct WorkflowJobSummary {
+    id: u64,
+    run_id: u64,
+    name: String,
+    status: String,
+    #[serde(default)]
+    labels: Vec<String>,
+}
+
+pub struct GitHubClient {
+    http: Client,
+    api_url: String,
+    auth: AuthMode,
+    runner_group_id: u64,
+    runner_name_prefix: String,
+    etags: Mutex<HashMap<String, String>>,
+}
+
+impl GitHubClient {
+    /// Construct from `[github]` config and environment/key files.
+    pub fn from_config(cfg: &GitHubConfig) -> Result<Arc<Self>> {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .context("building reqwest client")?;
+
+        let auth = if let (Some(app_id), Some(installation_id)) = (cfg.app_id, cfg.installation_id)
+        {
+            let pem = load_private_key(
+                cfg.private_key_env.as_deref(),
+                cfg.private_key_file.as_deref(),
+            )?;
+            let encoding_key = EncodingKey::from_rsa_pem(&pem)
+                .context("parsing GitHub App RSA private key PEM")?;
+            AuthMode::App {
+                app_id,
+                installation_id,
+                encoding_key,
+                cached: Mutex::new(None),
+            }
+        } else {
+            let token = load_static_token(cfg.token_env.as_deref(), cfg.token_file.as_deref())?;
+            AuthMode::StaticToken(token)
+        };
+
+        Ok(Arc::new(Self {
+            http,
+            api_url: cfg.api_url.trim_end_matches('/').to_string(),
+            auth,
+            runner_group_id: cfg.runner_group_id,
+            runner_name_prefix: cfg.runner_name_prefix.clone(),
+            etags: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    pub fn runner_name_for(&self, pool: &str, slot: usize, now_s: u64) -> String {
+        format!("{}-{}-{}-{}", self.runner_name_prefix, pool, slot, now_s)
+    }
+
+    /// Mint a single-use JIT runner configuration for an organization runner group.
+    pub async fn generate_jit_config(
+        &self,
+        org: &str,
+        runner_name: &str,
+        labels: &[String],
+        work_folder: &str,
+    ) -> Result<JitRegistration> {
+        let url = format!(
+            "{}/orgs/{org}/actions/runners/generate-jitconfig",
+            self.api_url
+        );
+        let body = JitRequest {
+            name: runner_name,
+            runner_group_id: self.runner_group_id,
+            labels,
+            work_folder,
+        };
+
+        for attempt in 0..2 {
+            let token = self.bearer_token(attempt > 0).await?;
+            let resp = self
+                .http
+                .post(&url)
+                .header(USER_AGENT, UA)
+                .header(ACCEPT, "application/vnd.github+json")
+                .header(API_VERSION_HEADER, API_VERSION)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .json(&body)
+                .send()
+                .await
+                .context("calling generate-jitconfig")?;
+
+            if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+                continue;
+            }
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                bail!("generate-jitconfig failed ({status}): {text}");
+            }
+            let parsed: JitResponse = resp
+                .json()
+                .await
+                .context("decoding generate-jitconfig response")?;
+            return Ok(JitRegistration {
+                runner_id: parsed.runner.id,
+                runner_name: parsed.runner.name,
+                encoded_jit_config: parsed.encoded_jit_config,
+            });
+        }
+        bail!("generate-jitconfig failed after token refresh")
+    }
+
+    /// Best-effort cleanup of a minted JIT runner that never connected (only deletes
+    /// while GitHub still reports it `offline` and `!busy`).
+    pub async fn delete_runner_if_offline(&self, org: &str, runner_id: u64) -> Result<bool> {
+        let url = format!("{}/orgs/{org}/actions/runners/{runner_id}", self.api_url);
+        let token = self.bearer_token(false).await?;
+        let get_resp = self
+            .http
+            .get(&url)
+            .header(USER_AGENT, UA)
+            .header(ACCEPT, "application/vnd.github+json")
+            .header(API_VERSION_HEADER, API_VERSION)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await?;
+
+        if get_resp.status() == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !get_resp.status().is_success() {
+            return Ok(false);
+        }
+        let detail: RunnerDetail = get_resp.json().await?;
+        if detail.busy || !detail.status.eq_ignore_ascii_case("offline") {
+            return Ok(false);
+        }
+
+        let del_resp = self
+            .http
+            .delete(&url)
+            .header(USER_AGENT, UA)
+            .header(ACCEPT, "application/vnd.github+json")
+            .header(API_VERSION_HEADER, API_VERSION)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await?;
+        Ok(del_resp.status().is_success())
+    }
+
+    /// Conditional-ETag scan of active `queued` and `in_progress` workflow runs across `repos`
+    /// to recover any `workflow_job` `queued` events missed during downtime or webhook drops.
+    pub async fn reconcile_queued_jobs(&self, repos: &[String]) -> Result<Vec<QueuedJob>> {
+        let mut found = Vec::new();
+        let now = now_epoch_s();
+
+        for full_name in repos {
+            let short = full_name
+                .split('/')
+                .nth(1)
+                .unwrap_or(full_name)
+                .to_string();
+            for status in ["queued", "in_progress"] {
+                let runs_url = format!(
+                    "{}/repos/{full_name}/actions/runs?status={status}&per_page=50",
+                    self.api_url
+                );
+                let Some(runs) = self
+                    .get_conditional::<WorkflowRunsResponse>(&runs_url)
+                    .await?
+                else {
+                    // 304 Not Modified — nothing changed for this repo/status.
+                    continue;
+                };
+                for run in runs.workflow_runs {
+                    let jobs_url = format!(
+                        "{}/repos/{full_name}/actions/runs/{}/jobs?per_page=100",
+                        self.api_url, run.id
+                    );
+                    let Some(jobs) = self
+                        .get_conditional::<WorkflowJobsResponse>(&jobs_url)
+                        .await?
+                    else {
+                        continue;
+                    };
+                    for job in jobs.jobs {
+                        if job.status == "queued" {
+                            found.push(QueuedJob {
+                                job_id: job.id,
+                                run_id: job.run_id,
+                                repo_name: short.clone(),
+                                repo_full_name: full_name.clone(),
+                                head_branch: run.head_branch.clone(),
+                                head_sha: run.head_sha.clone(),
+                                job_name: job.name,
+                                labels: job.labels,
+                                queued_at_s: now,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    async fn get_conditional<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<Option<T>> {
+        let prev_etag = self.etags.lock().await.get(url).cloned();
+        for attempt in 0..2 {
+            let token = self.bearer_token(attempt > 0).await?;
+            let mut req = self
+                .http
+                .get(url)
+                .header(USER_AGENT, UA)
+                .header(ACCEPT, "application/vnd.github+json")
+                .header(API_VERSION_HEADER, API_VERSION)
+                .header(AUTHORIZATION, format!("Bearer {token}"));
+            if let Some(ref etag) = prev_etag {
+                req = req.header(IF_NONE_MATCH, etag);
+            }
+            let resp = req.send().await?;
+            if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+                continue;
+            }
+            if resp.status() == StatusCode::NOT_MODIFIED {
+                debug!(%url, "304 Not Modified");
+                return Ok(None);
+            }
+            if !resp.status().is_success() {
+                warn!(%url, status = %resp.status(), "reconcile GET failed");
+                return Ok(None);
+            }
+            if let Some(etag) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
+                self.etags
+                    .lock()
+                    .await
+                    .insert(url.to_string(), etag.to_string());
+            }
+            let parsed = resp.json::<T>().await?;
+            return Ok(Some(parsed));
+        }
+        Ok(None)
+    }
+
+    async fn bearer_token(&self, force_refresh: bool) -> Result<String> {
+        match &self.auth {
+            AuthMode::StaticToken(t) => Ok(t.clone()),
+            AuthMode::App {
+                app_id,
+                installation_id,
+                encoding_key,
+                cached,
+            } => {
+                let mut guard = cached.lock().await;
+                let now = now_epoch_s();
+                if !force_refresh {
+                    if let Some(ref c) = *guard {
+                        if now + REFRESH_MARGIN_S < c.expires_at_s {
+                            return Ok(c.token.clone());
+                        }
+                    }
+                }
+                let jwt = sign_app_jwt(*app_id, encoding_key, now)?;
+                let url = format!(
+                    "{}/app/installations/{installation_id}/access_tokens",
+                    self.api_url
+                );
+                let resp = self
+                    .http
+                    .post(&url)
+                    .header(USER_AGENT, UA)
+                    .header(ACCEPT, "application/vnd.github+json")
+                    .header(API_VERSION_HEADER, API_VERSION)
+                    .header(AUTHORIZATION, format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                    .context("exchanging GitHub App JWT for installation token")?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    bail!("GitHub App token exchange failed ({status}): {text}");
+                }
+                let parsed: AccessTokenResponse = resp.json().await?;
+                let expires_at_s = now.saturating_add(3600);
+                let token = parsed.token;
+                *guard = Some(CachedToken {
+                    token: token.clone(),
+                    expires_at_s,
+                });
+                Ok(token)
+            }
+        }
+    }
+}
+
+fn sign_app_jwt(app_id: u64, key: &EncodingKey, now_s: u64) -> Result<String> {
+    let claims = AppJwtClaims {
+        iat: now_s.saturating_sub(60),
+        exp: now_s.saturating_add(540),
+        iss: app_id.to_string(),
+    };
+    jsonwebtoken::encode(&Header::new(Algorithm::RS256), &claims, key)
+        .context("signing GitHub App RS256 JWT")
+}
+
+/// Decode raw PEM text OR single-line base64-encoded PEM (handy for macOS Keychain).
+pub fn decode_pem_bytes(raw: &str) -> Result<Vec<u8>> {
+    let trimmed = raw.trim();
+    if trimmed.contains("-----BEGIN ") {
+        return Ok(trimmed.as_bytes().to_vec());
+    }
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(compact.as_bytes())
+        .context("decoding base64 GitHub App private key")?;
+    let text = std::str::from_utf8(&decoded).context("decoded private key is not UTF-8 PEM")?;
+    anyhow::ensure!(
+        text.contains("-----BEGIN "),
+        "private key is neither raw PEM nor base64-encoded PEM"
+    );
+    Ok(decoded)
+}
+
+fn load_private_key(env_name: Option<&str>, file: Option<&Path>) -> Result<Vec<u8>> {
+    let env_key = env_name.unwrap_or("FLEET_HOOKD_GITHUB_APP_KEY");
+    if let Ok(val) = std::env::var(env_key) {
+        if !val.trim().is_empty() {
+            return decode_pem_bytes(&val);
+        }
+    }
+    if let Some(path) = file {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("reading GitHub App private key {}", path.display()))?;
+        return decode_pem_bytes(&content);
+    }
+    bail!("GitHub App configured but neither ${env_key} nor github.private_key_file is set")
+}
+
+fn load_static_token(env_name: Option<&str>, file: Option<&Path>) -> Result<String> {
+    let env_key = env_name.unwrap_or("FLEET_HOOKD_GITHUB_TOKEN");
+    if let Ok(val) = std::env::var(env_key) {
+        if !val.trim().is_empty() {
+            return Ok(val.trim().to_string());
+        }
+    }
+    if let Some(path) = file {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("reading GitHub token {}", path.display()))?;
+        let trimmed = content.trim().to_string();
+        anyhow::ensure!(!trimmed.is_empty(), "token file {} is empty", path.display());
+        return Ok(trimmed);
+    }
+    let _ = SystemTime::now().duration_since(UNIX_EPOCH);
+    bail!("no GitHub App credentials and neither ${env_key} nor github.token_file is set")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::State;
+    use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn decodes_raw_and_base64_pem() {
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----\n";
+        assert_eq!(decode_pem_bytes(pem).unwrap(), pem.trim().as_bytes());
+        let b64 = base64::engine::general_purpose::STANDARD.encode(pem.as_bytes());
+        assert_eq!(decode_pem_bytes(&b64).unwrap(), pem.as_bytes());
+        assert!(decode_pem_bytes("not-a-key").is_err());
+    }
+
+    #[tokio::test]
+    async fn mints_jit_config_and_reconciles_with_etag_304() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+
+        let app = Router::new()
+            .route(
+                "/orgs/acme/actions/runners/generate-jitconfig",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    assert_eq!(body["runner_group_id"], 3);
+                    Json(serde_json::json!({
+                        "runner": { "id": 77, "name": body["name"] },
+                        "encoded_jit_config": "ENCODED_JIT_SECRET"
+                    }))
+                }),
+            )
+            .route(
+                "/repos/acme/app/actions/runs",
+                get(
+                    |State(hits): State<Arc<AtomicUsize>>, headers: HeaderMap| async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+                            == Some("\"etag-runs-1\"")
+                        {
+                            return StatusCode::NOT_MODIFIED.into_response();
+                        }
+                        let mut out_headers = HeaderMap::new();
+                        out_headers.insert(ETAG, "\"etag-runs-1\"".parse().unwrap());
+                        (
+                            StatusCode::OK,
+                            out_headers,
+                            Json(serde_json::json!({
+                                "workflow_runs": [
+                                    { "id": 500, "head_branch": "main", "head_sha": "abc123" }
+                                ]
+                            })),
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/app/actions/runs/500/jobs",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "jobs": [
+                            { "id": 901, "run_id": 500, "name": "build", "status": "queued", "labels": ["self-hosted", "acme-linux-arm64"] },
+                            { "id": 902, "run_id": 500, "name": "done", "status": "completed", "labels": ["self-hosted", "acme-linux-arm64"] }
+                        ]
+                    }))
+                }),
+            )
+            .with_state(hits_clone);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Arc::new(GitHubClient {
+            http: Client::new(),
+            api_url: format!("http://{addr}"),
+            auth: AuthMode::StaticToken("test-pat".to_string()),
+            runner_group_id: 3,
+            runner_name_prefix: "acme".to_string(),
+            etags: Mutex::new(HashMap::new()),
+        });
+
+        let jit = client
+            .generate_jit_config(
+                "acme",
+                "acme-linux-1-100",
+                &["self-hosted".to_string(), "acme-linux-arm64".to_string()],
+                "_work",
+            )
+            .await
+            .unwrap();
+        assert_eq!(jit.runner_id, 77);
+        assert_eq!(jit.encoded_jit_config, "ENCODED_JIT_SECRET");
+
+        // First reconcile returns the queued job; second gets 304 Not Modified (0 jobs re-parsed).
+        let first = client
+            .reconcile_queued_jobs(&["acme/app".to_string()])
+            .await
+            .unwrap();
+        assert!(first.iter().any(|j| j.job_id == 901 && j.run_id == 500));
+        assert!(!first.iter().any(|j| j.job_id == 902));
+
+        let second = client
+            .reconcile_queued_jobs(&["acme/app".to_string()])
+            .await
+            .unwrap();
+        assert!(second.is_empty());
+        assert!(hits.load(Ordering::SeqCst) >= 4);
+
+        srv.abort();
+    }
+}

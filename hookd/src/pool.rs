@@ -1,0 +1,571 @@
+// Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0.
+//! Per-host runner pool scheduler with RAM/VM budgets and warm-slot run affinity.
+//!
+//! Pure state machine (injectable clock `now_s`) so every budget, warm-hold,
+//! deduplication, and queue-drain transition is deterministically unit-tested.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use serde::Serialize;
+
+use crate::config::{PoolConfig, RunnerConfig};
+
+/// Incoming queued `workflow_job` metadata needed to match and launch a runner.
+#[derive(Debug, Clone)]
+pub struct QueuedJob {
+    pub job_id: u64,
+    pub run_id: u64,
+    pub repo_name: String,
+    pub repo_full_name: String,
+    pub head_branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub job_name: String,
+    pub labels: Vec<String>,
+    pub queued_at_s: u64,
+}
+
+/// A slot assignment ready to be spawned by the executor.
+#[derive(Debug, Clone)]
+pub struct ClaimedJob {
+    pub pool: PoolConfig,
+    pub slot: usize,
+    pub job: QueuedJob,
+    /// True when the job reused a warm slot reserved for its own `run_id`.
+    pub warm_hit: bool,
+}
+
+#[derive(Debug, Clone)]
+enum SlotState {
+    Idle,
+    Running {
+        job_id: u64,
+        run_id: u64,
+        repo: String,
+        job_name: String,
+        started_at_s: u64,
+    },
+    Warm {
+        run_id: u64,
+        expires_at_s: u64,
+    },
+}
+
+struct PoolRuntime {
+    config: PoolConfig,
+    slots: Vec<SlotState>,
+    pending: VecDeque<QueuedJob>,
+    paused_reason: Option<String>,
+}
+
+/// Serializable snapshot returned by `GET /state` for Fleet's UI and MCP servers.
+#[derive(Debug, Serialize)]
+pub struct PoolStateSnapshot {
+    pub name: String,
+    pub labels: Vec<String>,
+    pub slots: usize,
+    pub busy: usize,
+    pub warm: usize,
+    pub queued: usize,
+    pub paused: bool,
+    pub pause_reason: Option<String>,
+    pub oldest_queued_s: Option<u64>,
+    pub active_jobs: Vec<ActiveSlotSnapshot>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ActiveSlotSnapshot {
+    pub slot: usize,
+    pub job_id: u64,
+    pub run_id: u64,
+    pub repo: String,
+    pub job_name: String,
+    pub started_at_s: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HostBudgetSnapshot {
+    pub used_ram_gb: u32,
+    pub max_ram_gb: u32,
+    pub used_vms: u32,
+    pub max_vms: u32,
+}
+
+/// Outcome of submitting a `workflow_job` `queued` webhook.
+#[derive(Debug)]
+pub enum EnqueueOutcome {
+    /// Claimed a slot immediately — caller should spawn the launcher.
+    Claimed(Box<ClaimedJob>),
+    /// Matched a pool but held in pending queue (slots, RAM, VM cap, or warm reservation).
+    Queued { pool: String, depth: usize },
+    /// Ignored because the job didn't match any pool on this host, failed policy, or was seen.
+    Ignored(&'static str),
+}
+
+pub struct PoolManager {
+    runner: RunnerConfig,
+    pools: Vec<PoolRuntime>,
+    /// Jobs currently running or waiting in a pending queue (deduplication).
+    known_jobs: HashSet<u64>,
+    /// Mapping of active `job_id` -> `(pool_idx, slot_idx)` for fast release.
+    running_index: HashMap<u64, (usize, usize)>,
+}
+
+impl PoolManager {
+    pub fn new(runner: RunnerConfig, pools: Vec<PoolConfig>) -> Self {
+        let runtimes = pools
+            .into_iter()
+            .map(|config| {
+                let count = config.slots.max(1);
+                PoolRuntime {
+                    config,
+                    slots: vec![SlotState::Idle; count],
+                    pending: VecDeque::new(),
+                    paused_reason: None,
+                }
+            })
+            .collect();
+        Self {
+            runner,
+            pools: runtimes,
+            known_jobs: HashSet::new(),
+            running_index: HashMap::new(),
+        }
+    }
+
+    pub fn total_slots(&self) -> usize {
+        self.pools.iter().map(|p| p.slots.len()).sum()
+    }
+
+    pub fn busy_slots(&self) -> usize {
+        self.running_index.len()
+    }
+
+    /// True if `job_id` is still tracked as actively running on a slot (not cancelled/completed).
+    pub fn is_job_running(&self, job_id: u64) -> bool {
+        self.running_index.contains_key(&job_id)
+    }
+
+    /// Pause a pool (fail-closed: running jobs finish, but no new jobs start until resumed).
+    pub fn pause_pool(&mut self, pool_name: &str, reason: impl Into<String>) -> bool {
+        if let Some(p) = self.pools.iter_mut().find(|p| p.config.name == pool_name) {
+            p.paused_reason = Some(reason.into());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resume a paused pool and immediately drain eligible pending jobs.
+    pub fn resume_pool(&mut self, pool_name: &str, now_s: u64) -> Option<Vec<ClaimedJob>> {
+        let p = self.pools.iter_mut().find(|p| p.config.name == pool_name)?;
+        p.paused_reason = None;
+        Some(self.drain_pending(now_s))
+    }
+
+    pub fn budget(&self) -> HostBudgetSnapshot {
+        let mut used_ram_gb = 0u32;
+        let mut used_vms = 0u32;
+        for p in &self.pools {
+            let busy = p
+                .slots
+                .iter()
+                .filter(|s| matches!(s, SlotState::Running { .. }))
+                .count() as u32;
+            used_ram_gb = used_ram_gb.saturating_add(busy.saturating_mul(p.config.mem_gb));
+            if p.config.uses_vm {
+                used_vms = used_vms.saturating_add(busy);
+            }
+        }
+        HostBudgetSnapshot {
+            used_ram_gb,
+            max_ram_gb: self.runner.max_ram_gb,
+            used_vms,
+            max_vms: self.runner.max_vms,
+        }
+    }
+
+    fn budget_allows(&self, pool: &PoolConfig) -> bool {
+        let b = self.budget();
+        if b.max_ram_gb > 0 && b.used_ram_gb.saturating_add(pool.mem_gb) > b.max_ram_gb {
+            return false;
+        }
+        if pool.uses_vm && b.max_vms > 0 && b.used_vms.saturating_add(1) > b.max_vms {
+            return false;
+        }
+        true
+    }
+
+    fn expire_warm_slots(&mut self, now_s: u64) {
+        for p in &mut self.pools {
+            for s in &mut p.slots {
+                if let SlotState::Warm { expires_at_s, .. } = *s {
+                    if now_s >= expires_at_s {
+                        *s = SlotState::Idle;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Submit a newly queued GitHub Actions job.
+    pub fn on_job_queued(&mut self, job: QueuedJob, now_s: u64) -> EnqueueOutcome {
+        self.expire_warm_slots(now_s);
+        if self.known_jobs.contains(&job.job_id) {
+            return EnqueueOutcome::Ignored("duplicate job_id");
+        }
+        if !self
+            .runner
+            .allows_job(&job.repo_full_name, job.head_branch.as_deref())
+        {
+            return EnqueueOutcome::Ignored("rejected by host policy");
+        }
+        let Some(pool_idx) = self
+            .pools
+            .iter()
+            .position(|p| p.config.matches_labels(&job.labels))
+        else {
+            return EnqueueOutcome::Ignored("no matching pool on this host");
+        };
+
+        self.known_jobs.insert(job.job_id);
+        if let Some(claimed) = self.try_assign_in_pool(pool_idx, &job, now_s) {
+            return EnqueueOutcome::Claimed(Box::new(claimed));
+        }
+
+        let pool_name = self.pools[pool_idx].config.name.clone();
+        self.pools[pool_idx].pending.push_back(job);
+        let depth = self.pools[pool_idx].pending.len();
+        EnqueueOutcome::Queued {
+            pool: pool_name,
+            depth,
+        }
+    }
+
+    /// Mark a job completed (from webhook or launcher process exit).
+    /// Releases its slot into a warm reservation for `run_id`, then drains any
+    /// eligible pending jobs across all pools.
+    pub fn on_job_finished(&mut self, job_id: u64, now_s: u64) -> Vec<ClaimedJob> {
+        self.expire_warm_slots(now_s);
+        self.known_jobs.remove(&job_id);
+
+        if let Some((pool_idx, slot_idx)) = self.running_index.remove(&job_id) {
+            let hold = self.runner.warm_hold_seconds;
+            if let Some(pool) = self.pools.get_mut(pool_idx) {
+                if let Some(slot) = pool.slots.get_mut(slot_idx) {
+                    let run_id = match *slot {
+                        SlotState::Running { run_id, .. } => Some(run_id),
+                        _ => None,
+                    };
+                    *slot = match (run_id, hold > 0) {
+                        (Some(rid), true) => SlotState::Warm {
+                            run_id: rid,
+                            expires_at_s: now_s.saturating_add(hold),
+                        },
+                        _ => SlotState::Idle,
+                    };
+                }
+            }
+        } else {
+            // If it was still pending when completed/cancelled on GitHub, drop it.
+            for p in &mut self.pools {
+                p.pending.retain(|q| q.job_id != job_id);
+            }
+        }
+
+        self.drain_pending(now_s)
+    }
+
+    /// Clear any warm-slot reservations for a workflow run that has finished,
+    /// immediately freeing those slots for waiting jobs of other runs.
+    pub fn on_run_completed(&mut self, run_id: u64, now_s: u64) -> Vec<ClaimedJob> {
+        for p in &mut self.pools {
+            for s in &mut p.slots {
+                if matches!(*s, SlotState::Warm { run_id: r, .. } if r == run_id) {
+                    *s = SlotState::Idle;
+                }
+            }
+        }
+        self.drain_pending(now_s)
+    }
+
+    /// Expire warm holds and drain any pending jobs that can now run.
+    pub fn drain_pending(&mut self, now_s: u64) -> Vec<ClaimedJob> {
+        self.expire_warm_slots(now_s);
+        let mut claimed = Vec::new();
+
+        // Keep scanning until a full pass assigns nothing (budget or slots full).
+        loop {
+            let mut progress = false;
+            for pool_idx in 0..self.pools.len() {
+                if self.pools[pool_idx].pending.is_empty() {
+                    continue;
+                }
+                // First prefer a pending job whose `run_id` matches a warm slot in this pool.
+                let warm_pos = self.pools[pool_idx].pending.iter().position(|job| {
+                    self.pools[pool_idx].slots.iter().any(|s| {
+                        matches!(*s, SlotState::Warm { run_id, .. } if run_id == job.run_id)
+                    })
+                });
+                let candidate_pos = warm_pos.unwrap_or(0);
+                let job = self.pools[pool_idx].pending[candidate_pos].clone();
+                if let Some(c) = self.try_assign_in_pool(pool_idx, &job, now_s) {
+                    self.pools[pool_idx].pending.remove(candidate_pos);
+                    claimed.push(c);
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        claimed
+    }
+
+    fn try_assign_in_pool(
+        &mut self,
+        pool_idx: usize,
+        job: &QueuedJob,
+        now_s: u64,
+    ) -> Option<ClaimedJob> {
+        if self.pools[pool_idx].paused_reason.is_some() {
+            return None;
+        }
+        let pool_cfg = self.pools[pool_idx].config.clone();
+        if !self.budget_allows(&pool_cfg) {
+            return None;
+        }
+        let slots = &mut self.pools[pool_idx].slots;
+        // 1. Prefer a warm slot reserved for the exact same workflow run.
+        let (slot_idx, warm_hit) = if let Some(idx) = slots
+            .iter()
+            .position(|s| matches!(*s, SlotState::Warm { run_id, .. } if run_id == job.run_id))
+        {
+            (idx, true)
+        } else {
+            let idx = slots.iter().position(|s| matches!(*s, SlotState::Idle))?;
+            (idx, false)
+        };
+
+        slots[slot_idx] = SlotState::Running {
+            job_id: job.job_id,
+            run_id: job.run_id,
+            repo: job.repo_full_name.clone(),
+            job_name: job.job_name.clone(),
+            started_at_s: now_s,
+        };
+        self.running_index.insert(job.job_id, (pool_idx, slot_idx));
+
+        Some(ClaimedJob {
+            pool: pool_cfg,
+            slot: slot_idx + 1,
+            job: job.clone(),
+            warm_hit,
+        })
+    }
+
+    pub fn snapshot(&mut self, now_s: u64) -> Vec<PoolStateSnapshot> {
+        self.expire_warm_slots(now_s);
+        self.pools
+            .iter()
+            .map(|p| {
+                let mut busy = 0usize;
+                let mut warm = 0usize;
+                let mut active_jobs = Vec::new();
+                for (i, s) in p.slots.iter().enumerate() {
+                    match s {
+                        SlotState::Running {
+                            job_id,
+                            run_id,
+                            repo,
+                            job_name,
+                            started_at_s,
+                        } => {
+                            busy += 1;
+                            active_jobs.push(ActiveSlotSnapshot {
+                                slot: i + 1,
+                                job_id: *job_id,
+                                run_id: *run_id,
+                                repo: repo.clone(),
+                                job_name: job_name.clone(),
+                                started_at_s: *started_at_s,
+                            });
+                        }
+                        SlotState::Warm { .. } => warm += 1,
+                        SlotState::Idle => {}
+                    }
+                }
+                let oldest_queued_s = p
+                    .pending
+                    .iter()
+                    .map(|q| now_s.saturating_sub(q.queued_at_s))
+                    .max();
+                PoolStateSnapshot {
+                    name: p.config.name.clone(),
+                    labels: p.config.labels.clone(),
+                    slots: p.slots.len(),
+                    busy,
+                    warm,
+                    queued: p.pending.len(),
+                    paused: p.paused_reason.is_some(),
+                    pause_reason: p.paused_reason.clone(),
+                    oldest_queued_s,
+                    active_jobs,
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CommandConfig;
+    use std::path::PathBuf;
+
+    fn pool(name: &str, label: &str, slots: usize, mem_gb: u32, uses_vm: bool) -> PoolConfig {
+        PoolConfig {
+            name: name.to_string(),
+            labels: vec![label.to_string()],
+            extra_labels: vec![],
+            slots,
+            mem_gb,
+            uses_vm,
+            work_folder: "_work".to_string(),
+            jit: false,
+            ready_marker: "DENEXT_RUNNER_READY".to_string(),
+            ready_timeout_seconds: 300,
+            working_dir: PathBuf::from("/tmp"),
+            command: CommandConfig {
+                cmd: "true".to_string(),
+                args: vec![],
+            },
+        }
+    }
+
+    fn job(job_id: u64, run_id: u64, label: &str) -> QueuedJob {
+        QueuedJob {
+            job_id,
+            run_id,
+            repo_name: "app".to_string(),
+            repo_full_name: "acme/app".to_string(),
+            head_branch: Some("main".to_string()),
+            head_sha: Some("abcdef1".to_string()),
+            job_name: format!("job-{job_id}"),
+            labels: vec!["self-hosted".to_string(), label.to_string()],
+            queued_at_s: 1_000,
+        }
+    }
+
+    #[test]
+    fn enforces_shared_ram_and_vm_budgets_across_pools() {
+        let runner = RunnerConfig {
+            host_id: "arm-host".to_string(),
+            org: Some("acme".to_string()),
+            max_ram_gb: 16,
+            max_vms: 2,
+            warm_hold_seconds: 0,
+            allowed_repos: vec![],
+            allowed_refs: vec!["main".to_string()],
+        };
+        let mut mgr = PoolManager::new(
+            runner,
+            vec![
+                pool("mac-arm", "acme-mac-arm", 2, 8, true),
+                pool("win-arm", "acme-win-arm", 2, 8, true),
+            ],
+        );
+
+        assert!(matches!(
+            mgr.on_job_queued(job(1, 10, "acme-mac-arm"), 100),
+            EnqueueOutcome::Claimed(_)
+        ));
+        assert!(matches!(
+            mgr.on_job_queued(job(2, 10, "acme-win-arm"), 101),
+            EnqueueOutcome::Claimed(_)
+        ));
+        // Third VM exceeds both 16 GB RAM and 2 VM cap -> queued.
+        assert!(matches!(
+            mgr.on_job_queued(job(3, 11, "acme-mac-arm"), 102),
+            EnqueueOutcome::Queued { .. }
+        ));
+        // Finishing job 2 immediately drains job 3!
+        let drained = mgr.on_job_finished(2, 200);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].job.job_id, 3);
+    }
+
+    #[test]
+    fn warm_slot_prioritizes_next_stage_of_same_run() {
+        let runner = RunnerConfig {
+            host_id: "box".to_string(),
+            org: Some("acme".to_string()),
+            max_ram_gb: 0,
+            max_vms: 0,
+            warm_hold_seconds: 90,
+            allowed_repos: vec![],
+            allowed_refs: vec![],
+        };
+        let mut mgr = PoolManager::new(runner, vec![pool("linux", "acme-linux", 1, 0, false)]);
+
+        // Run 10 stage 1 claims slot 1.
+        assert!(matches!(
+            mgr.on_job_queued(job(1, 10, "acme-linux"), 1_000),
+            EnqueueOutcome::Claimed(c) if !c.warm_hit && c.slot == 1
+        ));
+        // Unrelated run 20 queues behind it.
+        assert!(matches!(
+            mgr.on_job_queued(job(2, 20, "acme-linux"), 1_010),
+            EnqueueOutcome::Queued { depth: 1, .. }
+        ));
+        // Stage 1 of run 10 finishes at t=1100: slot 1 enters 90s warm hold for run 10.
+        assert!(mgr.on_job_finished(1, 1_100).is_empty());
+        // Stage 2 of run 10 arrives at t=1105 and immediately reuses the warm slot!
+        assert!(matches!(
+            mgr.on_job_queued(job(3, 10, "acme-linux"), 1_105),
+            EnqueueOutcome::Claimed(c) if c.warm_hit && c.slot == 1
+        ));
+        // Stage 2 finishes at t=1200; run 10 completes at t=1201 -> run 20 immediately claims slot 1.
+        assert!(mgr.on_job_finished(3, 1_200).is_empty());
+        let drained = mgr.on_run_completed(10, 1_201);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].job.job_id, 2);
+    }
+
+    #[test]
+    fn expired_warm_hold_drains_other_runs() {
+        let runner = RunnerConfig {
+            warm_hold_seconds: 90,
+            ..RunnerConfig::default()
+        };
+        let mut mgr = PoolManager::new(runner, vec![pool("linux", "acme-linux", 1, 0, false)]);
+        assert!(matches!(
+            mgr.on_job_queued(job(1, 10, "acme-linux"), 1_000),
+            EnqueueOutcome::Claimed(_)
+        ));
+        assert!(matches!(
+            mgr.on_job_queued(job(2, 20, "acme-linux"), 1_010),
+            EnqueueOutcome::Queued { .. }
+        ));
+        assert!(mgr.on_job_finished(1, 1_100).is_empty());
+        // At t=1190 the warm reservation expires and run 20 claims the slot.
+        let drained = mgr.drain_pending(1_190);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].job.job_id, 2);
+    }
+
+    #[test]
+    fn paused_pool_holds_jobs_until_resumed() {
+        let mut mgr = PoolManager::new(
+            RunnerConfig::default(),
+            vec![pool("linux", "acme-linux", 1, 0, false)],
+        );
+        assert!(mgr.pause_pool("linux", "VERDICT: NOT CLEAN"));
+        assert!(matches!(
+            mgr.on_job_queued(job(1, 10, "acme-linux"), 100),
+            EnqueueOutcome::Queued { depth: 1, .. }
+        ));
+        let drained = mgr.resume_pool("linux", 110).unwrap();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].job.job_id, 1);
+    }
+}

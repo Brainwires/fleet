@@ -1,0 +1,26 @@
+# systemd unit for a Linux fleet-hookd host.
+#
+# Install:
+#   sudo cp deploy/fleet-hookd.service /etc/systemd/system/fleet-hookd.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now fleet-hookd
+#   curl -s http://127.0.0.1:3033/health
+#
+# Adjust User and paths for your host. Secret lives in ~/.config/fleet-hookd/webhook.secret (0600).
+[Unit]
+Description=Fleet per-host GitHub webhook receiver and runner launcher (fleet-hookd)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ci
+Environment=RUST_LOG=info
+Environment=FLEET_HOOKD_SECRET_FILE=/etc/fleet-hookd/webhook.secret
+WorkingDirectory=/etc/fleet-hookd
+ExecStart=/usr/local/bin/fleet-hookd /etc/fleet-hookd/hookd.toml
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

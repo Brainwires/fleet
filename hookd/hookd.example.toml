@@ -1,0 +1,57 @@
+# Example fleet-hookd configuration (one per build host).
+#
+# Fronted on loopback by a Cloudflare Tunnel or reverse proxy
+# (e.g. https://git-<host>.example.dev/webhook and /github/hooks).
+#
+# Interpolation variables:
+# - Push / tag deployments: ${REPO_NAME} ${REPO_FULL_NAME} ${BRANCH_NAME} ${TAG_NAME} ${VERSION} ${COMMIT_SHA}
+# - Pool launchers:         ${POOL_NAME} ${SLOT} ${JOB_ID} ${RUN_ID} ${REPO_NAME} ${REPO_FULL_NAME} ${REF_NAME} ${COMMIT_SHA} ${LABELS}
+#   (also exported as FLEET_HOOKD_<VAR> environment variables)
+
+[server]
+bind = "127.0.0.1"
+port = 3033
+# Optional: append verified GitHub webhook deliveries to a JSONL spool for Fleet.
+# spool_file = "/var/lib/fleet-hookd/events.jsonl"
+# spool_max_bytes = 20971520
+
+# Optional: GitHub App authentication (preferred, independent 5,000+/hr rate limit)
+# for ephemeral JIT runner minting and conditional-ETag queue reconciliation.
+[github]
+app_id = 123456
+installation_id = 789012
+# Reads raw PEM or single-line base64 PEM from $FLEET_HOOKD_GITHUB_APP_KEY (or private_key_file).
+private_key_env = "FLEET_HOOKD_GITHUB_APP_KEY"
+runner_group_id = 1
+runner_name_prefix = "fleet"
+reconcile_seconds = 300
+reconcile_repos = ["acme/my-app"]
+
+[runner]
+host_id = "linux-arm64-host"
+org = "acme"
+max_ram_gb = 12
+max_vms = 0
+warm_hold_seconds = 90
+allowed_refs = ["main", "master", "development*", "train/*", "fix/*", "feat/*", "rel/*"]
+
+# 1. Direct push / tag pipelines (drop-in compatible with webhook.toml).
+[repos.my-app.tags]
+working_dir = "/srv/ci/my-app"
+commands = [
+  { cmd = "bash", args = ["scripts/build-release.sh", "${VERSION}"] },
+]
+
+# 2. Instant webhook-driven GitHub Actions runner pools (with JIT minting + READY/stdin handoff).
+[[pools]]
+name = "linux-arm64"
+labels = ["acme-linux-arm64"]
+slots = 2
+mem_gb = 6
+uses_vm = false
+jit = true
+work_folder = "_work"
+ready_marker = "DENEXT_RUNNER_READY"
+ready_timeout_seconds = 300
+working_dir = "/srv/runners"
+command = { cmd = "bash", args = ["launchers/docker-job.sh", "--pool", "${POOL_NAME}", "--slot", "${SLOT}", "--image", "acme-runner-arm64:latest"] }

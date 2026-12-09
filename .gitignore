@@ -17,3 +17,6 @@ coverage/
 *.bak
 *.bak-*
 .bak-*/
+
+# Rust build output for hookd/
+hookd/target/

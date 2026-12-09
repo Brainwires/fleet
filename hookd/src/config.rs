@@ -1,0 +1,456 @@
+// Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0.
+//! Webhook configuration (TOML) for `fleet-hookd`.
+//!
+//! Supports two unified capabilities in one per-host config:
+//! 1. `[repos.<name>.<branch|tags>]`: direct push/tag pipelines (drop-in compatible
+//!    with `webhook.toml`).
+//! 2. `[github]` + `[runner]` + `[[pools]]`: instant, webhook-driven GitHub Actions
+//!    runner pools with GitHub App JIT minting, host RAM/VM budgets, ref allowlists,
+//!    warm-slot run affinity, and conditional-ETag safety-net reconciliation.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// Top-level `fleet-hookd` configuration.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WebhookConfig {
+    #[serde(default)]
+    pub server: ServerConfig,
+    /// Optional GitHub API / GitHub App configuration for JIT runner minting and reconciliation.
+    #[serde(default)]
+    pub github: Option<GitHubConfig>,
+    /// Direct push/tag deployments keyed by GitHub repo short name (`repository.name`)
+    /// or full name (`owner/name`).
+    #[serde(default)]
+    pub repos: HashMap<String, RepoConfig>,
+    /// Host-level runner limits and policy (optional).
+    #[serde(default)]
+    pub runner: RunnerConfig,
+    /// Self-hosted runner pools hosted by this machine (optional).
+    #[serde(default)]
+    pub pools: Vec<PoolConfig>,
+}
+
+impl WebhookConfig {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let content = std::fs::read_to_string(path)?;
+        Ok(toml::from_str(&content)?)
+    }
+
+    /// Deployment for a repo + ref. Checks `full_name` first, then short `repo` name.
+    /// Tags prefer the `tags` deployment (falling back to `production`); branches look up
+    /// the branch name directly.
+    pub fn get_deployment(
+        &self,
+        repo: &str,
+        full_name: Option<&str>,
+        ref_name: &str,
+        is_tag: bool,
+    ) -> Option<&DeploymentConfig> {
+        let repo_config = full_name
+            .and_then(|f| self.repos.get(f))
+            .or_else(|| self.repos.get(repo))?;
+        if is_tag {
+            repo_config
+                .deployments
+                .get("tags")
+                .or_else(|| repo_config.deployments.get("production"))
+        } else {
+            repo_config.deployments.get(ref_name)
+        }
+    }
+}
+
+/// Server bind and optional JSONL webhook spool configuration.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerConfig {
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default = "default_bind")]
+    pub bind: String,
+    /// Optional JSONL spool file where verified webhook envelopes are appended for Fleet.
+    #[serde(default)]
+    pub spool_file: Option<PathBuf>,
+    /// Rotate the spool file to `<spool_file>.1` once it exceeds this size (bytes).
+    #[serde(default = "default_spool_max_bytes")]
+    pub spool_max_bytes: u64,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            port: default_port(),
+            bind: default_bind(),
+            spool_file: None,
+            spool_max_bytes: default_spool_max_bytes(),
+        }
+    }
+}
+
+fn default_port() -> u16 {
+    3033
+}
+
+/// Loopback by default — meant to sit behind a tunnel or reverse proxy.
+fn default_bind() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_spool_max_bytes() -> u64 {
+    20 * 1024 * 1024
+}
+
+/// GitHub API authentication (GitHub App installation token preferred; PAT fallback)
+/// and safety-net reconciliation settings.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitHubConfig {
+    /// GitHub REST API base URL (overridable for tests or GitHub Enterprise).
+    #[serde(default = "default_github_api_url")]
+    pub api_url: String,
+    /// GitHub App ID (paired with `installation_id` and private key).
+    #[serde(default)]
+    pub app_id: Option<u64>,
+    /// GitHub App installation ID for the target organization.
+    #[serde(default)]
+    pub installation_id: Option<u64>,
+    /// Environment variable holding the GitHub App private key (PEM or single-line base64 PEM).
+    #[serde(default)]
+    pub private_key_env: Option<String>,
+    /// File containing the GitHub App private key (PEM or single-line base64 PEM).
+    #[serde(default)]
+    pub private_key_file: Option<PathBuf>,
+    /// Fallback environment variable holding a fine-grained PAT (if not using a GitHub App).
+    #[serde(default)]
+    pub token_env: Option<String>,
+    /// Fallback file holding a fine-grained PAT.
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    /// Organization runner group id for JIT runner registration (default 1 = Default group).
+    #[serde(default = "default_runner_group_id")]
+    pub runner_group_id: u64,
+    /// Prefix for ephemeral JIT runner names (`<prefix>-<pool>-<slot>-<epoch>`).
+    #[serde(default = "default_runner_name_prefix")]
+    pub runner_name_prefix: String,
+    /// Interval in seconds for conditional-ETag safety-net queue reconciliation (0 = disabled).
+    #[serde(default = "default_reconcile_seconds")]
+    pub reconcile_seconds: u64,
+    /// Repositories (`owner/name`) scanned during startup & periodic reconciliation.
+    #[serde(default)]
+    pub reconcile_repos: Vec<String>,
+}
+
+fn default_github_api_url() -> String {
+    "https://api.github.com".to_string()
+}
+
+fn default_runner_group_id() -> u64 {
+    1
+}
+
+fn default_runner_name_prefix() -> String {
+    "fleet".to_string()
+}
+
+fn default_reconcile_seconds() -> u64 {
+    300
+}
+
+/// Host-wide runner settings and resource budgets.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunnerConfig {
+    /// Human-readable host identifier reported by `/health` and `/state`.
+    #[serde(default = "default_host_id")]
+    pub host_id: String,
+    /// Optional GitHub organization/owner restriction (case-insensitive). Empty = any owner.
+    #[serde(default)]
+    pub org: Option<String>,
+    /// Shared RAM budget across all pools on this host (GiB; 0 = unlimited).
+    #[serde(default)]
+    pub max_ram_gb: u32,
+    /// Shared VM slot cap across pools with `uses_vm = true` (0 = unlimited).
+    #[serde(default)]
+    pub max_vms: u32,
+    /// Seconds to reserve a just-finished slot for the same `run_id` so the next stage
+    /// of a multi-stage workflow starts without re-queueing (0 = disable warm affinity).
+    #[serde(default = "default_warm_hold_seconds")]
+    pub warm_hold_seconds: u64,
+    /// Allowed repositories (`owner/repo` or short `repo`). Empty = all repos in `org`.
+    #[serde(default)]
+    pub allowed_repos: Vec<String>,
+    /// Allowed branch/tag patterns (exact or trailing `*` prefix, e.g. `train/*`).
+    /// Empty = allow all refs.
+    #[serde(default)]
+    pub allowed_refs: Vec<String>,
+}
+
+impl Default for RunnerConfig {
+    fn default() -> Self {
+        Self {
+            host_id: default_host_id(),
+            org: None,
+            max_ram_gb: 0,
+            max_vms: 0,
+            warm_hold_seconds: default_warm_hold_seconds(),
+            allowed_repos: Vec::new(),
+            allowed_refs: Vec::new(),
+        }
+    }
+}
+
+impl RunnerConfig {
+    /// Whether `repo_full_name` (`owner/repo`) and optional `head_branch` pass this host's policy.
+    pub fn allows_job(&self, repo_full_name: &str, head_branch: Option<&str>) -> bool {
+        if let Some(org) = &self.org {
+            let owner = repo_full_name.split('/').next().unwrap_or("");
+            if !owner.eq_ignore_ascii_case(org) {
+                return false;
+            }
+        }
+        if !self.allowed_repos.is_empty() {
+            let short = repo_full_name.split('/').nth(1).unwrap_or(repo_full_name);
+            let ok = self
+                .allowed_repos
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(repo_full_name) || r.eq_ignore_ascii_case(short));
+            if !ok {
+                return false;
+            }
+        }
+        if !self.allowed_refs.is_empty() {
+            let Some(branch) = head_branch else {
+                return false;
+            };
+            let ok = self.allowed_refs.iter().any(|pat| matches_ref(pat, branch));
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn matches_ref(pattern: &str, value: &str) -> bool {
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        value.starts_with(prefix)
+    } else {
+        pattern == value
+    }
+}
+
+fn default_host_id() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "local-host".to_string())
+}
+
+fn default_warm_hold_seconds() -> u64 {
+    90
+}
+
+/// One runner pool served by this host in response to `workflow_job` webhooks.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PoolConfig {
+    /// Pool name (e.g. `linux-arm64`, `mac-arm`).
+    pub name: String,
+    /// Labels that a queued job must request for this pool to match.
+    /// Every label listed here must appear in the job's `labels` array.
+    pub labels: Vec<String>,
+    /// Additional labels attached to minted JIT runners (optional).
+    #[serde(default)]
+    pub extra_labels: Vec<String>,
+    /// Concurrent slots for this pool.
+    #[serde(default = "default_slots")]
+    pub slots: usize,
+    /// RAM budget consumed by each busy slot (GiB, counted against `runner.max_ram_gb`).
+    #[serde(default)]
+    pub mem_gb: u32,
+    /// Whether each busy slot counts against `runner.max_vms`.
+    #[serde(default)]
+    pub uses_vm: bool,
+    /// Runner work directory passed to GitHub's `generate-jitconfig` (default `_work`).
+    #[serde(default = "default_work_folder")]
+    pub work_folder: String,
+    /// Enable the `READY` -> mint JIT -> stdin handoff -> `VERDICT` launcher protocol.
+    #[serde(default)]
+    pub jit: bool,
+    /// Marker printed by the launcher once its disposable sandbox is ready for the JIT config.
+    #[serde(default = "default_ready_marker")]
+    pub ready_marker: String,
+    /// Seconds to wait for `ready_marker` before aborting the sandbox boot.
+    #[serde(default = "default_ready_timeout_seconds")]
+    pub ready_timeout_seconds: u64,
+    /// Working directory for the launcher command.
+    pub working_dir: PathBuf,
+    /// Command executed to launch an ephemeral sandbox/runner for a claimed job.
+    pub command: CommandConfig,
+}
+
+impl PoolConfig {
+    /// True if all of this pool's required `labels` are present in `job_labels`.
+    pub fn matches_labels(&self, job_labels: &[String]) -> bool {
+        !self.labels.is_empty()
+            && self
+                .labels
+                .iter()
+                .all(|req| job_labels.iter().any(|l| l.eq_ignore_ascii_case(req)))
+    }
+
+    /// Labels to register on a minted JIT runner (`self-hosted` + `labels` + `extra_labels`, deduplicated).
+    pub fn jit_labels(&self) -> Vec<String> {
+        let mut out = vec!["self-hosted".to_string()];
+        for l in self.labels.iter().chain(self.extra_labels.iter()) {
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(l)) {
+                out.push(l.clone());
+            }
+        }
+        out
+    }
+}
+
+fn default_slots() -> usize {
+    1
+}
+
+fn default_work_folder() -> String {
+    "_work".to_string()
+}
+
+fn default_ready_marker() -> String {
+    "DENEXT_RUNNER_READY".to_string()
+}
+
+fn default_ready_timeout_seconds() -> u64 {
+    300
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RepoConfig {
+    /// Deployments keyed by branch name or "tags".
+    #[serde(flatten)]
+    pub deployments: HashMap<String, DeploymentConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeploymentConfig {
+    pub working_dir: PathBuf,
+    pub commands: Vec<CommandConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommandConfig {
+    pub cmd: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+impl CommandConfig {
+    /// Interpolate `${VAR}` placeholders from `vars`.
+    pub fn interpolate(&self, vars: &HashMap<String, String>) -> CommandConfig {
+        CommandConfig {
+            cmd: interpolate_string(&self.cmd, vars),
+            args: self
+                .args
+                .iter()
+                .map(|a| interpolate_string(a, vars))
+                .collect(),
+        }
+    }
+}
+
+fn interpolate_string(s: &str, vars: &HashMap<String, String>) -> String {
+    let mut result = s.to_string();
+    for (key, value) in vars {
+        result = result.replace(&format!("${{{key}}}"), value);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interpolates_vars() {
+        let mut vars = HashMap::new();
+        vars.insert("VERSION".to_string(), "1.2.3".to_string());
+        let cmd = CommandConfig {
+            cmd: "bash".to_string(),
+            args: vec!["build.sh".to_string(), "${VERSION}".to_string()],
+        };
+        assert_eq!(cmd.interpolate(&vars).args, vec!["build.sh", "1.2.3"]);
+    }
+
+    #[test]
+    fn parses_push_tags_github_and_runner_pools() {
+        let toml_str = r#"
+[server]
+bind = "127.0.0.1"
+port = 3033
+
+[github]
+app_id = 12345
+installation_id = 67890
+runner_group_id = 3
+runner_name_prefix = "acme"
+reconcile_seconds = 180
+reconcile_repos = ["acme/app"]
+
+[runner]
+host_id = "arm-box"
+org = "acme"
+max_ram_gb = 16
+max_vms = 2
+warm_hold_seconds = 90
+allowed_refs = ["main", "train/*", "feat/*"]
+
+[repos.app.tags]
+working_dir = "/srv/ci"
+commands = [
+    { cmd = "bash", args = ["scripts/release.sh", "${VERSION}"] }
+]
+
+[[pools]]
+name = "linux-arm64"
+labels = ["acme-linux-arm64"]
+slots = 2
+mem_gb = 6
+jit = true
+working_dir = "/srv/runners"
+command = { cmd = "bash", args = ["launch.sh", "--slot", "${SLOT}", "--job", "${JOB_ID}"] }
+"#;
+        let config: WebhookConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.server.port, 3033);
+        let gh = config.github.as_ref().expect("github config");
+        assert_eq!(gh.app_id, Some(12345));
+        assert_eq!(gh.installation_id, Some(67890));
+        assert_eq!(gh.runner_group_id, 3);
+        assert_eq!(gh.reconcile_repos, vec!["acme/app"]);
+        assert_eq!(config.runner.host_id, "arm-box");
+        assert_eq!(config.pools.len(), 1);
+        assert!(config.pools[0].jit);
+        assert_eq!(
+            config.pools[0].jit_labels(),
+            vec!["self-hosted", "acme-linux-arm64"]
+        );
+        assert!(config.pools[0].matches_labels(&[
+            "self-hosted".to_string(),
+            "acme-linux-arm64".to_string()
+        ]));
+        assert!(!config.pools[0].matches_labels(&["ubuntu-latest".to_string()]));
+
+        assert!(config.runner.allows_job("acme/app", Some("main")));
+        assert!(config.runner.allows_job("acme/app", Some("train/v43")));
+        assert!(!config.runner.allows_job("acme/app", Some("untrusted-pr")));
+        assert!(!config.runner.allows_job("other/app", Some("main")));
+
+        let d = config
+            .get_deployment("app", Some("acme/app"), "v1.0.0", true)
+            .expect("tags deployment");
+        assert_eq!(d.commands[0].cmd, "bash");
+        assert!(config
+            .get_deployment("app", Some("acme/app"), "main", false)
+            .is_none());
+    }
+}
