@@ -33,6 +33,7 @@ NETWORK=""
 WORK_DIR="/home/runner/_work"
 READY_MARKER="DENEXT_RUNNER_READY"
 MAX_SECONDS="21600"
+JOB_SUDO=0
 
 RC_BUSY=5
 RC_NOT_CLEAN=6
@@ -56,6 +57,7 @@ while [ $# -gt 0 ]; do
     --work-dir) WORK_DIR="$2"; shift 2 ;;
     --ready-marker) READY_MARKER="$2"; shift 2 ;;
     --max-seconds) MAX_SECONDS="$2"; shift 2 ;;
+    --sudo) JOB_SUDO=1; shift 1 ;;
     *) log "unknown argument: $1"; exit 2 ;;
   esac
 done
@@ -152,14 +154,30 @@ if [ -n "$NETWORK" ]; then
   NET_ARGS=(--network "$NETWORK")
 fi
 
+CAP_ARGS=(--cap-drop ALL --security-opt no-new-privileges)
+if [ "$JOB_SUDO" = "1" ]; then
+  # Minimal capability set allowing `sudo` inside the disposable container without
+  # granting NET_RAW, MKNOD, SYS_ADMIN, or any host-level privilege.
+  CAP_ARGS=(
+    --cap-drop ALL
+    --cap-add CHOWN
+    --cap-add DAC_OVERRIDE
+    --cap-add FOWNER
+    --cap-add FSETID
+    --cap-add SETUID
+    --cap-add SETGID
+    --cap-add AUDIT_WRITE
+    --cap-add KILL
+  )
+fi
+
 # Run the ephemeral container; pass JIT config only via container stdin (never argv/env).
 RC=0
 printf '%s\n' "$JIT_CONFIG" | timeout --signal=TERM --kill-after=30 "$MAX_SECONDS" \
   "$CONTAINER_BIN" run --rm -i --init \
     --name "$CNAME" \
     --label "$LABEL" \
-    --cap-drop ALL \
-    --security-opt no-new-privileges \
+    "${CAP_ARGS[@]}" \
     --cpus "$CPUS" \
     --memory "$MEM" \
     --pids-limit "$PIDS" \
