@@ -51,8 +51,15 @@ export function rewriteSpecifiers(text: string): string {
   return text.replaceAll("../../lib/", "../lib/").replaceAll("../../mcp/", "../mcp/");
 }
 
+/** Target plugin format: Claude Code (`claude`, default) or Antigravity (`agy`). */
+export type PluginTarget = "claude" | "agy";
+
 /** Build the tree at `outDir`; with `bundle`, the servers' bundles in `<outDir>/dist/` too. */
-export async function buildPluginTree(outDir: string, bundle = false): Promise<void> {
+export async function buildPluginTree(
+  outDir: string,
+  bundle = false,
+  target: PluginTarget = "claude",
+): Promise<void> {
   const out = resolve(outDir);
   try {
     for await (const _ of Deno.readDir(out)) throw new Error(`${out} is not empty`);
@@ -60,7 +67,12 @@ export async function buildPluginTree(outDir: string, bundle = false): Promise<v
     if (!(e instanceof Deno.errors.NotFound)) throw e;
   }
 
-  await copyTree(join(ROOT, "claude-plugin"), out, (name) => name === "dist");
+  if (target === "agy") {
+    await copyTree(join(ROOT, "agy-plugin"), out, (name) => name === "dist");
+    await copyTree(join(ROOT, "claude-plugin", "scripts"), join(out, "scripts"), () => false);
+  } else {
+    await copyTree(join(ROOT, "claude-plugin"), out, (name) => name === "dist");
+  }
   for (const rel of EXTRA) await copyTree(join(ROOT, rel), join(out, rel), () => false);
 
   const scripts = join(out, "scripts");
@@ -87,11 +99,34 @@ export async function buildPluginTree(outDir: string, bundle = false): Promise<v
 }
 
 if (import.meta.main) {
-  const args = Deno.args.filter((a) => a !== "--bundle");
-  if (args.length !== 1 || args[0].startsWith("--")) {
-    console.error("usage: plugin-tree.ts <outDir> [--bundle]");
+  let target: PluginTarget = "claude";
+  let bundle = false;
+  const positional: string[] = [];
+  for (let i = 0; i < Deno.args.length; i++) {
+    const a = Deno.args[i];
+    if (a === "--bundle") bundle = true;
+    else if (a === "--target") {
+      const next = Deno.args[++i];
+      if (next !== "claude" && next !== "agy") {
+        console.error(`unknown --target ${next ?? ""}; expected claude or agy`);
+        Deno.exit(2);
+      }
+      target = next;
+    } else if (a.startsWith("--target=")) {
+      const next = a.slice("--target=".length);
+      if (next !== "claude" && next !== "agy") {
+        console.error(`unknown --target ${next}; expected claude or agy`);
+        Deno.exit(2);
+      }
+      target = next;
+    } else {
+      positional.push(a);
+    }
+  }
+  if (positional.length !== 1 || positional[0].startsWith("--")) {
+    console.error("usage: plugin-tree.ts <outDir> [--bundle] [--target claude|agy]");
     Deno.exit(2);
   }
-  await buildPluginTree(args[0], Deno.args.includes("--bundle"));
-  console.log(`staged the plugin in ${resolve(args[0])}`);
+  await buildPluginTree(positional[0], bundle, target);
+  console.log(`staged the ${target} plugin in ${resolve(positional[0])}`);
 }

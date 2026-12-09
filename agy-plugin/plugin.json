@@ -1,0 +1,11 @@
+{
+  "name": "fleet",
+  "version": "0.2.3",
+  "description": "Fleet's agent integration for Antigravity: the read-only `fleet` MCP server (CI state from Fleet's cache, event-driven waits, pool health), the guarded `ci` MCP server (dispatch, re-run, cancel, watch), lifecycle hooks for idle pools and ci_watch outcomes, and the fleet-ci skill. Needs deno on PATH and the Fleet app running for fresh answers.",
+  "author": {
+    "name": "Brainwires"
+  },
+  "homepage": "https://github.com/Brainwires/fleet/blob/master/docs/agy-plugin.md",
+  "repository": "https://github.com/Brainwires/fleet",
+  "logo": "assets/logo.png"
+}
