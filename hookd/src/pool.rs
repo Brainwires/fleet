@@ -22,6 +22,8 @@ pub struct QueuedJob {
     pub job_name: String,
     pub labels: Vec<String>,
     pub queued_at_s: u64,
+    /// True when the parent `workflow_run` was verified against GitHub API (`verify_same_repo_run`).
+    pub run_verified: bool,
 }
 
 /// A slot assignment ready to be spawned by the executor.
@@ -207,13 +209,24 @@ impl PoolManager {
         }
     }
 
+    /// Fast pre-check before making external API calls: returns true iff this host
+    /// allows `repo_full_name` (org/repo) and has a pool matching `labels`.
+    pub fn matches_any_pool(&self, repo_full_name: &str, labels: &[String]) -> bool {
+        self.runner.allows_org_and_repo(repo_full_name)
+            && self.pools.iter().any(|p| p.config.matches_labels(labels))
+    }
+
     /// Submit a newly queued GitHub Actions job.
     pub fn on_job_queued(&mut self, job: QueuedJob, now_s: u64) -> EnqueueOutcome {
         self.expire_warm_slots(now_s);
         if self.known_jobs.contains(&job.job_id) {
             return EnqueueOutcome::Ignored("duplicate job_id");
         }
-        if !self
+        if self.runner.verify_same_repo_run {
+            if !job.run_verified || !self.runner.allows_org_and_repo(&job.repo_full_name) {
+                return EnqueueOutcome::Ignored("rejected by same-repo run verification");
+            }
+        } else if !self
             .runner
             .allows_job(&job.repo_full_name, job.head_branch.as_deref())
         {
@@ -453,6 +466,7 @@ mod tests {
             job_name: format!("job-{job_id}"),
             labels: vec!["self-hosted".to_string(), label.to_string()],
             queued_at_s: 1_000,
+            run_verified: false,
         }
     }
 
@@ -466,6 +480,7 @@ mod tests {
             warm_hold_seconds: 0,
             allowed_repos: vec![],
             allowed_refs: vec!["main".to_string()],
+            ..RunnerConfig::default()
         };
         let mut mgr = PoolManager::new(
             runner,
@@ -504,6 +519,7 @@ mod tests {
             warm_hold_seconds: 90,
             allowed_repos: vec![],
             allowed_refs: vec![],
+            ..RunnerConfig::default()
         };
         let mut mgr = PoolManager::new(runner, vec![pool("linux", "acme-linux", 1, 0, false)]);
 

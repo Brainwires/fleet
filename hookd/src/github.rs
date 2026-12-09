@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
-use crate::config::GitHubConfig;
+use crate::config::{GitHubConfig, RunTrust};
 use crate::pool::QueuedJob;
 use crate::state::now_epoch_s;
 
@@ -31,6 +31,8 @@ const API_VERSION: &str = "2022-11-28";
 const UA: &str = "fleet-hookd/0.2";
 /// Refresh cached installation tokens this many seconds before GitHub's 1-hour expiry.
 const REFRESH_MARGIN_S: u64 = 600;
+/// Cache verified workflow run trust metadata for 10 minutes per `run_id`.
+const RUN_TRUST_TTL_S: u64 = 600;
 
 /// Single-use JIT runner registration returned by GitHub.
 /// Deliberately omits `Debug` printing of `encoded_jit_config` so secrets never hit logs.
@@ -99,10 +101,32 @@ struct WorkflowRunsResponse {
 }
 
 #[derive(Deserialize)]
+struct RepoRef {
+    full_name: String,
+    #[serde(default)]
+    default_branch: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct WorkflowRunSummary {
     id: u64,
+    #[serde(default)]
+    event: Option<String>,
     head_branch: Option<String>,
     head_sha: Option<String>,
+    #[serde(default)]
+    head_repository: Option<RepoRef>,
+    #[serde(default)]
+    repository: Option<RepoRef>,
+}
+
+#[derive(Deserialize)]
+struct WorkflowRunDetail {
+    event: String,
+    #[serde(default)]
+    head_repository: Option<RepoRef>,
+    #[serde(default)]
+    repository: Option<RepoRef>,
 }
 
 #[derive(Deserialize)]
@@ -127,6 +151,7 @@ pub struct GitHubClient {
     runner_group_id: u64,
     runner_name_prefix: String,
     etags: Mutex<HashMap<String, String>>,
+    run_trust_cache: Mutex<HashMap<u64, (RunTrust, u64)>>,
 }
 
 impl GitHubClient {
@@ -163,6 +188,7 @@ impl GitHubClient {
             runner_group_id: cfg.runner_group_id,
             runner_name_prefix: cfg.runner_name_prefix.clone(),
             etags: Mutex::new(HashMap::new()),
+            run_trust_cache: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -262,6 +288,72 @@ impl GitHubClient {
         Ok(del_resp.status().is_success())
     }
 
+    /// Fetch (and cache) trust metadata for a parent `workflow_run` so the host can
+    /// reject fork PRs and disallowed events while allowing any same-repo branch.
+    pub async fn get_run_trust(&self, repo_full_name: &str, run_id: u64) -> Result<RunTrust> {
+        let now = now_epoch_s();
+        {
+            let cache = self.run_trust_cache.lock().await;
+            if let Some((trust, expires_at)) = cache.get(&run_id) {
+                if now < *expires_at {
+                    return Ok(trust.clone());
+                }
+            }
+        }
+
+        let url = format!(
+            "{}/repos/{repo_full_name}/actions/runs/{run_id}",
+            self.api_url
+        );
+        for attempt in 0..2 {
+            let token = self.bearer_token(attempt > 0).await?;
+            let resp = self
+                .http
+                .get(&url)
+                .header(USER_AGENT, UA)
+                .header(ACCEPT, "application/vnd.github+json")
+                .header(API_VERSION_HEADER, API_VERSION)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .send()
+                .await
+                .context("fetching workflow_run trust metadata")?;
+            if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+                continue;
+            }
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                bail!("GET {url} failed ({status}): {text}");
+            }
+            let detail: WorkflowRunDetail = resp
+                .json()
+                .await
+                .context("decoding workflow_run detail")?;
+            let base_name = detail
+                .repository
+                .as_ref()
+                .map(|r| r.full_name.as_str())
+                .unwrap_or(repo_full_name);
+            let same_repo = detail
+                .head_repository
+                .as_ref()
+                .map(|hr| hr.full_name.eq_ignore_ascii_case(base_name))
+                .unwrap_or(false);
+            let trust = RunTrust {
+                same_repo,
+                event: detail.event,
+                default_branch: detail.repository.and_then(|r| r.default_branch),
+            };
+            let mut cache = self.run_trust_cache.lock().await;
+            if cache.len() > 1024 {
+                cache.retain(|_, (_, exp)| *exp > now);
+            }
+            cache.insert(run_id, (trust.clone(), now.saturating_add(RUN_TRUST_TTL_S)));
+            return Ok(trust);
+        }
+        bail!("GET {url} failed after token refresh")
+    }
+
     /// Conditional-ETag scan of active `queued` and `in_progress` workflow runs across `repos`
     /// to recover any `workflow_job` `queued` events missed during downtime or webhook drops.
     pub async fn reconcile_queued_jobs(&self, repos: &[String]) -> Result<Vec<QueuedJob>> {
@@ -287,6 +379,27 @@ impl GitHubClient {
                     continue;
                 };
                 for run in runs.workflow_runs {
+                    if let Some(event) = run.event.clone() {
+                        let base_name = run
+                            .repository
+                            .as_ref()
+                            .map(|r| r.full_name.as_str())
+                            .unwrap_or(full_name.as_str());
+                        let same_repo = run
+                            .head_repository
+                            .as_ref()
+                            .map(|hr| hr.full_name.eq_ignore_ascii_case(base_name))
+                            .unwrap_or(false);
+                        let trust = RunTrust {
+                            same_repo,
+                            event,
+                            default_branch: run.repository.and_then(|r| r.default_branch),
+                        };
+                        self.run_trust_cache
+                            .lock()
+                            .await
+                            .insert(run.id, (trust, now.saturating_add(RUN_TRUST_TTL_S)));
+                    }
                     let jobs_url = format!(
                         "{}/repos/{full_name}/actions/runs/{}/jobs?per_page=100",
                         self.api_url, run.id
@@ -309,6 +422,7 @@ impl GitHubClient {
                                 job_name: job.name,
                                 labels: job.labels,
                                 queued_at_s: now,
+                                run_verified: false,
                             });
                         }
                     }
@@ -555,6 +669,7 @@ mod tests {
             runner_group_id: 3,
             runner_name_prefix: "acme".to_string(),
             etags: Mutex::new(HashMap::new()),
+            run_trust_cache: Mutex::new(HashMap::new()),
         });
 
         let jit = client
@@ -583,6 +698,105 @@ mod tests {
             .unwrap();
         assert!(second.is_empty());
         assert!(hits.load(Ordering::SeqCst) >= 4);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn verifies_same_repo_runs_and_caches_trust() {
+        use crate::config::RunnerConfig;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/app/actions/runs/1001",
+                get(|State(hits): State<Arc<AtomicUsize>>| async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "event": "pull_request",
+                        "head_repository": { "full_name": "acme/app" },
+                        "repository": { "full_name": "acme/app", "default_branch": "main" }
+                    }))
+                }),
+            )
+            .route(
+                "/repos/acme/app/actions/runs/1002",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "event": "pull_request",
+                        "head_repository": { "full_name": "evil-fork/app" },
+                        "repository": { "full_name": "acme/app", "default_branch": "main" }
+                    }))
+                }),
+            )
+            .route(
+                "/repos/acme/app/actions/runs/1003",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "event": "pull_request_target",
+                        "head_repository": { "full_name": "acme/app" },
+                        "repository": { "full_name": "acme/app", "default_branch": "main" }
+                    }))
+                }),
+            )
+            .route(
+                "/repos/acme/app/actions/runs/1004",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "event": "schedule",
+                        "head_repository": { "full_name": "acme/app" },
+                        "repository": { "full_name": "acme/app", "default_branch": "main" }
+                    }))
+                }),
+            )
+            .with_state(hits_clone);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = GitHubClient {
+            http: Client::new(),
+            api_url: format!("http://{addr}"),
+            auth: AuthMode::StaticToken("test-pat".to_string()),
+            runner_group_id: 3,
+            runner_name_prefix: "acme".to_string(),
+            etags: Mutex::new(HashMap::new()),
+            run_trust_cache: Mutex::new(HashMap::new()),
+        };
+
+        let runner = RunnerConfig {
+            org: Some("acme".to_string()),
+            allowed_refs: vec!["train/*".to_string()],
+            verify_same_repo_run: true,
+            ..RunnerConfig::default()
+        };
+
+        // Same-repo PR on an arbitrary branch is allowed, and second lookup hits cache.
+        let t1 = client.get_run_trust("acme/app", 1001).await.unwrap();
+        let t1_cached = client.get_run_trust("acme/app", 1001).await.unwrap();
+        assert!(t1.same_repo && t1_cached.same_repo);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(runner.allows_verified_run("acme/app", Some("my-random-branch"), &t1));
+
+        // Fork PR is rejected fail-closed.
+        let t2 = client.get_run_trust("acme/app", 1002).await.unwrap();
+        assert!(!t2.same_repo);
+        assert!(!runner.allows_verified_run("acme/app", Some("main"), &t2));
+
+        // pull_request_target is rejected even if same-repo.
+        let t3 = client.get_run_trust("acme/app", 1003).await.unwrap();
+        assert!(!runner.allows_verified_run("acme/app", Some("main"), &t3));
+
+        // schedule is allowed on default branch or allowed_refs, rejected on random branch.
+        let t4 = client.get_run_trust("acme/app", 1004).await.unwrap();
+        assert!(runner.allows_verified_run("acme/app", Some("main"), &t4));
+        assert!(runner.allows_verified_run("acme/app", Some("train/v2"), &t4));
+        assert!(!runner.allows_verified_run("acme/app", Some("random-branch"), &t4));
 
         srv.abort();
     }

@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use crate::config::WebhookConfig;
 use crate::github::GitHubClient;
-use crate::handlers::spawn_claimed_job;
+use crate::handlers::{spawn_claimed_job, verify_and_enqueue_job};
 use crate::pool::EnqueueOutcome;
 use crate::routes::create_router;
 use crate::state::{now_epoch_s, AppState};
@@ -104,8 +104,7 @@ impl DaemonServer {
                         Ok(jobs) => {
                             let now = now_epoch_s();
                             for job in jobs {
-                                let outcome =
-                                    rec_state.pools.lock().await.on_job_queued(job, now);
+                                let outcome = verify_and_enqueue_job(&rec_state, job, now).await;
                                 if let EnqueueOutcome::Claimed(claimed) = outcome {
                                     info!(
                                         pool = %claimed.pool.name,
