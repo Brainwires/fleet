@@ -378,8 +378,9 @@ async fn handle_workflow_job(state: &AppState, payload: WebhookPayload) -> Json<
                 job_name: job.name,
                 labels: job.labels,
                 queued_at_s: now,
+                run_verified: false,
             };
-            let outcome = state.pools.lock().await.on_job_queued(queued, now);
+            let outcome = verify_and_enqueue_job(state, queued, now).await;
             match outcome {
                 EnqueueOutcome::Claimed(claimed) => {
                     let id = format!("{}/slot-{}", claimed.pool.name, claimed.slot);
@@ -510,6 +511,62 @@ pub async fn resume_pool_handler(
         )
             .into_response(),
     }
+}
+
+pub async fn verify_and_enqueue_job(
+    state: &AppState,
+    mut queued: QueuedJob,
+    now: u64,
+) -> EnqueueOutcome {
+    if state.config.runner.verify_same_repo_run {
+        // Skip API calls for jobs that don't match any pool on this host.
+        let matches = state
+            .pools
+            .lock()
+            .await
+            .matches_any_pool(&queued.repo_full_name, &queued.labels);
+        if !matches {
+            return EnqueueOutcome::Ignored("no matching pool on this host");
+        }
+        let Some(gh) = &state.github else {
+            warn!(
+                job_id = queued.job_id,
+                "verify_same_repo_run=true but [github] is not configured; rejecting fail-closed"
+            );
+            return EnqueueOutcome::Ignored("github client missing for run verification");
+        };
+        match gh.get_run_trust(&queued.repo_full_name, queued.run_id).await {
+            Ok(trust) => {
+                if !state.config.runner.allows_verified_run(
+                    &queued.repo_full_name,
+                    queued.head_branch.as_deref(),
+                    &trust,
+                ) {
+                    warn!(
+                        job_id = queued.job_id,
+                        run_id = queued.run_id,
+                        repo = %queued.repo_full_name,
+                        event = %trust.event,
+                        same_repo = trust.same_repo,
+                        branch = ?queued.head_branch,
+                        "rejected job by same-repo run verification"
+                    );
+                    return EnqueueOutcome::Ignored("rejected by same-repo run verification");
+                }
+                queued.run_verified = true;
+            }
+            Err(e) => {
+                warn!(
+                    job_id = queued.job_id,
+                    run_id = queued.run_id,
+                    repo = %queued.repo_full_name,
+                    "failed to verify parent workflow_run (fail-closed): {e}"
+                );
+                return EnqueueOutcome::Ignored("failed to verify parent workflow_run");
+            }
+        }
+    }
+    state.pools.lock().await.on_job_queued(queued, now)
 }
 
 pub fn spawn_claimed_job(state: AppState, claimed: ClaimedJob) {

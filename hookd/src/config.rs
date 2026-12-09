@@ -183,6 +183,45 @@ pub struct RunnerConfig {
     /// Empty = allow all refs.
     #[serde(default)]
     pub allowed_refs: Vec<String>,
+    /// Verify each job's parent `workflow_run` via GitHub API before launching:
+    /// requires `head_repository == repository` (blocks fork PRs), requires `event`
+    /// to be in `allowed_events`, and allows any same-repo branch for `any_ref_events`.
+    #[serde(default)]
+    pub verify_same_repo_run: bool,
+    /// Allowed GitHub Actions trigger events when `verify_same_repo_run = true`.
+    #[serde(default = "default_allowed_events")]
+    pub allowed_events: Vec<String>,
+    /// Subset of `allowed_events` permitted on any branch of a same-repo run.
+    #[serde(default = "default_any_ref_events")]
+    pub any_ref_events: Vec<String>,
+}
+
+/// Verified trust metadata fetched for a parent `workflow_run`.
+#[derive(Debug, Clone)]
+pub struct RunTrust {
+    /// True iff `head_repository.full_name == repository.full_name` (never a fork).
+    pub same_repo: bool,
+    /// GitHub Actions trigger event (`push`, `pull_request`, `workflow_dispatch`, `schedule`, ...).
+    pub event: String,
+    /// Repository default branch name (e.g. `main`, `master`).
+    pub default_branch: Option<String>,
+}
+
+fn default_allowed_events() -> Vec<String> {
+    vec![
+        "push".to_string(),
+        "workflow_dispatch".to_string(),
+        "schedule".to_string(),
+        "pull_request".to_string(),
+    ]
+}
+
+fn default_any_ref_events() -> Vec<String> {
+    vec![
+        "push".to_string(),
+        "workflow_dispatch".to_string(),
+        "pull_request".to_string(),
+    ]
 }
 
 impl Default for RunnerConfig {
@@ -195,13 +234,16 @@ impl Default for RunnerConfig {
             warm_hold_seconds: default_warm_hold_seconds(),
             allowed_repos: Vec::new(),
             allowed_refs: Vec::new(),
+            verify_same_repo_run: false,
+            allowed_events: default_allowed_events(),
+            any_ref_events: default_any_ref_events(),
         }
     }
 }
 
 impl RunnerConfig {
-    /// Whether `repo_full_name` (`owner/repo`) and optional `head_branch` pass this host's policy.
-    pub fn allows_job(&self, repo_full_name: &str, head_branch: Option<&str>) -> bool {
+    /// Check organization and repository allowlist without evaluating branch rules.
+    pub fn allows_org_and_repo(&self, repo_full_name: &str) -> bool {
         if let Some(org) = &self.org {
             let owner = repo_full_name.split('/').next().unwrap_or("");
             if !owner.eq_ignore_ascii_case(org) {
@@ -218,6 +260,14 @@ impl RunnerConfig {
                 return false;
             }
         }
+        true
+    }
+
+    /// Whether `repo_full_name` (`owner/repo`) and optional `head_branch` pass this host's policy.
+    pub fn allows_job(&self, repo_full_name: &str, head_branch: Option<&str>) -> bool {
+        if !self.allows_org_and_repo(repo_full_name) {
+            return false;
+        }
         if !self.allowed_refs.is_empty() {
             let Some(branch) = head_branch else {
                 return false;
@@ -228,6 +278,45 @@ impl RunnerConfig {
             }
         }
         true
+    }
+
+    /// Evaluate org-wide same-repo vetting against a fetched `RunTrust` record.
+    pub fn allows_verified_run(
+        &self,
+        repo_full_name: &str,
+        head_branch: Option<&str>,
+        trust: &RunTrust,
+    ) -> bool {
+        if !self.allows_org_and_repo(repo_full_name) {
+            return false;
+        }
+        if !trust.same_repo {
+            return false;
+        }
+        let event_allowed = self
+            .allowed_events
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&trust.event));
+        if !event_allowed {
+            return false;
+        }
+        let any_ref = self
+            .any_ref_events
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&trust.event));
+        if any_ref {
+            return true;
+        }
+        if self.allowed_refs.is_empty() {
+            return true;
+        }
+        let Some(branch) = head_branch else {
+            return false;
+        };
+        if trust.default_branch.as_deref() == Some(branch) {
+            return true;
+        }
+        self.allowed_refs.iter().any(|pat| matches_ref(pat, branch))
     }
 }
 

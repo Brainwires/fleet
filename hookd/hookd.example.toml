@@ -33,6 +33,9 @@ org = "acme"
 max_ram_gb = 12
 max_vms = 0
 warm_hold_seconds = 90
+# Verify each matched job's parent workflow_run via GitHub API (blocks fork PRs &
+# pull_request_target while allowing any branch on same-repo push/PR/workflow_dispatch).
+verify_same_repo_run = true
 allowed_refs = ["main", "master", "development*", "train/*", "fix/*", "feat/*", "rel/*"]
 
 # 1. Direct push / tag pipelines (drop-in compatible with webhook.toml).
