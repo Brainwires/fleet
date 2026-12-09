@@ -82,7 +82,8 @@
     ".claude/",
     "CLAUDE.md",
     "**/*.bak*",
-    "mcp/.bak-*/"
+    "mcp/.bak-*/",
+    "hookd/"
   ],
   "desktop": {
     "app": {
