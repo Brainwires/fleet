@@ -110,6 +110,9 @@ pub struct PoolManager {
     known_jobs: HashSet<u64>,
     /// Mapping of active `job_id` -> `(pool_idx, slot_idx)` for fast release.
     running_index: HashMap<u64, (usize, usize)>,
+    /// Running jobs whose GitHub `workflow_job` already completed/cancelled while the
+    /// sandbox is still booting or tearing down. The slot stays busy until the launcher exits.
+    cancelled_jobs: HashSet<u64>,
 }
 
 impl PoolManager {
@@ -131,6 +134,7 @@ impl PoolManager {
             pools: runtimes,
             known_jobs: HashSet::new(),
             running_index: HashMap::new(),
+            cancelled_jobs: HashSet::new(),
         }
     }
 
@@ -142,9 +146,28 @@ impl PoolManager {
         self.running_index.len()
     }
 
-    /// True if `job_id` is still tracked as actively running on a slot (not cancelled/completed).
-    pub fn is_job_running(&self, job_id: u64) -> bool {
-        self.running_index.contains_key(&job_id)
+    /// True if `job_id` is still actively running and has NOT been cancelled/completed on GitHub.
+    /// Used at the READY gate to avoid minting a JIT runner for an already-cancelled job.
+    pub fn is_job_active_for_jit(&self, job_id: u64) -> bool {
+        self.running_index.contains_key(&job_id) && !self.cancelled_jobs.contains(&job_id)
+    }
+
+    /// Record a `workflow_job` `completed` webhook from GitHub.
+    ///
+    /// - If the job is still waiting in a pending queue, drop it immediately.
+    /// - If a launcher is already running for this job, DO NOT free the slot yet:
+    ///   keep the slot reserved until the launcher process exits after teardown/scrub
+    ///   (`on_job_finished`), and mark the job cancelled so a still-booting sandbox
+    ///   sends `ABORT` instead of minting a JIT runner.
+    pub fn on_webhook_job_completed(&mut self, job_id: u64) {
+        if self.running_index.contains_key(&job_id) {
+            self.cancelled_jobs.insert(job_id);
+        } else {
+            self.known_jobs.remove(&job_id);
+            for p in &mut self.pools {
+                p.pending.retain(|q| q.job_id != job_id);
+            }
+        }
     }
 
     /// Pause a pool (fail-closed: running jobs finish, but no new jobs start until resumed).
@@ -254,12 +277,13 @@ impl PoolManager {
         }
     }
 
-    /// Mark a job completed (from webhook or launcher process exit).
+    /// Mark a job's launcher process exited after sandbox teardown/scrub.
     /// Releases its slot into a warm reservation for `run_id`, then drains any
     /// eligible pending jobs across all pools.
     pub fn on_job_finished(&mut self, job_id: u64, now_s: u64) -> Vec<ClaimedJob> {
         self.expire_warm_slots(now_s);
         self.known_jobs.remove(&job_id);
+        self.cancelled_jobs.remove(&job_id);
 
         if let Some((pool_idx, slot_idx)) = self.running_index.remove(&job_id) {
             let hold = self.runner.warm_hold_seconds;
@@ -583,5 +607,39 @@ mod tests {
         let drained = mgr.resume_pool("linux", 110).unwrap();
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].job.job_id, 1);
+    }
+
+    #[test]
+    fn webhook_completed_holds_running_slot_until_launcher_exits() {
+        let mut mgr = PoolManager::new(
+            RunnerConfig {
+                warm_hold_seconds: 0,
+                ..RunnerConfig::default()
+            },
+            vec![pool("linux", "acme-linux", 1, 0, false)],
+        );
+        assert!(matches!(
+            mgr.on_job_queued(job(1, 10, "acme-linux"), 100),
+            EnqueueOutcome::Claimed(_)
+        ));
+        assert!(mgr.is_job_active_for_jit(1));
+
+        // GitHub reports job 1 completed while its sandbox is still tearing down.
+        mgr.on_webhook_job_completed(1);
+        // Booting sandbox must see it's cancelled (don't mint JIT), but slot stays busy!
+        assert!(!mgr.is_job_active_for_jit(1));
+        assert_eq!(mgr.busy_slots(), 1);
+
+        // Next job queues instead of colliding with the still-running teardown lock.
+        assert!(matches!(
+            mgr.on_job_queued(job(2, 20, "acme-linux"), 101),
+            EnqueueOutcome::Queued { depth: 1, .. }
+        ));
+
+        // Only when launcher 1 actually exits does job 2 claim slot 1.
+        let drained = mgr.on_job_finished(1, 102);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].job.job_id, 2);
+        assert!(mgr.is_job_active_for_jit(2));
     }
 }

@@ -403,10 +403,7 @@ async fn handle_workflow_job(state: &AppState, payload: WebhookPayload) -> Json<
             }
         }
         "completed" => {
-            let drained = state.pools.lock().await.on_job_finished(job.id, now);
-            for next in drained {
-                spawn_claimed_job(state.clone(), next);
-            }
+            state.pools.lock().await.on_webhook_job_completed(job.id);
             msg(format!("completed job {}", job.id), None)
         }
         other => msg(format!("workflow_job {other} noted"), None),
@@ -639,7 +636,12 @@ pub fn spawn_claimed_job(state: AppState, claimed: ClaimedJob) {
                 Duration::from_secs(claimed.pool.ready_timeout_seconds),
                 move || async move {
                     // Verify the job was not already completed/cancelled while the sandbox booted.
-                    if !state_for_cb.pools.lock().await.is_job_running(job_id_for_cb) {
+                    if !state_for_cb
+                        .pools
+                        .lock()
+                        .await
+                        .is_job_active_for_jit(job_id_for_cb)
+                    {
                         info!(job_id = job_id_for_cb, "job finished during sandbox boot; aborting");
                         return Ok(None);
                     }
