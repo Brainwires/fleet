@@ -1002,3 +1002,68 @@ Deno.test("web panel reopen: a different link always starts fresh", async () => 
   assertFalse(view.calls.includes("back"), "a fresh history: Back returns to Fleet");
   assertEquals(returned.length, 2);
 });
+
+Deno.test("web panel back: second link returns to dashboard on one Back despite WKWebView edge updates", async () => {
+  const { browser, view, returned } = returningBrowser();
+  // First job opened and dismissed back to dashboard.
+  await browser.open(RUN, DASHBOARD);
+  loads(view, RUN, false);
+  browser.command("back");
+  assertEquals(returned, [DASHBOARD]);
+  view.calls = [];
+
+  // Second job on the reused view: WKWebView emits provisional URL (canGoBack: false), then
+  // interactive load, then didCommitNavigation url event with the same URL and canGoBack: true.
+  await browser.open(OTHER, DASHBOARD);
+  view.emit("load", { state: "loading", url: OTHER });
+  view.emit("url", { url: OTHER, canGoBack: false, canGoForward: false });
+  view.emit("load", { state: "interactive", url: OTHER });
+  view.emit("url", { url: OTHER, canGoBack: true, canGoForward: false });
+  view.emit("load", { state: "complete", url: OTHER });
+  view.emit("url", { url: OTHER, canGoBack: true, canGoForward: false });
+
+  // A single Back must return straight to the dashboard, never back to RUN.
+  browser.command("back");
+  assertFalse(view.calls.includes("back"), "must not navigate back to previous session URL");
+  assertFalse(browser.state.open);
+  assertEquals(returned, [DASHBOARD, DASHBOARD]);
+});
+
+Deno.test("web panel back: initial redirect on a reused view still returns on one Back", async () => {
+  const { browser, view, returned } = returningBrowser();
+  await browser.open(RUN, DASHBOARD);
+  loads(view, RUN, false);
+  browser.command("back");
+  view.calls = [];
+
+  const canonical = `${OTHER}/attempts/1`;
+  await browser.open(OTHER, DASHBOARD);
+  view.emit("load", { state: "loading", url: OTHER });
+  view.emit("url", { url: OTHER, canGoBack: false, canGoForward: false });
+  view.emit("load", { state: "interactive", url: canonical });
+  view.emit("url", { url: canonical, canGoBack: true, canGoForward: false });
+  view.emit("load", { state: "complete", url: canonical });
+
+  browser.command("back");
+  assertFalse(view.calls.includes("back"), "redirect before commit is still entry 0");
+  assertFalse(browser.state.open);
+  assertEquals(returned.length, 2);
+});
+
+Deno.test("web panel back: duplicate edge event after stepping back within GitHub keeps atStart", async () => {
+  const { browser, view, returned } = returningBrowser();
+  await browser.open(RUN, DASHBOARD);
+  loads(view, RUN, true);
+  view.emit("url", { url: `${RUN}/job/7`, canGoBack: true, canGoForward: false });
+
+  browser.command("back");
+  assertEquals(view.calls.filter((c) => c === "back").length, 1);
+  // WKWebView emits URL before canGoForward flips, then again once canGoForward becomes true.
+  view.emit("url", { url: RUN, canGoBack: true, canGoForward: false });
+  view.emit("url", { url: RUN, canGoBack: true, canGoForward: true });
+
+  browser.command("back");
+  assertEquals(view.calls.filter((c) => c === "back").length, 1, "returns to Fleet on next Back");
+  assertFalse(browser.state.open);
+  assertEquals(returned, [DASHBOARD]);
+});
