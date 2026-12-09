@@ -13,6 +13,7 @@
     "release": "deno run -A scripts/release.ts",
     "bundle:mcp": "deno run -A scripts/bundle-mcp.ts",
     "plugin:tree": "deno run -A scripts/plugin-tree.ts",
+    "plugin:tree:agy": "deno run -A scripts/plugin-tree.ts --target agy",
     "icons": "deno run --allow-write=icons,public tools/make-icons.ts",
     "hooks": "deno run --no-config --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR --allow-run=deno tools/dev-task.ts hooks",
     "mcp": "deno run --no-config --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR --allow-run=deno tools/dev-task.ts mcp",

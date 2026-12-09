@@ -21,6 +21,7 @@ const VERSIONED = [
   "claude-plugin/.claude-plugin/plugin.json",
   "claude-plugin/.claude-plugin/marketplace.json",
   ".claude-plugin/marketplace.json",
+  "agy-plugin/plugin.json",
 ];
 // The MCP servers report the release in `initialize` (serverInfo.version); fleet-hub reports it in
 // `/health` and its install scripts download the agent of that release. fleet-agent reads its

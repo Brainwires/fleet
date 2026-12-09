@@ -25,7 +25,7 @@ export const NOTE_EVERY_S = 10 * 60;
 export const STALE_S = 10 * 60;
 
 /** The hook modes. */
-export type NudgeMode = "--context" | "--post-tool" | "--stop";
+export type NudgeMode = "--context" | "--post-tool" | "--pre-invocation" | "--stop";
 
 /** One pool's start state, from either source. */
 export interface PoolRow {
@@ -59,10 +59,13 @@ export interface NudgeMemo {
   readonly paused_until?: number;
   /** Sessions that have used a Fleet / ci tool: session id → when last seen (epoch s). */
   readonly sessions?: Readonly<Record<string, number>>;
+  /** Antigravity sessions activated in PostToolUse waiting for their first PreInvocation summary. */
+  readonly pending_context?: Readonly<Record<string, number>>;
 }
 
-/** A tool call that switches a session's nudges on: any Fleet or ci MCP tool (plugin or hand-registered). */
-export const ACTIVATING_TOOL = /^mcp__(?:plugin_fleet_(?:fleet|ci)|fleet|ci)__/;
+/** A tool call that switches a session's nudges on: any Fleet or ci MCP tool (Claude Code or Antigravity). */
+export const ACTIVATING_TOOL =
+  /^(?:mcp_+(?:plugin_)?fleet_+(?:fleet|ci)_+|mcp_+(?:fleet|ci)_+|(?:fleet|ci)_)/;
 /** How long a session stays known without a Fleet / ci call before its entry is dropped. */
 export const SESSION_TTL_S = 48 * 3600;
 /** After a Stop block, the next one waits at least this long (pools crossing 30 min one by one). */
@@ -112,8 +115,7 @@ export function activation(
   hookInput: unknown,
   now: number,
 ): Activation {
-  const input = isObj(hookInput) ? hookInput : {};
-  const sid = str(input.session_id);
+  const sid = sessionIdOf(hookInput);
   const before = isObj(memo.sessions) ? memo.sessions : {};
   const sessions: Record<string, number> = {};
   let pruned = false;
@@ -123,7 +125,7 @@ export function activation(
   }
   const known = sid !== "" && sid in sessions;
   const activates = sid !== "" && mode === "--post-tool" &&
-    ACTIVATING_TOOL.test(str(input.tool_name));
+    ACTIVATING_TOOL.test(toolNameOf(hookInput));
   if (activates) sessions[sid] = now;
   const changed = pruned || activates;
   return {
@@ -137,6 +139,33 @@ const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
+
+/** Session / conversation id from Claude Code (`session_id`) or Antigravity (`conversationId`). */
+export function sessionIdOf(hookInput: unknown): string {
+  if (!isObj(hookInput)) return "";
+  return str(hookInput.session_id) || str(hookInput.conversationId);
+}
+
+/** Tool name from Claude Code (`tool_name`) or Antigravity (`toolCall.name`). */
+export function toolNameOf(hookInput: unknown): string {
+  if (!isObj(hookInput)) return "";
+  return str(hookInput.tool_name) ||
+    (isObj(hookInput.toolCall) ? str(hookInput.toolCall.name) : "");
+}
+
+/** Tool arguments from Claude Code (`tool_input`) or Antigravity (`toolCall.args`). */
+export function toolInputOf(hookInput: unknown): Record<string, unknown> | null {
+  if (!isObj(hookInput)) return null;
+  if (isObj(hookInput.tool_input)) return hookInput.tool_input;
+  return isObj(hookInput.toolCall) && isObj(hookInput.toolCall.args)
+    ? hookInput.toolCall.args
+    : null;
+}
+
+/** Whether a Stop hook continuation is already active (Claude `stop_hook_active` or Antigravity `continuationActive`). */
+export function stopActiveOf(hookInput: unknown): boolean {
+  return isObj(hookInput) && Boolean(hookInput.stop_hook_active || hookInput.continuationActive);
+}
 
 /** An ISO time as epoch seconds, or `null`. */
 function isoS(v: unknown): number | null {
@@ -307,12 +336,12 @@ export function decide(
     if (long.length) text += ` IDLE NOW: ${formatIdle(long)} — queue work for them.`;
     return { output: context(contextEvent, text), memo: null };
   }
-  if (mode === "--post-tool") {
+  if (mode === "--post-tool" || mode === "--pre-invocation") {
     const long = idle.filter((p) => p.idleS >= IDLE_NOTE_S);
     if (!long.length || now - num(memo.noted_at) < NOTE_EVERY_S) return NOTHING;
     return {
       output: context(
-        "PostToolUse",
+        mode === "--pre-invocation" ? "PreInvocation" : "PostToolUse",
         `[fleet] Idle self-hosted pools: ${formatIdle(long)}. Queue work for them (a gate, a ` +
           "pre-build, a pending re-run) or say why they stay idle.",
       ),
@@ -320,7 +349,7 @@ export function decide(
     };
   }
   if (mode === "--stop") {
-    if (isObj(hookInput) && hookInput.stop_hook_active) return NOTHING;
+    if (stopActiveOf(hookInput)) return NOTHING;
     const long = idle.filter((p) => p.idleS >= IDLE_STOP_S);
     if (!long.length) return NOTHING;
     const episode = episodeKey(long);
@@ -364,7 +393,8 @@ export const WATCH_MAX_OWNERS = 16;
 export const WATCH_MAX_DELIVERED = 256;
 
 /** The tool calls whose `owner` a session's watch outcomes are addressed to. */
-export const OWNER_TOOL = /^mcp__(?:plugin_fleet_ci|ci)__ci_(?:watch|dispatch|rerun)$/;
+export const OWNER_TOOL =
+  /^(?:(?:mcp_+)?(?:plugin_)?fleet_+)?(?:(?:mcp_+)?ci_+)?ci_(?:watch|dispatch|rerun)$/;
 /** An owner as the ci server accepts it (lib/ci-ledger.ts OWNER_RE). */
 export const OWNER_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,63}$/;
 /** A session id the memo's file name may carry. */
@@ -422,9 +452,9 @@ export function hasOwners(memo: WatchMemo): boolean {
  * (`tool_input.owner`) recorded, or `null` when the call names none or it is already known.
  */
 export function recordOwner(memo: WatchMemo, hookInput: unknown, now: number): WatchMemo | null {
-  const input = isObj(hookInput) ? hookInput : {};
-  if (!OWNER_TOOL.test(str(input.tool_name))) return null;
-  const owner = str(isObj(input.tool_input) ? input.tool_input.owner : undefined).trim();
+  if (!OWNER_TOOL.test(toolNameOf(hookInput))) return null;
+  const args = toolInputOf(hookInput);
+  const owner = str(args ? args.owner : undefined).trim();
   if (!OWNER_RE.test(owner)) return null;
   const owners = memo.owners ?? {};
   if (owner in owners || Object.keys(owners).length >= WATCH_MAX_OWNERS) return null;
@@ -498,7 +528,7 @@ export function decideWatch(
   hookInput: unknown,
 ): WatchDecision {
   const none: WatchDecision = { lines: [], memo: null };
-  if (mode === "--stop" && isObj(hookInput) && hookInput.stop_hook_active) return none;
+  if (mode === "--stop" && stopActiveOf(hookInput)) return none;
   const owners = memo.owners ?? {};
   const done = new Set(memo.delivered ?? []);
   const floor = (now - WATCH_FLOOR_S) * 1000;
@@ -538,4 +568,64 @@ export function withWatch(
   const event = str(spec?.hookEventName) || (mode === "--context" ? "SessionStart" : "PostToolUse");
   const prior = str(spec?.additionalContext);
   return context(event, prior ? `${prior}\n${text}` : text);
+}
+
+/**
+ * Translate a hook decision into Antigravity's strict camelCase protojson contract:
+ * - SessionStart / PreInvocation: `{ injectSteps: [{ systemMessage: { systemMessage } }] }` or `{}`
+ * - PostToolUse: `{}` (Antigravity PostToolUse only updates state; context is injected in PreInvocation)
+ * - Stop: `{ decision: "continue", reason }` or `{}`
+ */
+export function formatAgyOutput(
+  mode: string,
+  out: Record<string, unknown> | null,
+): Record<string, unknown> {
+  if (!out || mode === "--post-tool") return {};
+  if (mode === "--stop") {
+    if (out.decision === "block") {
+      return { decision: "continue", reason: str(out.reason) };
+    }
+    return {};
+  }
+  const spec = isObj(out.hookSpecificOutput) ? out.hookSpecificOutput : null;
+  const text = str(spec?.additionalContext);
+  if (!text) return {};
+  return {
+    injectSteps: [{ systemMessage: { systemMessage: text } }],
+  };
+}
+
+/** Mark an Antigravity session as needing its initial fleet summary on the next PreInvocation. */
+export function markPendingContext(memo: NudgeMemo, sid: string, now: number): NudgeMemo {
+  const before = isObj(memo.pending_context) ? memo.pending_context : {};
+  const next: Record<string, number> = {};
+  for (const [k, t] of Object.entries(before)) {
+    if (typeof t === "number" && now - t < SESSION_TTL_S) next[k] = t;
+  }
+  next[sid] = now;
+  return { ...memo, pending_context: next };
+}
+
+/** Consume a pending initial summary for `sid` (returns whether one was pending + updated memo). */
+export function takePendingContext(
+  memo: NudgeMemo,
+  sid: string,
+  now: number,
+): { pending: boolean; memo: NudgeMemo | null } {
+  const before = isObj(memo.pending_context) ? memo.pending_context : null;
+  if (!before || !sid) return { pending: false, memo: null };
+  const pending = sid in before;
+  const next: Record<string, number> = {};
+  let changed = pending;
+  for (const [k, t] of Object.entries(before)) {
+    if (k === sid) continue;
+    if (typeof t === "number" && now - t < SESSION_TTL_S) next[k] = t;
+    else changed = true;
+  }
+  if (!changed) return { pending: false, memo: null };
+  if (Object.keys(next).length === 0) {
+    const { pending_context: _, ...rest } = memo;
+    return { pending, memo: rest };
+  }
+  return { pending, memo: { ...memo, pending_context: next } };
 }

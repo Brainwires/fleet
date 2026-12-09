@@ -34,15 +34,19 @@ import {
   currentPools,
   decide,
   decideWatch,
+  formatAgyOutput,
   hasOwners,
   isPaused,
   machinesOf,
+  markPendingContext,
   type NudgeMemo,
   parseDuration,
   parseWatchMemo,
   parseWatchText,
   recordOwner,
   SESSION_TTL_S,
+  sessionIdOf,
+  takePendingContext,
   WATCH_TAIL_BYTES,
   type WatchMemo,
   watchMemoName,
@@ -158,10 +162,12 @@ function idleNudge(
   dataDir: string,
   home: string | null,
   cfg: PluginConfig,
+  pendingSummary = false,
 ): Record<string, unknown> | null {
   const n = cfg.nudge;
   if (
-    !n.enabled || (mode === "--context" && !n.context) || (mode === "--post-tool" && !n.postTool) ||
+    !n.enabled || (mode === "--context" && !n.context) ||
+    ((mode === "--post-tool" || mode === "--pre-invocation") && !n.postTool) ||
     (mode === "--stop" && !n.stop)
   ) {
     return null;
@@ -185,18 +191,37 @@ function idleNudge(
   if (isPaused(memo, now)) return null;
   // Silent until this session has used a Fleet / ci tool (activation in nudge.ts).
   const gate = activation(mode, memo, input, now);
-  const current = gate.memo ?? memo;
+  let current = gate.memo ?? memo;
+  let extraChanged = false;
+  let deliverSummary = gate.activated;
+  if (pendingSummary) {
+    const taken = takePendingContext(current, sessionIdOf(input), now);
+    if (taken.memo) {
+      current = taken.memo;
+      extraChanged = true;
+    }
+    if (taken.pending) deliverSummary = true;
+  }
   if (!gate.active) {
-    if (gate.memo && memoPath) saveMemo(memoPath, gate.memo);
+    if ((gate.memo || extraChanged) && memoPath) saveMemo(memoPath, current);
     return null;
   }
   const machineOf = machinesOf(readJson(`${dataDir}${SEP}${MACHINES_FILE}`));
   // The session's first Fleet / ci call gets the fleet summary once (what SessionStart gives a
   // resumed session); every later call the ordinary note.
-  const d = gate.activated
-    ? decide("--context", rows, now, current, input, new Set(ignore), machineOf, "PostToolUse")
+  const d = deliverSummary
+    ? decide(
+      "--context",
+      rows,
+      now,
+      current,
+      input,
+      new Set(ignore),
+      machineOf,
+      mode === "--pre-invocation" ? "PreInvocation" : "PostToolUse",
+    )
     : decide(mode, rows, now, current, input, new Set(ignore), machineOf);
-  const toSave = d.memo ?? gate.memo;
+  const toSave = d.memo ?? (gate.memo || extraChanged ? current : null);
   if (toSave && memoPath) saveMemo(memoPath, toSave);
   return d.output;
 }
@@ -205,11 +230,33 @@ function idleNudge(
 function watchMemoPath(input: unknown): string | null {
   const memoPath = flag("--memo");
   const dir = memoPath ? dirOf(memoPath) : null;
-  const sid = typeof input === "object" && input !== null && !Array.isArray(input)
-    ? (input as Record<string, unknown>).session_id
-    : undefined;
-  const name = typeof sid === "string" ? watchMemoName(sid) : null;
+  const sid = sessionIdOf(input);
+  const name = sid ? watchMemoName(sid) : null;
   return dir && name ? `${dir}${SEP}${name}` : null;
+}
+
+/** Record an Antigravity PostToolUse owner + session activation in memos without emitting context. */
+function recordAgyPostTool(input: unknown): void {
+  const now = Math.floor(Date.now() / 1000);
+  const wPath = watchMemoPath(input);
+  if (wPath) {
+    const raw = readJson(wPath);
+    const memo = parseWatchMemo(raw);
+    const next = recordOwner(memo, input, now);
+    if (next) {
+      if (raw === null) pruneWatchMemos(dirOf(wPath)!, now);
+      saveJson(wPath, next);
+    }
+  }
+  const memoPath = flag("--memo");
+  if (!memoPath) return;
+  const raw = readJson(memoPath);
+  const memo: NudgeMemo = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? raw : {};
+  const gate = activation("--post-tool", memo, input, now);
+  if (!gate.memo) return;
+  const sid = sessionIdOf(input);
+  const toSave = gate.activated && sid ? markPendingContext(gate.memo, sid, now) : gate.memo;
+  saveMemo(memoPath, toSave);
 }
 
 /** Drop other sessions' watch memos unused for SESSION_TTL_S (when a session's first is made). */
@@ -271,7 +318,12 @@ function watchLines(
 }
 
 async function main(): Promise<void> {
-  const mode = Deno.args[0] ?? "";
+  const agy = Deno.args.includes("--agy");
+  const mode =
+    Deno.args.find((a) =>
+      a === "--context" || a === "--post-tool" || a === "--pre-invocation" || a === "--watch" ||
+      a === "--stop" || a === "--pause" || a === "--resume"
+    ) ?? "";
   // `/fleet:pause [duration]` / `/fleet:resume`: write the pause into the memo and say so.
   if (mode === "--pause" || mode === "--resume") {
     const memoPath = flag("--memo");
@@ -292,9 +344,21 @@ async function main(): Promise<void> {
     console.log(`fleet nudges paused until ${new Date((now + secs) * 1000).toISOString()}`);
     return;
   }
+  const emit = (out: Record<string, unknown> | null) => {
+    if (agy) console.log(JSON.stringify(formatAgyOutput(mode, out)));
+    else if (out) console.log(JSON.stringify(out));
+  };
   const off = (env("FLEET_NUDGE") ?? "").trim().toLowerCase();
-  if (off === "0" || off === "off" || off === "false") return;
+  if (off === "0" || off === "off" || off === "false") {
+    emit(null);
+    return;
+  }
   const input = await readStdin();
+  if (agy && mode === "--post-tool") {
+    recordAgyPostTool(input);
+    emit(null);
+    return;
+  }
   // Fleet's data folder and the plugin's config, read once and only when needed.
   let loaded: { dataDir: string; home: string | null; cfg: PluginConfig } | null | undefined;
   const load = () => {
@@ -310,17 +374,20 @@ async function main(): Promise<void> {
     return l ? { dataDir: l.dataDir, nudge: l.cfg.nudge } : null;
   };
   if (mode === "--watch") {
-    const out = withWatch(mode, null, watchLines(mode, input, watchLoad));
-    if (out) console.log(JSON.stringify(out));
+    emit(withWatch(mode, null, watchLines(mode, input, watchLoad)));
     return;
   }
   const l = load();
-  if (!l) return;
-  const idle = idleNudge(mode, input, l.dataDir, l.home, l.cfg);
-  // The watch outcomes ride along at SessionStart and Stop (PostToolUse has its own entry).
-  const lines = mode === "--context" || mode === "--stop" ? watchLines(mode, input, watchLoad) : [];
-  const out = withWatch(mode, idle, lines);
-  if (out) console.log(JSON.stringify(out));
+  if (!l) {
+    emit(null);
+    return;
+  }
+  const idle = idleNudge(mode, input, l.dataDir, l.home, l.cfg, agy && mode === "--pre-invocation");
+  // Watch outcomes ride along at SessionStart, Stop, and Antigravity PreInvocation.
+  const lines = mode === "--context" || mode === "--stop" || mode === "--pre-invocation"
+    ? watchLines(mode === "--pre-invocation" ? "--watch" : mode, input, watchLoad)
+    : [];
+  emit(withWatch(mode, idle, lines));
 }
 
 if (import.meta.main) {
