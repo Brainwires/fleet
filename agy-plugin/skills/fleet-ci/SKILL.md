@@ -22,8 +22,8 @@ for every CI action; they are cheaper, faster and safer than `gh`.
   with `owner` set to your session or agent name, so Fleet attributes the run to you.
 - **Watch without blocking (top-level sessions):**
   `ci_watch({ run_ids, owner, until: "any_failure" })` right after a dispatch. The outcome is
-  recorded as a Fleet event (`fleet_events`), and this plugin's hooks inject it before your next model
-  invocation (via `PreInvocation`), or continue your turn once on `Stop`, as a
+  recorded as a Fleet event (`fleet_events`), and this plugin's hooks inject it before your next
+  model invocation (via `PreInvocation`), or continue your turn once on `Stop`, as a
   `[fleet] ci_watch <id> (owner <owner>): …` line. Use the same `owner` in every `ci` call.
 - **Subagents wait in-band:** a watch's outcome may never reach a subagent. Subagents use
   `fleet_wait({ run_ids, until: "any_failure", timeout_s })`, called again until it returns
