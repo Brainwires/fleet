@@ -22,7 +22,6 @@ use tracing::{error, info, warn};
 use crate::config::{CommandConfig, DeploymentConfig};
 
 /// Exit codes matching the disposable sandbox launcher protocol.
-const RC_BUSY: i32 = 5;
 const RC_NOT_CLEAN: i32 = 6;
 const RC_RUNNER_OUTDATED: i32 = 7;
 const RC_NO_FIREWALL: i32 = 11;
@@ -237,10 +236,7 @@ where
 
     let exit_code = status.code();
     let runner_outdated = exit_code == Some(RC_RUNNER_OUTDATED);
-    let rc_not_clean = matches!(
-        exit_code,
-        Some(RC_BUSY) | Some(RC_NOT_CLEAN) | Some(RC_NO_FIREWALL)
-    );
+    let rc_not_clean = matches!(exit_code, Some(RC_NOT_CLEAN) | Some(RC_NO_FIREWALL));
     let clean = !verdict_not_clean && !rc_not_clean;
 
     Ok(LauncherVerdict {
