@@ -690,7 +690,30 @@ pub fn spawn_claimed_job(state: AppState, claimed: ClaimedJob) {
                             .lock()
                             .await
                             .pause_pool(&claimed.pool.name, reason);
+                    } else if !verdict.reached_ready && !verdict.aborted {
+                        warn!(
+                            pool = %claimed.pool.name,
+                            slot = claimed.slot,
+                            job_id = claimed.job.job_id,
+                            exit = ?verdict.exit_code,
+                            "jit launcher failed preflight before READY"
+                        );
+                        if let Some(reason) = state
+                            .pools
+                            .lock()
+                            .await
+                            .record_preflight_failure(&claimed.pool.name, verdict.exit_code)
+                        {
+                            error!(pool = %claimed.pool.name, "{reason}");
+                        }
                     } else {
+                        if verdict.reached_ready {
+                            state
+                                .pools
+                                .lock()
+                                .await
+                                .record_preflight_ok(&claimed.pool.name);
+                        }
                         info!(
                             pool = %claimed.pool.name,
                             slot = claimed.slot,
