@@ -57,6 +57,7 @@ struct PoolRuntime {
     slots: Vec<SlotState>,
     pending: VecDeque<QueuedJob>,
     paused_reason: Option<String>,
+    consecutive_preflight_failures: u32,
 }
 
 /// Serializable snapshot returned by `GET /state` for Fleet's UI and MCP servers.
@@ -126,6 +127,7 @@ impl PoolManager {
                     slots: vec![SlotState::Idle; count],
                     pending: VecDeque::new(),
                     paused_reason: None,
+                    consecutive_preflight_failures: 0,
                 }
             })
             .collect();
@@ -184,7 +186,41 @@ impl PoolManager {
     pub fn resume_pool(&mut self, pool_name: &str, now_s: u64) -> Option<Vec<ClaimedJob>> {
         let p = self.pools.iter_mut().find(|p| p.config.name == pool_name)?;
         p.paused_reason = None;
+        p.consecutive_preflight_failures = 0;
         Some(self.drain_pending(now_s))
+    }
+
+    /// Reset consecutive preflight failure count after a launcher reaches READY.
+    pub fn record_preflight_ok(&mut self, pool_name: &str) {
+        if let Some(p) = self.pools.iter_mut().find(|p| p.config.name == pool_name) {
+            p.consecutive_preflight_failures = 0;
+        }
+    }
+
+    /// Record a launcher exiting before printing its READY marker (not aborted).
+    /// Transient slot-lock busy (`exit 5`) is ignored. After 3 consecutive failures,
+    /// pauses the pool fail-closed so Fleet immediately surfaces broken preflight
+    /// (e.g. missing sudoers, dead container runtime, missing image).
+    pub fn record_preflight_failure(
+        &mut self,
+        pool_name: &str,
+        exit_code: Option<i32>,
+    ) -> Option<String> {
+        const THRESHOLD: u32 = 3;
+        if exit_code == Some(5) {
+            return None;
+        }
+        let p = self.pools.iter_mut().find(|p| p.config.name == pool_name)?;
+        p.consecutive_preflight_failures = p.consecutive_preflight_failures.saturating_add(1);
+        if p.consecutive_preflight_failures >= THRESHOLD && p.paused_reason.is_none() {
+            let reason = format!(
+                "launcher failed preflight {} times in a row (last exit {:?}); paused fail-closed until resumed",
+                p.consecutive_preflight_failures, exit_code
+            );
+            p.paused_reason = Some(reason.clone());
+            return Some(reason);
+        }
+        None
     }
 
     pub fn budget(&self) -> HostBudgetSnapshot {
@@ -641,5 +677,28 @@ mod tests {
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].job.job_id, 2);
         assert!(mgr.is_job_active_for_jit(2));
+    }
+
+    #[test]
+    fn three_consecutive_preflight_failures_pause_pool_fail_closed() {
+        let mut mgr = PoolManager::new(
+            RunnerConfig::default(),
+            vec![pool("mac-x64", "acme-mac-x64", 2, 0, false)],
+        );
+        // Transient rc=5 (slot lock busy) does not count toward preflight pause.
+        assert!(mgr.record_preflight_failure("mac-x64", Some(5)).is_none());
+        assert!(mgr.record_preflight_failure("mac-x64", Some(1)).is_none());
+        assert!(mgr.record_preflight_failure("mac-x64", Some(1)).is_none());
+        // A successful READY resets the streak.
+        mgr.record_preflight_ok("mac-x64");
+        assert!(mgr.record_preflight_failure("mac-x64", Some(1)).is_none());
+        assert!(mgr.record_preflight_failure("mac-x64", Some(1)).is_none());
+        let reason = mgr.record_preflight_failure("mac-x64", Some(1));
+        assert!(reason.as_deref().unwrap().contains("3 times in a row"));
+        assert!(mgr.snapshot(100)[0].paused);
+        // Resuming clears both pause and streak.
+        mgr.resume_pool("mac-x64", 200).unwrap();
+        assert!(!mgr.snapshot(200)[0].paused);
+        assert!(mgr.record_preflight_failure("mac-x64", Some(1)).is_none());
     }
 }
