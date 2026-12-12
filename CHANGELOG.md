@@ -10,6 +10,13 @@ All notable changes to Fleet are documented here. The format is based on
 
 ### Added
 
+- **Native Antigravity (`agy`) plugin (`agy-plugin/`).** Adds an Antigravity plugin manifest,
+  `fleet-ci` skill, and protojson hook support alongside the Claude Code plugin.
+- **Unified per-host webhook runner daemon (`fleet-hookd`).** Receives GitHub `push`, `delete`,
+  `workflow_job`, and `workflow_run` webhooks per host and launches ephemeral JIT runners with
+  shared RAM/VM budgets, warm-slot same-run affinity, same-repo `workflow_run` verification,
+  fail-closed preflight pause after 3 consecutive failures, JIT job-ID swap recovery, and
+  rootless Podman/Docker job sandboxing (`docker-job.sh` with `--sudo`, `--seccomp`, `--env`).
 - **GitHub-hosted macOS saturation is logged.** A job for GitHub-hosted macOS that waits past 10 min
   with no runner, or that GitHub cancels with "not acquired by Runner of type hosted", gets one
   `queued-long` warning (`HOSTED-MACOS SATURATED: …`) in the event log and to agents. Fleet now
@@ -18,6 +25,12 @@ All notable changes to Fleet are documented here. The format is based on
   `pools.pickPolicyVariable` setting naming the runner picker's policy variable, a re-run that
   re-runs the picker answers `hosted_saturation`: the GitHub-hosted families the picker will keep
   the run off (the family's saturation hasn't expired, or the policy lists this run), or "none".
+
+### Fixed
+
+- **Embedded browser Back button returns to the dashboard on the first click.** `PanelHistory` now
+  ignores settling redirects and edge-only URL events so visiting a second GitHub URL no longer
+  requires pressing Back twice.
 
 ## [0.2.3] - 2026-12-07
 
