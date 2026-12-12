@@ -17,8 +17,8 @@ All notable changes to Fleet are documented here. The format is based on
 - **Unified per-host webhook runner daemon (`fleet-hookd`).** Receives GitHub `push`, `delete`,
   `workflow_job`, and `workflow_run` webhooks per host and launches ephemeral JIT runners with
   shared RAM/VM budgets, warm-slot same-run affinity, same-repo `workflow_run` verification,
-  fail-closed preflight pause after 3 consecutive failures, JIT job-ID swap recovery, and
-  rootless Podman/Docker job sandboxing (`docker-job.sh` with `--sudo`, `--seccomp`, `--env`).
+  fail-closed preflight pause after 3 consecutive failures, JIT job-ID swap recovery, and rootless
+  Podman/Docker job sandboxing (`docker-job.sh` with `--sudo`, `--seccomp`, `--env`).
 - **GitHub-hosted macOS saturation is logged.** A job for GitHub-hosted macOS that waits past 10 min
   with no runner, or that GitHub cancels with "not acquired by Runner of type hosted", gets one
   `queued-long` warning (`HOSTED-MACOS SATURATED: …`) in the event log and to agents. Fleet now
