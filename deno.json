@@ -1,5 +1,5 @@
 {
-  "version": "0.2.3",
+  "version": "0.2.4",
   "tasks": {
     "dev": "deno run -A jsr:@denext/denext@4.25.1/cli dev .",
     "export": "deno run -A jsr:@denext/denext@4.25.1/cli export .",

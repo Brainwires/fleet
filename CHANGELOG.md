@@ -8,6 +8,8 @@ All notable changes to Fleet are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-11
+
 ### Added
 
 - **Native Antigravity (`agy`) plugin (`agy-plugin/`).** Adds an Antigravity plugin manifest,
