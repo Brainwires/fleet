@@ -40,11 +40,9 @@ pub struct ClaimedJob {
 enum SlotState {
     Idle,
     Running {
-        job_id: u64,
-        run_id: u64,
-        repo: String,
-        job_name: String,
+        job: QueuedJob,
         started_at_s: u64,
+        runner_name: Option<String>,
     },
     Warm {
         run_id: u64,
@@ -114,6 +112,10 @@ pub struct PoolManager {
     /// Running jobs whose GitHub `workflow_job` already completed/cancelled while the
     /// sandbox is still booting or tearing down. The slot stays busy until the launcher exits.
     cancelled_jobs: HashSet<u64>,
+    /// Mapping of minted JIT `runner_name` -> `(pool_idx, slot_idx)` so `workflow_job`
+    /// `in_progress` webhooks can detect when GitHub assigned a different queued job to a
+    /// JIT runner than the one this host popped from its internal queue.
+    runner_index: HashMap<String, (usize, usize)>,
 }
 
 impl PoolManager {
@@ -137,6 +139,7 @@ impl PoolManager {
             known_jobs: HashSet::new(),
             running_index: HashMap::new(),
             cancelled_jobs: HashSet::new(),
+            runner_index: HashMap::new(),
         }
     }
 
@@ -152,6 +155,118 @@ impl PoolManager {
     /// Used at the READY gate to avoid minting a JIT runner for an already-cancelled job.
     pub fn is_job_active_for_jit(&self, job_id: u64) -> bool {
         self.running_index.contains_key(&job_id) && !self.cancelled_jobs.contains(&job_id)
+    }
+
+    /// Bind the minted ephemeral JIT `runner_name` to the slot running `job_id`.
+    pub fn bind_runner_name(&mut self, job_id: u64, runner_name: String) {
+        if let Some(&(pool_idx, slot_idx)) = self.running_index.get(&job_id) {
+            if let Some(SlotState::Running {
+                runner_name: slot_rn,
+                ..
+            }) = self
+                .pools
+                .get_mut(pool_idx)
+                .and_then(|p| p.slots.get_mut(slot_idx))
+            {
+                if let Some(prev) = slot_rn.replace(runner_name.clone()) {
+                    self.runner_index.remove(&prev);
+                }
+                self.runner_index.insert(runner_name, (pool_idx, slot_idx));
+            }
+        }
+    }
+
+    /// Record a `workflow_job` `in_progress` webhook from GitHub.
+    ///
+    /// - If `runner_name` matches a JIT runner minted by one of our slots, and GitHub
+    ///   actually assigned a *different* job (`actual_job.job_id`) to that runner than the
+    ///   one we popped locally: swap the slot's tracked job to `actual_job`, push the
+    ///   displaced job back to the front of its pool's pending queue (unless already
+    ///   completed/cancelled), and immediately drain eligible pending jobs.
+    /// - If `runner_name` does not belong to this host (e.g. another host or GitHub-hosted
+    ///   runner picked up a job sitting in our pending queue), drop it from pending so we
+    ///   don't waste a boot cycle.
+    pub fn on_webhook_job_in_progress(
+        &mut self,
+        actual_job: QueuedJob,
+        runner_name: Option<&str>,
+        now_s: u64,
+    ) -> (Option<u64>, Vec<ClaimedJob>) {
+        let actual_id = actual_job.job_id;
+        if let Some((pool_idx, slot_idx)) =
+            runner_name.and_then(|rn| self.runner_index.get(rn).copied())
+        {
+            let current_id = match self
+                .pools
+                .get(pool_idx)
+                .and_then(|p| p.slots.get(slot_idx))
+            {
+                Some(SlotState::Running { job, .. }) => job.job_id,
+                _ => return (None, Vec::new()),
+            };
+            if current_id == actual_id {
+                return (None, Vec::new());
+            }
+
+            // Mutual swap: another slot on this same host provisionally held `actual_id`.
+            if let Some(&(other_pool, other_slot)) = self.running_index.get(&actual_id) {
+                if (other_pool, other_slot) != (pool_idx, slot_idx) {
+                    let other_job = match &self.pools[other_pool].slots[other_slot] {
+                        SlotState::Running { job, .. } => job.clone(),
+                        _ => return (None, Vec::new()),
+                    };
+                    let displaced = match &mut self.pools[pool_idx].slots[slot_idx] {
+                        SlotState::Running { job, .. } => std::mem::replace(job, other_job),
+                        _ => return (None, Vec::new()),
+                    };
+                    if let SlotState::Running { job, .. } =
+                        &mut self.pools[other_pool].slots[other_slot]
+                    {
+                        *job = displaced;
+                    }
+                    self.running_index.insert(actual_id, (pool_idx, slot_idx));
+                    self.running_index
+                        .insert(current_id, (other_pool, other_slot));
+                    return (Some(current_id), Vec::new());
+                }
+            }
+
+            // Single swap: take `actual_job` from any pending queue if present, put it in
+            // this slot, and re-enqueue the displaced job at the front of its pool.
+            let mut resolved_actual = actual_job;
+            for p in &mut self.pools {
+                if let Some(pos) = p.pending.iter().position(|q| q.job_id == actual_id) {
+                    if let Some(q) = p.pending.remove(pos) {
+                        resolved_actual = q;
+                    }
+                    break;
+                }
+            }
+
+            let displaced = match &mut self.pools[pool_idx].slots[slot_idx] {
+                SlotState::Running { job, .. } => std::mem::replace(job, resolved_actual),
+                _ => return (None, Vec::new()),
+            };
+            self.running_index.remove(&current_id);
+            self.running_index.insert(actual_id, (pool_idx, slot_idx));
+            self.known_jobs.insert(actual_id);
+
+            if self.cancelled_jobs.remove(&current_id) {
+                self.known_jobs.remove(&current_id);
+            } else {
+                self.pools[pool_idx].pending.push_front(displaced);
+            }
+            let drained = self.drain_pending(now_s);
+            return (Some(current_id), drained);
+        }
+
+        // Not one of our runners: if the job is sitting in our pending queue, drop it.
+        if !self.running_index.contains_key(&actual_id) && self.known_jobs.remove(&actual_id) {
+            for p in &mut self.pools {
+                p.pending.retain(|q| q.job_id != actual_id);
+            }
+        }
+        (None, Vec::new())
     }
 
     /// Record a `workflow_job` `completed` webhook from GitHub.
@@ -322,22 +437,7 @@ impl PoolManager {
         self.cancelled_jobs.remove(&job_id);
 
         if let Some((pool_idx, slot_idx)) = self.running_index.remove(&job_id) {
-            let hold = self.runner.warm_hold_seconds;
-            if let Some(pool) = self.pools.get_mut(pool_idx) {
-                if let Some(slot) = pool.slots.get_mut(slot_idx) {
-                    let run_id = match *slot {
-                        SlotState::Running { run_id, .. } => Some(run_id),
-                        _ => None,
-                    };
-                    *slot = match (run_id, hold > 0) {
-                        (Some(rid), true) => SlotState::Warm {
-                            run_id: rid,
-                            expires_at_s: now_s.saturating_add(hold),
-                        },
-                        _ => SlotState::Idle,
-                    };
-                }
-            }
+            self.release_running_slot(pool_idx, slot_idx, now_s);
         } else {
             // If it was still pending when completed/cancelled on GitHub, drop it.
             for p in &mut self.pools {
@@ -346,6 +446,57 @@ impl PoolManager {
         }
 
         self.drain_pending(now_s)
+    }
+
+    /// Release a slot by `(pool_name, 1-based slot)` when its launcher exits.
+    /// Safe across JIT job-ID swaps because it releases whatever `job_id` is currently
+    /// bound to that slot rather than the originally claimed job (which may have been
+    /// re-enqueued or moved to another slot).
+    pub fn on_slot_finished(
+        &mut self,
+        pool_name: &str,
+        slot: usize,
+        fallback_job_id: u64,
+        now_s: u64,
+    ) -> Vec<ClaimedJob> {
+        self.expire_warm_slots(now_s);
+        let slot_idx = slot.saturating_sub(1);
+        if let Some(pool_idx) = self.pools.iter().position(|p| p.config.name == pool_name) {
+            if let Some(SlotState::Running { job, .. }) = self.pools[pool_idx].slots.get(slot_idx)
+            {
+                let active_job_id = job.job_id;
+                self.known_jobs.remove(&active_job_id);
+                self.cancelled_jobs.remove(&active_job_id);
+                self.running_index.remove(&active_job_id);
+                self.release_running_slot(pool_idx, slot_idx, now_s);
+                return self.drain_pending(now_s);
+            }
+        }
+        self.on_job_finished(fallback_job_id, now_s)
+    }
+
+    fn release_running_slot(&mut self, pool_idx: usize, slot_idx: usize, now_s: u64) {
+        let hold = self.runner.warm_hold_seconds;
+        if let Some(pool) = self.pools.get_mut(pool_idx) {
+            if let Some(slot) = pool.slots.get_mut(slot_idx) {
+                let (run_id, rn) = match slot {
+                    SlotState::Running {
+                        job, runner_name, ..
+                    } => (Some(job.run_id), runner_name.take()),
+                    _ => (None, None),
+                };
+                if let Some(rn) = rn {
+                    self.runner_index.remove(&rn);
+                }
+                *slot = match (run_id, hold > 0) {
+                    (Some(rid), true) => SlotState::Warm {
+                        run_id: rid,
+                        expires_at_s: now_s.saturating_add(hold),
+                    },
+                    _ => SlotState::Idle,
+                };
+            }
+        }
     }
 
     /// Clear any warm-slot reservations for a workflow run that has finished,
@@ -420,11 +571,9 @@ impl PoolManager {
         };
 
         slots[slot_idx] = SlotState::Running {
-            job_id: job.job_id,
-            run_id: job.run_id,
-            repo: job.repo_full_name.clone(),
-            job_name: job.job_name.clone(),
+            job: job.clone(),
             started_at_s: now_s,
+            runner_name: None,
         };
         self.running_index.insert(job.job_id, (pool_idx, slot_idx));
 
@@ -447,19 +596,15 @@ impl PoolManager {
                 for (i, s) in p.slots.iter().enumerate() {
                     match s {
                         SlotState::Running {
-                            job_id,
-                            run_id,
-                            repo,
-                            job_name,
-                            started_at_s,
+                            job, started_at_s, ..
                         } => {
                             busy += 1;
                             active_jobs.push(ActiveSlotSnapshot {
                                 slot: i + 1,
-                                job_id: *job_id,
-                                run_id: *run_id,
-                                repo: repo.clone(),
-                                job_name: job_name.clone(),
+                                job_id: job.job_id,
+                                run_id: job.run_id,
+                                repo: job.repo_full_name.clone(),
+                                job_name: job.job_name.clone(),
                                 started_at_s: *started_at_s,
                             });
                         }
@@ -700,5 +845,106 @@ mod tests {
         mgr.resume_pool("mac-x64", 200).unwrap();
         assert!(!mgr.snapshot(200)[0].paused);
         assert!(mgr.record_preflight_failure("mac-x64", Some(1)).is_none());
+    }
+
+    #[test]
+    fn jit_job_id_swap_re_enqueues_displaced_job_and_drains_on_exit() {
+        let mut mgr = PoolManager::new(
+            RunnerConfig {
+                warm_hold_seconds: 0,
+                ..RunnerConfig::default()
+            },
+            vec![pool("win", "acme-win", 1, 0, false)],
+        );
+        // Job 100 claims slot 1; job 200 queues behind it.
+        assert!(matches!(
+            mgr.on_job_queued(job(100, 10, "acme-win"), 100),
+            EnqueueOutcome::Claimed(c) if c.slot == 1
+        ));
+        assert!(matches!(
+            mgr.on_job_queued(job(200, 20, "acme-win"), 101),
+            EnqueueOutcome::Queued { depth: 1, .. }
+        ));
+        mgr.bind_runner_name(100, "acme-win-1-1000".to_string());
+
+        // GitHub hands job 200 (not 100!) to our JIT runner.
+        let (displaced, drained) =
+            mgr.on_webhook_job_in_progress(job(200, 20, "acme-win"), Some("acme-win-1-1000"), 102);
+        assert_eq!(displaced, Some(100));
+        assert!(drained.is_empty()); // slot 1 still busy
+        let snap = mgr.snapshot(102);
+        assert_eq!(snap[0].active_jobs[0].job_id, 200);
+        assert_eq!(snap[0].queued, 1);
+
+        // When the runner finishes job 200 and exits, slot 1 releases 200 and IMMEDIATELY
+        // launches the displaced job 100 (no 5-minute reconcile wait!).
+        let next = mgr.on_slot_finished("win", 1, 100, 200);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].job.job_id, 100);
+        assert_eq!(mgr.snapshot(200)[0].active_jobs[0].job_id, 100);
+        assert_eq!(mgr.snapshot(200)[0].queued, 0);
+    }
+
+    #[test]
+    fn jit_job_id_mutual_swap_between_two_slots() {
+        let mut mgr = PoolManager::new(
+            RunnerConfig {
+                warm_hold_seconds: 0,
+                ..RunnerConfig::default()
+            },
+            vec![pool("linux", "acme-linux", 2, 0, false)],
+        );
+        assert!(matches!(
+            mgr.on_job_queued(job(100, 10, "acme-linux"), 100),
+            EnqueueOutcome::Claimed(c) if c.slot == 1
+        ));
+        assert!(matches!(
+            mgr.on_job_queued(job(200, 20, "acme-linux"), 101),
+            EnqueueOutcome::Claimed(c) if c.slot == 2
+        ));
+        mgr.bind_runner_name(100, "acme-linux-1-1000".to_string());
+        mgr.bind_runner_name(200, "acme-linux-2-1000".to_string());
+
+        // Runner 1 gets 200; runner 2 gets 100.
+        let (displaced, _) = mgr.on_webhook_job_in_progress(
+            job(200, 20, "acme-linux"),
+            Some("acme-linux-1-1000"),
+            102,
+        );
+        assert_eq!(displaced, Some(100));
+        let (displaced2, _) = mgr.on_webhook_job_in_progress(
+            job(100, 10, "acme-linux"),
+            Some("acme-linux-2-1000"),
+            103,
+        );
+        assert_eq!(displaced2, None); // already swapped cleanly!
+        let snap = mgr.snapshot(103);
+        assert_eq!(snap[0].active_jobs[0].job_id, 200);
+        assert_eq!(snap[0].active_jobs[1].job_id, 100);
+        assert_eq!(snap[0].queued, 0);
+    }
+
+    #[test]
+    fn external_runner_in_progress_drops_pending_job() {
+        let mut mgr = PoolManager::new(
+            RunnerConfig::default(),
+            vec![pool("win", "acme-win", 1, 0, false)],
+        );
+        assert!(matches!(
+            mgr.on_job_queued(job(100, 10, "acme-win"), 100),
+            EnqueueOutcome::Claimed(_)
+        ));
+        assert!(matches!(
+            mgr.on_job_queued(job(200, 20, "acme-win"), 101),
+            EnqueueOutcome::Queued { depth: 1, .. }
+        ));
+        // Another host picked up job 200.
+        let (displaced, _) = mgr.on_webhook_job_in_progress(
+            job(200, 20, "acme-win"),
+            Some("other-host-win-1"),
+            102,
+        );
+        assert_eq!(displaced, None);
+        assert_eq!(mgr.snapshot(102)[0].queued, 0);
     }
 }

@@ -108,6 +108,8 @@ struct WorkflowJobPayload {
     head_sha: Option<String>,
     #[serde(default)]
     labels: Vec<String>,
+    #[serde(default)]
+    runner_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -402,6 +404,41 @@ async fn handle_workflow_job(state: &AppState, payload: WebhookPayload) -> Json<
                 EnqueueOutcome::Ignored(reason) => msg(format!("ignored: {reason}"), None),
             }
         }
+        "in_progress" => {
+            let (repo_name, repo_full_name) = match payload.repository {
+                Some(r) => (r.name, r.full_name),
+                None => (String::new(), String::new()),
+            };
+            let actual_job = QueuedJob {
+                job_id: job.id,
+                run_id: job.run_id,
+                repo_name,
+                repo_full_name,
+                head_branch: job.head_branch,
+                head_sha: job.head_sha,
+                job_name: job.name,
+                labels: job.labels,
+                queued_at_s: now,
+                run_verified: true,
+            };
+            let (displaced, drained) = state.pools.lock().await.on_webhook_job_in_progress(
+                actual_job,
+                job.runner_name.as_deref(),
+                now,
+            );
+            if let Some(old_id) = displaced {
+                info!(
+                    actual_job_id = job.id,
+                    displaced_job_id = old_id,
+                    runner = ?job.runner_name,
+                    "detected JIT job-ID swap; re-enqueued displaced job"
+                );
+            }
+            for next in drained {
+                spawn_claimed_job(state.clone(), next);
+            }
+            msg(format!("in_progress job {}", job.id), None)
+        }
         "completed" => {
             state.pools.lock().await.on_webhook_job_completed(job.id);
             msg(format!("completed job {}", job.id), None)
@@ -661,6 +698,11 @@ pub fn spawn_claimed_job(state: AppState, claimed: ClaimedJob) {
                         runner_id = reg.runner_id,
                         "minted ephemeral JIT runner"
                     );
+                    state_for_cb
+                        .pools
+                        .lock()
+                        .await
+                        .bind_runner_name(job_id_for_cb, reg.runner_name.clone());
                     *minted_id_for_cb.lock().await = Some(reg.runner_id);
                     Ok(Some(reg.encoded_jit_config))
                 },
@@ -758,11 +800,12 @@ pub fn spawn_claimed_job(state: AppState, claimed: ClaimedJob) {
 
         // Ensure slot is released even if the `workflow_job` completed webhook was missed.
         let now = now_epoch_s();
-        let drained = state
-            .pools
-            .lock()
-            .await
-            .on_job_finished(claimed.job.job_id, now);
+        let drained = state.pools.lock().await.on_slot_finished(
+            &claimed.pool.name,
+            claimed.slot,
+            claimed.job.job_id,
+            now,
+        );
         for next in drained {
             spawn_claimed_job(state.clone(), next);
         }
