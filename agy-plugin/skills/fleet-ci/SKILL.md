@@ -20,11 +20,33 @@ for every CI action; they are cheaper, faster and safer than `gh`.
   an hour per user).
 - **Dispatch, re-run and cancel only through the `ci` MCP** (`ci_dispatch`, `ci_rerun`, `ci_cancel`)
   with `owner` set to your session or agent name, so Fleet attributes the run to you.
-- **Watch without blocking (top-level sessions):**
-  `ci_watch({ run_ids, owner, until: "any_failure" })` right after a dispatch. The outcome is
-  recorded as a Fleet event (`fleet_events`), and this plugin's hooks inject it before your next
-  model invocation (via `PreInvocation`), or continue your turn once on `Stop`, as a
-  `[fleet] ci_watch <id> (owner <owner>): …` line. Use the same `owner` in every `ci` call.
+- **Watch without blocking or timers (Antigravity sessions):** **Never** set `schedule` timers or
+  sleep loops to check CI. `ci_watch` records outcomes for hooks (`PreInvocation` / `Stop`), which
+  do **not** wake an idle Antigravity turn on their own. Instead, launch Fleet's loopback event
+  stream in a background `run_command` with `--once` or `--until` — it exits `0` the instant a
+  matching event arrives (or `8` on `--timeout`), waking you immediately:
+  ```sh
+  # Watch specific runs until first failure or all complete (checks snapshot.json first — zero race):
+  deno run --no-config --no-prompt \
+    --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR --allow-read --allow-run=deno \
+    ~/.gemini/config/plugins/fleet/scripts/fleet-mcp-launch.ts stream \
+    --run-id <id1,id2> --until any_failure --timeout 30m
+
+  # Or wake on the next problem / completion for a repo (re-arm with --since-seq <seq> from output):
+  deno run --no-config --no-prompt \
+    --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR --allow-read --allow-run=deno \
+    ~/.gemini/config/plugins/fleet/scripts/fleet-mcp-launch.ts stream \
+    --kinds problems,run-completed --repo '<owner>/<repo>' --once --timeout 30m
+  ```
+  Always pass `--once`, `--count <N>`, or `--until <any_failure|completed>` in Antigravity — without
+  an exit flag, `stream` stays open forever and will never trigger a `run_command` completion
+  wakeup. Use `--kinds health --once` for a health-only wakeup. Also call
+  `ci_watch({ run_ids, owner, until: "any_failure" })` right after a dispatch so active turns get
+  hook notifications (`[fleet] ci_watch <id> (owner <owner>): …`) on `PreInvocation`/`Stop`.
+- **Repos Fleet does not watch (external repos):** Check `fleet_status` (`owners`). For pull
+  requests on `github.com` outside Fleet's watched owners, use GitHub CLI's native event listener in
+  a background `run_command` (never timers or `gh` polling):
+  `gh event listen --resource https://github.com/<owner>/<repo>/pull/<n> --event com.github.pull_request.check_suite.status.changed.v1 --timeout 30m`.
 - **Subagents wait in-band:** a watch's outcome may never reach a subagent. Subagents use
   `fleet_wait({ run_ids, until: "any_failure", timeout_s })`, called again until it returns
   `failure` or `completed`.
@@ -53,20 +75,6 @@ for every CI action; they are cheaper, faster and safer than `gh`.
   don't re-dispatch the same SHA without a reason.
 - **Release gates** need real, complete CI runs on the exact SHA. Nothing else vouches for a
   release.
-
-## Long-running watches in Antigravity
-
-Because Antigravity automatically wakes you when a background `run_command` finishes, you can watch
-Fleet's live problem stream in the background (zero polling; Fleet itself must be running):
-
-```sh
-deno run --no-config --no-prompt \
-  --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR --allow-read --allow-run=deno \
-  "${PLUGIN_ROOT}/scripts/fleet-mcp-launch.ts" stream \
-  --kinds problems --no-status --repo '<owner>/<your-repo>'   # or --owner <you>, --exclude-repo '<glob>'
-```
-
-Use `--kinds health` for a health-only stream.
 
 ## Runner hosts
 

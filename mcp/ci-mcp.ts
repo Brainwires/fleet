@@ -140,7 +140,10 @@ export const TOOLS = [
       "`completed`: all completed) the outcome is recorded as a Fleet event addressed to `owner` " +
       "(text `ci[<owner>] watch <id>: …`, kind `action`; fleet_events, the event stream). In " +
       "Claude Code with the Fleet plugin it is added to the session's context at its next tool " +
-      "call or when it stops; other MCP clients get notifications/message (logger `ci`). Watches " +
+      "call or when it stops; other MCP clients get notifications/message (logger `ci`). Note " +
+      "that in Antigravity, hooks do not wake an idle turn: also launch a background " +
+      "`fleet-mcp-launch.ts stream --run-id <id> --until any_failure` (exits 0 on trigger) " +
+      "instead of setting timers. Watches " +
       `live in this server process, at most ${MAX_WATCHES}, for expires_in_s (default 6 h, ≤ 24 h). ` +
       "Use ci_wait with the watch id for a bounded check. USE IT right after ci_dispatch / " +
       "ci_rerun (their answer's `next` says how). Never write a watch loop, a sleep loop or " +

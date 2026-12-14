@@ -7,13 +7,15 @@ import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import type { FleetEvent } from "../lib/events.ts";
 import { createStream } from "../lib/stream.ts";
 import { listenStream, writeStreamState } from "../lib/deno-stream.ts";
-import { STREAM_TOKEN_FILE } from "../lib/agent-files.ts";
+import { AGENT_SNAPSHOT_FILE, STREAM_TOKEN_FILE } from "../lib/agent-files.ts";
 import {
   type CliIo,
   cliPasses,
   parseCliArgs,
+  parseDurationMs,
   runStreamCli,
   streamUrl,
+  TIMEOUT_EXIT_CODE,
 } from "../mcp/fleet-stream.ts";
 import type { WireStatus } from "../lib/stream-format.ts";
 import { NOW } from "./helpers.ts";
@@ -347,4 +349,236 @@ Deno.test("cli: --repo / --exclude-repo repeat and take globs, --owner; the CLI 
   assert(cliPasses(o, STATUS), "a heartbeat always passes");
   const bad = parseCliArgs(["--data-dir", "/d", "--owner", "has space"], null);
   assert(typeof bad === "string" && bad.includes("--owner"));
+});
+
+Deno.test("args: --once, --count, --run-id, --until, --timeout validation", () => {
+  assertEquals(parseDurationMs("30s"), 30_000);
+  assertEquals(parseDurationMs("15m"), 900_000);
+  assertEquals(parseDurationMs("2h"), 7_200_000);
+  assertEquals(parseDurationMs("500ms"), 500);
+  assertEquals(parseDurationMs("45"), 45_000);
+  assertEquals(parseDurationMs("0s"), null);
+  assertEquals(parseDurationMs("-5m"), null);
+  assertEquals(parseDurationMs("abc"), null);
+
+  const once = parseCliArgs(["--data-dir", "/d", "--once", "--kinds", "problems"], null);
+  assert(typeof once !== "string");
+  assertEquals([once.count, once.status], [1, false]);
+
+  const until = parseCliArgs(
+    [
+      "--data-dir",
+      "/d",
+      "--run-id",
+      "10,20",
+      "--run-id",
+      "20",
+      "--until",
+      "any_failure",
+      "--timeout",
+      "10m",
+    ],
+    null,
+  );
+  assert(typeof until !== "string");
+  assertEquals(until.runIds, [10, 20]);
+  assertEquals(until.until, "any_failure");
+  assertEquals(until.timeoutMs, 600_000);
+  assertEquals(until.status, false);
+  const u = new URL(streamUrl(until, 8790, null));
+  assertEquals(u.searchParams.get("kinds"), "finished,run-completed,run-cancelled");
+
+  assertStringIncludes(
+    parseCliArgs(["--data-dir", "/d", "--until", "completed"], null) as string,
+    "--until requires at least one --run-id",
+  );
+  assertStringIncludes(
+    parseCliArgs(["--data-dir", "/d", "--run-id", "1", "--until", "bogus"], null) as string,
+    "--until must be",
+  );
+  assertStringIncludes(
+    parseCliArgs(["--data-dir", "/d", "--once", "--count", "2"], null) as string,
+    "--once cannot be combined",
+  );
+  assertStringIncludes(
+    parseCliArgs(["--data-dir", "/d", "--count", "0"], null) as string,
+    "--count must be",
+  );
+  assertStringIncludes(
+    parseCliArgs(["--data-dir", "/d", "--run-id", "abc"], null) as string,
+    "--run-id must be",
+  );
+  assertStringIncludes(
+    parseCliArgs(["--data-dir", "/d", "--timeout", "nope"], null) as string,
+    "--timeout must be",
+  );
+});
+
+Deno.test("cli: --once / --count exits 0 after N matching events, ignoring status heartbeats", async () => {
+  const s = createStream({
+    token: TOKEN,
+    replay: () => Promise.resolve([]),
+    lastSeq: () => 0,
+    status: () => STATUS,
+    heartbeatMs: 25,
+    maxClients: 4,
+  });
+  const l = listenStream(s, 0)!;
+  const dir = await dataDir();
+  await writeStreamState(dir, { port: l.port, pid: 1, started_at: "x" });
+  const t = io();
+  try {
+    const o = parseCliArgs(["--data-dir", dir, "--once", "--run-id", "42"], null);
+    assert(typeof o !== "string");
+    const run = runStreamCli(o, t.io);
+    await t.until(() => s.clientCount === 1, "connected");
+    // Unrelated run id + heartbeat must NOT trigger exit.
+    s.publish([ev(1, { run_id: 99 })]);
+    await new Promise((r) => setTimeout(r, 60));
+    assertEquals(t.out.length, 0);
+    // Matching run id triggers immediate exit 0.
+    s.publish([ev(2, { run_id: 42, sev: "bad", kind: "finished", text: "finished: failure" })]);
+    assertEquals(await run, 0);
+    assertEquals(t.out.length, 1);
+    assertEquals(t.out[0].split(" ")[0], "#2");
+  } finally {
+    await l.stop();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("cli: --until any_failure / completed exits on live events and snapshot pre-check", async () => {
+  const s = createStream({
+    token: TOKEN,
+    replay: () => Promise.resolve([]),
+    lastSeq: () => 0,
+    status: () => STATUS,
+    heartbeatMs: 60_000,
+    maxClients: 4,
+  });
+  const l = listenStream(s, 0)!;
+  const dir = await dataDir();
+  await writeStreamState(dir, { port: l.port, pid: 1, started_at: "x" });
+  try {
+    // 1. Live: --until any_failure ignores passing jobs and exits 0 on the first failed job.
+    {
+      const t = io();
+      const o = parseCliArgs(
+        ["--data-dir", dir, "--run-id", "100,200", "--until", "any_failure"],
+        null,
+      );
+      assert(typeof o !== "string");
+      const run = runStreamCli(o, t.io);
+      await t.until(() => t.err.some((e) => e.includes("connected")), "connected");
+      s.publish([ev(1, { run_id: 100, sev: "ok", kind: "finished", text: "finished: success" })]);
+      s.publish([
+        ev(2, { run_id: 100, sev: "ok", kind: "run-completed", text: "completed: success" }),
+      ]);
+      await new Promise((r) => setTimeout(r, 40));
+      assertEquals(t.out.length, 0, "run 200 still running and no failure yet");
+      s.publish([ev(3, { run_id: 200, sev: "bad", kind: "finished", text: "finished: failure" })]);
+      assertEquals(await run, 0);
+      assertEquals(t.out.length, 1);
+      assertEquals(t.out[0].split(" ")[0], "#3");
+    }
+
+    // 2. Live: --until completed waits until ALL watched runs finish.
+    {
+      const t = io();
+      const o = parseCliArgs(
+        ["--data-dir", dir, "--run-id", "300,301", "--until", "completed"],
+        null,
+      );
+      assert(typeof o !== "string");
+      const run = runStreamCli(o, t.io);
+      await t.until(() => t.err.some((e) => e.includes("connected")), "connected");
+      s.publish([ev(4, { run_id: 300, sev: "bad", kind: "finished", text: "finished: failure" })]);
+      s.publish([
+        ev(5, { run_id: 300, sev: "bad", kind: "run-completed", text: "completed: failure" }),
+      ]);
+      await new Promise((r) => setTimeout(r, 40));
+      assertEquals(t.out.length, 0, "run 301 still pending");
+      s.publish([
+        ev(6, { run_id: 301, sev: "ok", kind: "run-completed", text: "completed: success" }),
+      ]);
+      assertEquals(await run, 0);
+      assertEquals(t.out.length, 1);
+      assertEquals(t.out[0].split(" ")[0], "#6");
+    }
+
+    // 3. Snapshot pre-check: already-failed run exits 0 immediately without waiting on SSE.
+    await Deno.writeTextFile(
+      `${dir}/${AGENT_SNAPSHOT_FILE}`,
+      JSON.stringify({
+        v: 1,
+        written_at: new Date(NOW).toISOString(),
+        runs: [{
+          repo: "Brainwires/rtci",
+          run_id: 555,
+          workflow: "CI",
+          title: "test",
+          branch: "master",
+          sha: "abc1234",
+          event: "push",
+          status: "in_progress",
+          conclusion: null,
+          attempt: 1,
+          created_at: null,
+          started_at: null,
+          completed_at: null,
+          html_url: "https://github.com/Brainwires/rtci/actions/runs/555",
+        }],
+        jobs: [{
+          repo: "Brainwires/rtci",
+          run_id: 555,
+          job_id: 999,
+          name: "interop",
+          status: "completed",
+          conclusion: "failure",
+        }],
+      }),
+    );
+    {
+      const t = io();
+      const o = parseCliArgs(
+        ["--data-dir", dir, "--run-id", "555", "--until", "any_failure", "--json"],
+        null,
+      );
+      assert(typeof o !== "string");
+      assertEquals(await runStreamCli(o, t.io), 0);
+      assertEquals(t.out.length, 1);
+      const parsed = JSON.parse(t.out[0]);
+      assertEquals(parsed.triggered, "failure");
+      assertEquals(parsed.source, "snapshot");
+      assertEquals(parsed.runs[0].failed_jobs, ["interop"]);
+    }
+  } finally {
+    await l.stop();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("cli: --timeout exits with code 8 when no matching event arrives", async () => {
+  const s = createStream({
+    token: TOKEN,
+    replay: () => Promise.resolve([]),
+    lastSeq: () => 0,
+    status: () => STATUS,
+    heartbeatMs: 60_000,
+    maxClients: 4,
+  });
+  const l = listenStream(s, 0)!;
+  const dir = await dataDir();
+  await writeStreamState(dir, { port: l.port, pid: 1, started_at: "x" });
+  const t = io();
+  try {
+    const o = parseCliArgs(["--data-dir", dir, "--once", "--timeout", "80ms"], null);
+    assert(typeof o !== "string");
+    assertEquals(await runStreamCli(o, t.io), TIMEOUT_EXIT_CODE);
+    assertEquals(t.out.length, 0);
+    assert(t.err.some((e) => e.includes("timed out")));
+  } finally {
+    await l.stop();
+    await Deno.remove(dir, { recursive: true });
+  }
 });

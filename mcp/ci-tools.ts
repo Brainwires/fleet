@@ -1049,7 +1049,9 @@ const NO_RUN_ID = "dispatched, but GitHub didn't name the run within the bounded
 /** What to call next with a dispatched run: watch it without blocking. */
 function watchHint(runId: number, owner: string): string {
   return `ci_watch({ run_ids: [${runId}], owner: "${owner}" }) to be told at the first failure ` +
-    `without blocking (or fleet_wait({ run_ids: [${runId}], until: "any_failure" })); never poll gh`;
+    `without blocking (in Antigravity, also run \`fleet-mcp-launch.ts stream --run-id ${runId} ` +
+    `--until any_failure\` in the background to wake on exit, or fleet_wait({ run_ids: [${runId}], ` +
+    `until: "any_failure" })); never poll gh or use timers`;
 }
 
 /** A run's fields for its audit line. */
