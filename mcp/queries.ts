@@ -15,6 +15,7 @@ import { type FleetEvent, inProblems } from "../lib/events.ts";
 import { healthIsPaused, poolStatus } from "../lib/pool-status.ts";
 import { healthProblems } from "../lib/health-watch.ts";
 import { repoGlob, repoMatches } from "../lib/repo-glob.ts";
+import { PASSED_CONCLUSIONS, queueBlockersForRun, runEta } from "./ax-helpers.ts";
 
 export { repoGlob, repoMatches };
 
@@ -529,7 +530,17 @@ export function runsResult(
   const rows = all.slice(0, limit).map((r) => {
     const full = runWithCounts(r, jobs);
     const own = ownerOfRun(snap, ctx, r.run_id);
-    if (verbose) return own && !full.owner ? { ...full, owner: own } : full;
+    const active = r.status !== "completed";
+    const eta = active ? runEta(jobs.filter((j) => j.run_id === r.run_id), ghNow) : null;
+    const blockers = active && full.jobs.queued > 0
+      ? queueBlockersForRun(snap, r.run_id, ghNow)
+      : [];
+    const axExtra = {
+      ...(eta && eta.eta_s !== null ? { eta_s: eta.eta_s } : {}),
+      ...(eta && eta.longest_job ? { longest_job: eta.longest_job } : {}),
+      ...(blockers.length > 0 ? { blocked_by: blockers } : {}),
+    };
+    if (verbose) return { ...(own && !full.owner ? { ...full, owner: own } : full), ...axExtra };
     return {
       repo: r.repo,
       run_id: r.run_id,
@@ -543,6 +554,7 @@ export function runsResult(
       ...(own ? { owner: own } : {}),
       ...(r.untrusted ? { untrusted: true } : {}),
       jobs: full.jobs,
+      ...axExtra,
     };
   });
   return {
@@ -686,6 +698,9 @@ export function jobsResult(
   const owner = optOwner(args);
   const since = sinceArg(args, now);
   const verbose = args.verbose === true;
+  const includePassedArg = typeof args.include_passed === "boolean"
+    ? args.include_passed
+    : undefined;
   const limit = optInt(args, "limit", 1, 500) ?? JOBS_DEFAULT_LIMIT;
   const fresh = freshness(snap, now);
   const ghNow = githubNow(snap, now);
@@ -702,17 +717,41 @@ export function jobsResult(
     (!owner || (j.owner ?? ownerOfRun(snap, ctx, j.run_id)) === owner) &&
     (since === undefined || latest(j.created_at, j.started_at, j.completed_at) >= since)
   );
-  const page = all.slice(0, limit);
+  const counts: Record<string, number> = {};
+  for (const j of all) {
+    const k = j.status === "completed" ? j.conclusion ?? "completed" : j.status;
+    counts[k] = (counts[k] ?? 0) + 1;
+  }
+  const autoCompact = includePassedArg === undefined &&
+    (runId !== undefined || runIds !== undefined) && !status && !conclusion && all.length > 25;
+  const includePassed = includePassedArg ?? !autoCompact;
+  const visible = includePassed
+    ? all
+    : all.filter((j) =>
+      j.status !== "completed" || !j.conclusion || !PASSED_CONCLUSIONS.has(j.conclusion)
+    );
+  const omittedPassed = all.length - visible.length;
+  const page = visible.slice(0, limit);
+  const hints: string[] = [];
+  if (visible.length > limit) {
+    hints.push(
+      `${
+        visible.length - limit
+      } more: narrow with run_ids / repo / status / pool / since, or raise limit`,
+    );
+  }
+  if (omittedPassed > 0) {
+    hints.push(
+      `${omittedPassed} passed/skipped omitted: pass include_passed: true to include them`,
+    );
+  }
   return {
     ...fresh,
-    total: all.length,
-    truncated: all.length > limit,
-    ...(all.length > limit
-      ? {
-        hint: `${all.length - limit} more: narrow with run_ids / repo / status / pool / since, ` +
-          "or raise limit",
-      }
-      : {}),
+    total: visible.length,
+    counts,
+    ...(omittedPassed > 0 ? { omitted_passed: omittedPassed } : {}),
+    truncated: visible.length > limit,
+    ...(hints.length ? { hint: hints.join("; ") } : {}),
     jobs: verbose
       ? page.map((j) => jobOut(j, runId !== undefined || runIds !== undefined, ctx, taken))
       : page.map((j) => jobRow(j, ctx, taken, ghNow, j.owner ?? ownerOfRun(snap, ctx, j.run_id))),

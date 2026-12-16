@@ -15,6 +15,7 @@ export interface GhRepo {
 export interface GhRun {
   readonly id: number;
   readonly name?: string | null;
+  readonly path?: string | null;
   readonly display_title?: string | null;
   readonly head_branch?: string | null;
   readonly head_sha: string;

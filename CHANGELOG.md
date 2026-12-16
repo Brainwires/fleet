@@ -8,6 +8,24 @@ All notable changes to Fleet are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **AX (Agent Experience) MCP improvements across `fleet`, `ci`, and `fleet-stream`.**
+  - **Compact job views (`fleet_jobs`, `ci_status`):** always include status/conclusion `counts` and
+    auto-omit passed/skipped jobs when a run has > 25 jobs (pass `include_passed: true` for all).
+  - **Queue-blocker attribution & critical-path ETA (`fleet_runs`, `ci_status`):** active runs now
+    report `eta_s` / `longest_job` and `blocked_by` (other active runs holding the same pool or
+    GitHub-hosted family, tagged with `superseded` / `superseded_by` and `est_remaining_s`).
+  - **One-call `ci_cancel_superseded` (+ `prune_superseded` on `ci_dispatch`):** atomically finds
+    and cancels obsolete non-tip runs on a branch through `ci_cancel`'s full guards and audit log.
+  - **One-call `ci_diagnose`:** extracts Rust/TS/Deno/MSVC/clang/test diagnostics across failed
+    jobs, clusters identical cross-OS failures, and attaches 14-day `flake_hint` scores (also
+    surfaced on failed jobs in `ci_status`).
+  - **One-call `ci_gate_check` + `fleet-stream --until all_completed`:** checks exact-SHA workflow &
+    required-job readiness in a single call before tagging/releasing.
+  - **`fleet_version` & `deno task plugin:sync`:** reports running server identity/uptime and adds a
+    one-command atomic plugin rebuild + sync (`scripts/sync-plugin.ts`).
+
 ### Changed
 
 - **`ci_cancel`: allow cancelling superseded `push` runs on protected branches.** Non-tip `push`

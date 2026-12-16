@@ -18,6 +18,18 @@ import {
 } from "../lib/ci-ledger.ts";
 import { runProvenance } from "../lib/classify.ts";
 import type { GhJob, GhRun, GhVariable } from "../lib/github-types.ts";
+import { HISTORY_FILE } from "../lib/agent-files.ts";
+import type { HistoryDoc } from "../lib/history.ts";
+import {
+  clusterFailures,
+  evaluateGate,
+  extractDiagnostics,
+  type FailedJobDiag,
+  flakeHintForJob,
+  PASSED_CONCLUSIONS,
+  queueBlockersForRun,
+  runEta,
+} from "./ax-helpers.ts";
 import { DEFAULT_SETTINGS, type FleetSettings, validateSettings } from "../lib/settings.ts";
 import {
   type Allowlist,
@@ -198,6 +210,13 @@ export class CiTools {
     return r?.ok ? r.settings : DEFAULT_SETTINGS;
   }
 
+  async history(): Promise<HistoryDoc | null> {
+    const raw = await this.#json(join(this.deps.paths.dataDir, HISTORY_FILE));
+    return typeof raw === "object" && raw !== null && (raw as HistoryDoc).v === 1
+      ? raw as HistoryDoc
+      : null;
+  }
+
   async health(): Promise<Json | null> {
     const dir = this.deps.paths.runnersDir;
     const h = await this.#json(dir ? join(dir, "health.json") : null);
@@ -300,27 +319,47 @@ export class CiTools {
   async status(args: Json, signal?: AbortSignal) {
     const runId = reqInt(args, "run_id");
     const repo = await this.resolveRepo(args, runId);
-    const [run, jobs, health, owners, s] = await Promise.all([
+    const includePassedArg = typeof args.include_passed === "boolean"
+      ? args.include_passed
+      : undefined;
+    const [run, jobs, health, owners, s, snap, hist] = await Promise.all([
       this.run(repo, runId, signal),
       this.jobs(repo, runId, signal),
       this.health(),
       this.ownership(),
       this.settings(),
+      this.snapshot(),
+      this.history(),
     ]);
     const def = await this.repoDefault(repo, signal);
     const prov = runProvenance(repo, run, def);
     const untrusted = prov.untrusted;
     const now = this.deps.now();
+    const workflowName = capText(run.name ?? "", 120);
     const failed = jobs.filter(jobFailed).slice(0, 8);
     const notes = new Map<number, unknown[]>();
     await Promise.all(failed.map(async (j) => {
       notes.set(j.id, await this.#annotations(repo, j.id, untrusted, signal));
     }));
     const own = owners.get(runId) ?? null;
+    const includePassed = includePassedArg ?? jobs.length <= 25;
+    const visible = includePassed
+      ? jobs
+      : jobs.filter((j) =>
+        j.status !== "completed" || !j.conclusion || !PASSED_CONCLUSIONS.has(j.conclusion)
+      );
+    const omittedPassed = jobs.length - visible.length;
+    const snapRunJobs = snap?.jobs.filter((j) => j.run_id === runId) ?? [];
+    const eta = run.status !== "completed" && snapRunJobs.length > 0
+      ? runEta(snapRunJobs, now)
+      : null;
+    const blockers = run.status !== "completed" && jobs.some((j) => j.status === "queued")
+      ? queueBlockersForRun(snap, runId, now)
+      : [];
     return {
       repo,
       run_id: runId,
-      workflow: capText(run.name ?? "", 120),
+      workflow: workflowName,
       title: agentText(run.display_title ?? "", 120, untrusted),
       branch: capText(run.head_branch ?? "", 120),
       sha: run.head_sha,
@@ -335,7 +374,22 @@ export class CiTools {
       created_at: run.created_at,
       html_url: run.html_url,
       counts: jobCounts(jobs),
-      jobs: jobs.map((j) => jobOut(j, health, now, untrusted, notes.get(j.id))),
+      ...(eta && eta.eta_s !== null ? { eta_s: eta.eta_s } : {}),
+      ...(eta && eta.longest_job ? { longest_job: eta.longest_job } : {}),
+      ...(blockers.length > 0 ? { blocked_by: blockers } : {}),
+      ...(omittedPassed > 0
+        ? {
+          omitted_passed: omittedPassed,
+          hint: `${omittedPassed} passed/skipped jobs omitted; pass include_passed: true for all`,
+        }
+        : {}),
+      jobs: visible.map((j) => {
+        const out = jobOut(j, health, now, untrusted, notes.get(j.id));
+        const flake = jobFailed(j)
+          ? flakeHintForJob(hist, repo, workflowName, j.name, now, runId)
+          : null;
+        return flake ? { ...out, flake_hint: flake } : out;
+      }),
     };
   }
 
@@ -490,6 +544,7 @@ export class CiTools {
     const purpose = purposeArg(args);
     const owner = ownerArg(args);
     const unlistedOk = optBool(args, "unlisted_ref_ok", false);
+    const pruneSuperseded = optBool(args, "prune_superseded", false);
     const base = { owner, purpose, repo, workflow, ref, inputs: canonicalInputs(inputs) };
     try {
       const def = await this.repoDefault(repo, signal);
@@ -531,6 +586,20 @@ export class CiTools {
       }
       const run = await this.#send(repo, workflow, ref, inputs, sha, signal);
       const auditError = await this.audit({ op: "dispatch", ok: true, ...base, sha, ...run });
+      let pruned: Json | undefined;
+      if (pruneSuperseded && !head.tag && run.run_id !== null) {
+        try {
+          pruned = await this.cancelSuperseded({
+            repo,
+            branch: ref,
+            workflow,
+            owner,
+            reason: `superseded by dispatch ${run.run_id}`,
+          }, signal);
+        } catch {
+          // Best-effort pruning never fails an already-dispatched run.
+        }
+      }
       return withAudit({
         ok: true,
         deduped: false,
@@ -541,6 +610,7 @@ export class CiTools {
         sha,
         ...(marker ? { note: `the head carries ${marker} (fine for ${purpose})` } : {}),
         ...(run.run_id === null ? { warning: NO_RUN_ID } : {}),
+        ...(pruned ? { pruned } : {}),
         allowlist,
       }, auditError);
     } catch (err) {
@@ -1007,6 +1077,258 @@ export class CiTools {
       }
       throw err;
     }
+  }
+
+  // ---- ci_cancel_superseded ----
+
+  /**
+   * Cancel every non-tip active run on `(repo, branch)` that has a newer run of the same workflow
+   * on that branch at a different commit, routed through `this.cancel()` so every guard and audit
+   * record applies. Supports optional `workflow` filter and `dry_run: true`.
+   */
+  async cancelSuperseded(args: Json, signal?: AbortSignal) {
+    const repo = await this.resolveRepo(args);
+    const branch = refArg({ ref: args.branch ?? args.ref });
+    const owner = ownerArg(args);
+    const reason = reqStr(args, "reason", 300);
+    const wfFilter = optStr(args, "workflow", 120)?.toLowerCase() ?? null;
+    const dryRun = optBool(args, "dry_run", false);
+
+    const [refRes, queuedRes, inProgRes] = await Promise.all([
+      this.deps.github.get<{ object?: { sha?: string } }>(
+        `/repos/${repo}/git/ref/heads/${branch}`,
+        signal,
+      ),
+      this.deps.github.get<{ workflow_runs?: GhRun[] }>(
+        `/repos/${repo}/actions/runs?branch=${
+          encodeURIComponent(branch)
+        }&status=queued&per_page=100`,
+        signal,
+      ),
+      this.deps.github.get<{ workflow_runs?: GhRun[] }>(
+        `/repos/${repo}/actions/runs?branch=${
+          encodeURIComponent(branch)
+        }&status=in_progress&per_page=100`,
+        signal,
+      ),
+    ]);
+    const tipSha = refRes.object?.sha ?? null;
+    const allActive = new Map<number, GhRun>();
+    for (const r of [...(queuedRes.workflow_runs ?? []), ...(inProgRes.workflow_runs ?? [])]) {
+      if (r.head_branch !== branch) continue;
+      if (wfFilter) {
+        const name = (r.name ?? "").toLowerCase();
+        const file = (r.path ?? "").toLowerCase().split("/").pop() ?? "";
+        if (name !== wfFilter && file !== wfFilter && String(r.workflow_id) !== wfFilter) continue;
+      }
+      allActive.set(r.id, r);
+    }
+
+    // Group by workflow_id; newest run per workflow on a newer commit supersedes older non-tip runs.
+    const byWf = new Map<number, GhRun[]>();
+    for (const r of allActive.values()) {
+      if (typeof r.workflow_id !== "number") continue;
+      const list = byWf.get(r.workflow_id) ?? [];
+      list.push(r);
+      byWf.set(r.workflow_id, list);
+    }
+
+    const cancelled: Json[] = [];
+    const skipped: Json[] = [];
+    const refused: Json[] = [];
+    for (const list of byWf.values()) {
+      list.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+      const newest = list[0];
+      for (const r of list.slice(1)) {
+        if (tipSha && r.head_sha === tipSha) {
+          skipped.push({ run_id: r.id, workflow: r.name, why: "on branch tip" });
+          continue;
+        }
+        const replacement = list.find((cand) =>
+          cand.id !== r.id && cand.head_sha !== r.head_sha &&
+          Date.parse(cand.created_at) > Date.parse(r.created_at)
+        ) ?? newest;
+        if (replacement.head_sha === r.head_sha) {
+          skipped.push({ run_id: r.id, workflow: r.name, why: "same commit as newest run" });
+          continue;
+        }
+        if (dryRun) {
+          cancelled.push({
+            run_id: r.id,
+            workflow: capText(r.name ?? "", 120),
+            sha: r.head_sha.slice(0, 12),
+            superseded_by: replacement.id,
+            dry_run: true,
+          });
+          continue;
+        }
+        const res = await this.cancel({
+          run_id: r.id,
+          repo,
+          owner,
+          reason,
+          superseded_by: replacement.id,
+        }, signal);
+        if (res.ok) {
+          cancelled.push({
+            run_id: r.id,
+            workflow: capText(r.name ?? "", 120),
+            sha: r.head_sha.slice(0, 12),
+            superseded_by: replacement.id,
+          });
+        } else {
+          refused.push({
+            run_id: r.id,
+            workflow: capText(r.name ?? "", 120),
+            refused: "refused" in res ? res.refused : "refused",
+          });
+        }
+      }
+    }
+    return {
+      ok: true,
+      repo,
+      branch,
+      tip_sha: tipSha,
+      dry_run: dryRun,
+      cancelled,
+      ...(skipped.length ? { skipped } : {}),
+      ...(refused.length ? { refused } : {}),
+    };
+  }
+
+  // ---- ci_diagnose ----
+
+  /**
+   * One-call failure clustering for a run: fetches annotations and logs for up to `max_jobs`
+   * failed jobs, extracts compiler/test diagnostics and failed test names, deduplicates identical
+   * root causes across matrix legs, and attaches historical flake hints.
+   */
+  async diagnose(args: Json, signal?: AbortSignal) {
+    const runId = reqInt(args, "run_id");
+    const repo = await this.resolveRepo(args, runId);
+    const maxJobs = Math.min(optInt(args, "max_jobs") ?? 8, 20);
+    const [run, jobs, hist] = await Promise.all([
+      this.run(repo, runId, signal),
+      this.jobs(repo, runId, signal),
+      this.history(),
+    ]);
+    const def = await this.repoDefault(repo, signal);
+    const untrusted = runProvenance(repo, run, def).untrusted;
+    const workflowName = capText(run.name ?? "", 120);
+    const now = this.deps.now();
+    const failedAll = jobs.filter(jobFailed);
+    const inspected = failedAll.slice(0, maxJobs);
+
+    const diags: FailedJobDiag[] = await Promise.all(inspected.map(async (j) => {
+      const notes = await this.#annotations(repo, j.id, untrusted, signal) as {
+        message: string;
+      }[];
+      let diagnostics: string[] = [];
+      let tests: string[] = [];
+      if (j.status === "completed") {
+        try {
+          const log = await this.deps.github.log(
+            `/repos/${repo}/actions/jobs/${j.id}/logs`,
+            2 * 1024 * 1024,
+            signal,
+          );
+          const lines = logLines(log.text);
+          diagnostics = extractDiagnostics(lines);
+          tests = failedTests(lines).tests;
+        } catch {
+          // Log unavailable yet — fall back to annotations and failed step.
+        }
+      }
+      const step = j.steps?.find((s) =>
+        s.conclusion === "failure" || s.conclusion === "timed_out"
+      )?.name ?? null;
+      return {
+        job_id: j.id,
+        name: capText(j.name, 120),
+        failed_step: step ? capText(step, 120) : null,
+        annotations: notes.map((n) => ({
+          message: typeof n.message === "string" ? n.message : JSON.stringify(n.message),
+        })),
+        diagnostics,
+        failed_tests: tests,
+        flake_hint: flakeHintForJob(hist, repo, workflowName, j.name, now, runId),
+      };
+    }));
+
+    return {
+      repo,
+      run_id: runId,
+      workflow: workflowName,
+      status: run.status,
+      conclusion: run.conclusion ?? null,
+      untrusted,
+      failed_count: failedAll.length,
+      inspected_count: inspected.length,
+      ...(failedAll.length > inspected.length
+        ? { omitted_failed: failedAll.length - inspected.length }
+        : {}),
+      clusters: clusterFailures(diags),
+    };
+  }
+
+  // ---- ci_gate_check ----
+
+  /**
+   * Verify release-gate readiness for an exact commit SHA across a set of required workflows (and
+   * optional required job name prefixes) in a single call.
+   */
+  async gateCheck(args: Json, signal?: AbortSignal) {
+    const repo = await this.resolveRepo(args);
+    const sha = shaArg({ expect_sha: args.sha ?? args.expect_sha });
+    if (
+      !Array.isArray(args.workflows) || args.workflows.length === 0 || args.workflows.length > 30
+    ) {
+      throw new ArgError(
+        "workflows must be a non-empty list of workflow names or filenames (≤ 30)",
+      );
+    }
+    const workflows = args.workflows.map((w) => {
+      if (typeof w !== "string" || !w.trim() || w.length > 120) {
+        throw new ArgError("each workflow must be a non-empty string (≤ 120 chars)");
+      }
+      return w.trim();
+    });
+    const requireNoFailures = optBool(args, "require_no_failures", true);
+    const requiredJobs = Array.isArray(args.required_jobs)
+      ? args.required_jobs.map((j) => {
+        if (typeof j !== "string" || !j.trim() || j.length > 120) {
+          throw new ArgError("each required_jobs entry must be a non-empty string");
+        }
+        return j.trim();
+      })
+      : undefined;
+
+    const r = await this.deps.github.get<{ workflow_runs?: GhRun[] }>(
+      `/repos/${repo}/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`,
+      signal,
+    );
+    const runs = r.workflow_runs ?? [];
+    const jobsByRun = new Map<number, readonly GhJob[]>();
+    if (requiredJobs?.length) {
+      const targetRuns = runs.filter((run) =>
+        workflows.some((wf) => {
+          const q = wf.toLowerCase();
+          const name = (run.name ?? "").toLowerCase();
+          const file = (run.path ?? "").toLowerCase().split("/").pop() ?? "";
+          return name === q || file === q || (run.path ?? "").toLowerCase() === q;
+        })
+      );
+      await Promise.all(
+        targetRuns.slice(0, 12).map(async (run) => {
+          jobsByRun.set(run.id, await this.jobs(repo, run.id, signal));
+        }),
+      );
+    }
+    return evaluateGate(repo, sha, workflows, runs, jobsByRun, {
+      requireNoFailures,
+      requiredJobs,
+    });
   }
 }
 

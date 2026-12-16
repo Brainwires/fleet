@@ -985,6 +985,9 @@ Deno.test("tools/list: the phase 1 and 2 tools, each with a schema", async () =>
     "ci_dispatch",
     "ci_rerun",
     "ci_cancel",
+    "ci_cancel_superseded",
+    "ci_diagnose",
+    "ci_gate_check",
   ]);
   for (const t of TOOLS) assertEquals(t.inputSchema.type, "object");
 });

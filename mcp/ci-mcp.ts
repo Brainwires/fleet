@@ -89,7 +89,16 @@ export const TOOLS = [
       "loop. " + UNTRUSTED_NOTE,
     inputSchema: {
       type: "object",
-      properties: { run_id: { type: "integer" }, repo: repoProp },
+      properties: {
+        run_id: { type: "integer" },
+        repo: repoProp,
+        include_passed: {
+          type: "boolean",
+          description:
+            "Include completed passed/skipped jobs (defaults to false automatically when a run " +
+            "has > 25 jobs so large matrices stay compact).",
+        },
+      },
       required: ["run_id"],
       additionalProperties: false,
     },
@@ -209,6 +218,13 @@ export const TOOLS = [
         purpose: { type: "string", enum: ["pre-test", "release-gate", "diagnostic", "rerun"] },
         owner: ownerProp,
         unlisted_ref_ok: { type: "boolean", default: false },
+        prune_superseded: {
+          type: "boolean",
+          default: false,
+          description:
+            "After dispatching, cancel older non-tip runs of the same workflow on this branch " +
+            "through the guarded ci_cancel_superseded path.",
+        },
       },
       required: ["repo", "workflow", "ref", "expect_sha", "purpose", "owner"],
       additionalProperties: false,
@@ -277,6 +293,80 @@ export const TOOLS = [
         owner: ownerProp,
       },
       required: ["run_id", "reason", "owner"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ci_cancel_superseded",
+    description:
+      "Atomically find and cancel every older non-tip active run on a branch that has a newer " +
+      "run of the same workflow at a different commit. Each cancel runs through ci_cancel's full " +
+      "guards and audit log (tip runs are never cancelled; pass dry_run: true to preview).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: repoProp,
+        branch: { type: "string", description: "Branch name to prune obsolete runs on." },
+        workflow: { type: "string", description: "Optional workflow name, file, or id filter." },
+        reason: { type: "string" },
+        owner: ownerProp,
+        dry_run: { type: "boolean", default: false },
+      },
+      required: ["branch", "reason", "owner"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ci_diagnose",
+    description:
+      "One-call failure diagnosis for a run: fetches annotations and logs for failed jobs " +
+      "(capped at max_jobs, default 8, ≤ 20), extracts compiler/test diagnostics and failed test " +
+      "names, deduplicates identical failures across matrix legs into clusters, and attaches " +
+      "historical flake hints from Fleet's 14-day history. " + UNTRUSTED_NOTE,
+    inputSchema: {
+      type: "object",
+      properties: {
+        run_id: { type: "integer" },
+        repo: repoProp,
+        max_jobs: { type: "integer", minimum: 1, maximum: 20, default: 8 },
+      },
+      required: ["run_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ci_gate_check",
+    description:
+      "Check release-gate readiness for an exact commit SHA across a list of required workflows " +
+      "(and optional required job name prefixes) in one call: returns ready, passed, in_progress, " +
+      "failed, missing, and blocking_reasons.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: repoProp,
+        sha: { type: "string", description: "Commit SHA (7–40 hex)." },
+        workflows: {
+          type: "array",
+          items: { type: "string" },
+          minItems: 1,
+          maxItems: 30,
+          description:
+            "Required workflow names or filenames (e.g. ['denext tests', 'denext runtime']).",
+        },
+        require_no_failures: {
+          type: "boolean",
+          default: true,
+          description: "Fail readiness if any gated workflow has a failed run on this SHA.",
+        },
+        required_jobs: {
+          type: "array",
+          items: { type: "string" },
+          maxItems: 30,
+          description:
+            "Optional job name prefixes/exact names that must all be completed and green.",
+        },
+      },
+      required: ["sha", "workflows"],
       additionalProperties: false,
     },
   },
@@ -522,6 +612,12 @@ export function createCiMcp(tools: CiTools, options: CiServerOptions = {}) {
         return await tools.rerun(args, signal);
       case "ci_cancel":
         return await tools.cancel(args, signal);
+      case "ci_cancel_superseded":
+        return await tools.cancelSuperseded(args, signal);
+      case "ci_diagnose":
+        return await tools.diagnose(args, signal);
+      case "ci_gate_check":
+        return await tools.gateCheck(args, signal);
       default:
         throw new ArgError(`unknown tool ${name}`);
     }

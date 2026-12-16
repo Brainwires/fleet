@@ -632,6 +632,12 @@ export const TOOLS = [
           description: "Only jobs created / started / finished since: ISO time or `30m`, `2h`, …",
         },
         verbose: { type: "boolean", default: false, description: "The full record per job." },
+        include_passed: {
+          type: "boolean",
+          description:
+            "Include completed passed/skipped jobs (defaults to false automatically when listing " +
+            "a single run with > 25 jobs and no status/conclusion filter so large matrices stay compact).",
+        },
         limit: { type: "integer", minimum: 1, maximum: 500, default: 50 },
       },
       additionalProperties: false,
@@ -887,6 +893,15 @@ export const TOOLS = [
       },
       additionalProperties: false,
     },
+  },
+  {
+    name: "fleet_version",
+    description:
+      "The running Fleet MCP server's version, script path, whether it is running from a " +
+      "pre-bundled dist/ file or source, process start time, and uptime. USE IT to check whether " +
+      "the installed plugin matches a newer Fleet checkout (run `deno task plugin:sync` in Fleet " +
+      "to rebuild and sync the plugin).",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
 ] as const;
 
@@ -1542,6 +1557,10 @@ export function createFleetMcp(files: FleetFiles, options: ServerOptions = {}) {
     return null;
   }
 
+  const startedAt = now();
+  const scriptUrl = import.meta.url;
+  const bundled = /\/dist\/fleet-mcp\.js$/.test(scriptUrl);
+
   async function callTool(
     name: string,
     args: Json,
@@ -1606,6 +1625,24 @@ export function createFleetMcp(files: FleetFiles, options: ServerOptions = {}) {
           throw new ArgError("No such launcher log (or the scheduler's logs don't name one).");
         }
         return { ...log, text: log.lines.join("\n"), lines: undefined };
+      }
+      case "fleet_version": {
+        let buildMtime: string | null = null;
+        if (scriptUrl.startsWith("file://")) {
+          try {
+            const st = await Deno.stat(new URL(scriptUrl));
+            if (st.mtime) buildMtime = st.mtime.toISOString();
+          } catch { /* read-only sandbox may not grant stat on script path */ }
+        }
+        return {
+          server: "fleet",
+          version: SERVER_VERSION,
+          bundled,
+          script_path: scriptUrl,
+          started_at: new Date(startedAt).toISOString(),
+          uptime_s: Math.max(0, Math.round((now() - startedAt) / 1000)),
+          build_mtime: buildMtime,
+        };
       }
       default:
         throw new ArgError(`unknown tool ${name}`);

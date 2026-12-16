@@ -69,8 +69,8 @@ export interface StreamCliOptions {
 
 const USAGE = "usage: fleet-stream.ts --data-dir <dir> [--kinds k1,k2|problems] [--repo r]... " +
   "[--exclude-repo r]... [--owner <ci owner>] [--pool p] [--branch b] [--run-id id]... " +
-  "[--since-seq N] [--once | --count N] [--until any_failure|completed] [--timeout 30m] " +
-  "[--json] [--no-status] [--port N]";
+  "[--since-seq N] [--once | --count N] [--until any_failure|completed|all_completed] " +
+  "[--timeout 30m] [--json] [--no-status] [--port N]";
 
 /** Flags that repeat: their values are joined with commas. */
 const REPEATED = new Set(["--repo", "--exclude-repo", "--run-id"]);
@@ -184,13 +184,14 @@ export function parseCliArgs(
   let until: StreamUntil | null = null;
   const rawUntil = vals.get("--until");
   if (rawUntil !== undefined) {
-    if (rawUntil !== "any_failure" && rawUntil !== "completed") {
-      return `--until must be any_failure or completed\n${USAGE}`;
+    const normalized = rawUntil === "all_completed" ? "completed" : rawUntil;
+    if (normalized !== "any_failure" && normalized !== "completed") {
+      return `--until must be any_failure, completed, or all_completed\n${USAGE}`;
     }
     if (!runIds || runIds.length === 0) {
       return `--until requires at least one --run-id\n${USAGE}`;
     }
-    until = rawUntil;
+    until = normalized;
   }
 
   let timeoutMs: number | null = null;
