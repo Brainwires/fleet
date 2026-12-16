@@ -632,10 +632,21 @@ Deno.test("ci_cancel: your own superseded dispatch on a protected branch", async
   assertEquals(e.gh.posts.map((p) => p.path), [`/repos/${REPO}/actions/runs/610/cancel`]);
 });
 
-Deno.test("ci_cancel: a protected run stays refused outside the superseded-dispatch exception", async () => {
+Deno.test("ci_cancel: a superseded push on a protected branch", async () => {
+  const e = staleDispatchEnv({ stale: { event: "push" }, newer: { event: "push" } });
+  const r = await cancelStale(e);
+  assertEquals(r.ok, true, String(r.refused));
+  assertEquals(e.gh.posts.map((p) => p.path), [`/repos/${REPO}/actions/runs/610/cancel`]);
+});
+
+Deno.test("ci_cancel: a protected run stays refused outside the superseded exception", async () => {
   const cases: [string, ReturnType<typeof staleDispatchEnv>, boolean, Record<string, unknown>][] = [
-    ["a push run", staleDispatchEnv({ stale: { event: "push" } }), true, {}],
-    ["another agent's", staleDispatchEnv(), false, {}],
+    ["a schedule run", staleDispatchEnv({ stale: { event: "schedule" } }), true, {}],
+    ["a push on the tip", staleDispatchEnv({ stale: { event: "push" }, tip: OLD }), false, {}],
+    ["a push without superseded_by", staleDispatchEnv({ stale: { event: "push" } }), false, {
+      superseded_by: undefined,
+    }],
+    ["another agent's dispatch", staleDispatchEnv(), false, {}],
     ["no superseded_by", staleDispatchEnv(), true, { superseded_by: undefined }],
     ["unknown newer", staleDispatchEnv(), true, { superseded_by: 9999 }],
     ["another workflow", staleDispatchEnv({ newer: { workflow_id: 8 } }), true, {}],

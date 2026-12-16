@@ -8,6 +8,13 @@ All notable changes to Fleet are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- **`ci_cancel`: allow cancelling superseded `push` runs on protected branches.** Non-tip `push`
+  runs on a protected branch can now be cancelled when `superseded_by` names a newer run of the same
+  workflow on the same branch at a different commit, preventing obsolete failed pushes from starving
+  runner pools while the current tip waits. Runs on the current branch tip remain strictly refused.
+
 ## [0.2.4] - 2026-12-11
 
 ### Added

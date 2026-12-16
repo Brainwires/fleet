@@ -931,7 +931,7 @@ export class CiTools {
     if (run.status === "completed") throw new Refusal(`run ${runId} already completed`);
     const own = owners.get(runId) ?? null;
     if (isProtectedRun(repo, run, await this.repoDefault(repo, signal), s)) {
-      const why = await this.#supersededDispatch(repo, run, own, owner, supersededBy, signal);
+      const why = await this.#supersededOnProtected(repo, run, own, owner, supersededBy, signal);
       if (why !== null) {
         throw new Refusal(
           `run ${runId} is on protected branch ${run.head_branch}: never cancelled here${why}`,
@@ -949,13 +949,13 @@ export class CiTools {
   }
 
   /**
-   * The one exception to "never on a protected branch": the caller's own workflow_dispatch run on
-   * a commit that is no longer the branch's tip, with `superseded_by` naming a newer run of the
-   * same workflow on the same branch at another commit. A dispatch's concurrency group otherwise
-   * holds the newer run until the stale one finishes. null when the exception holds, else why not
-   * (appended to the refusal).
+   * The exception to "never on a protected branch": a superseded `push` run, or the caller's own
+   * `workflow_dispatch` run, on a commit that is no longer the branch's tip, with `superseded_by`
+   * naming a newer run of the same workflow on the same branch at another commit. Stale runs on an
+   * older commit otherwise starve runner capacity (or a concurrency group) while the current tip
+   * waits. null when the exception holds, else why not (appended to the refusal).
    */
-  async #supersededDispatch(
+  async #supersededOnProtected(
     repo: string,
     run: GhRun,
     own: { owner: string } | null,
@@ -963,10 +963,14 @@ export class CiTools {
     by: number | null,
     signal?: AbortSignal,
   ): Promise<string | null> {
-    if (run.event !== "workflow_dispatch") return "";
-    if (own?.owner !== owner) return " (only its own dispatcher may cancel a superseded dispatch)";
+    if (run.event !== "workflow_dispatch" && run.event !== "push") return "";
+    if (run.event === "workflow_dispatch" && own?.owner !== owner) {
+      return " (only its own dispatcher may cancel a superseded dispatch)";
+    }
     if (by === null) {
-      return " (a superseded dispatch of yours: pass superseded_by with the newer run)";
+      return run.event === "push"
+        ? " (a superseded push: pass superseded_by with the newer run)"
+        : " (a superseded dispatch of yours: pass superseded_by with the newer run)";
     }
     let newer: GhRun;
     try {
