@@ -1,0 +1,122 @@
+# Copyright (c) Brainwires. Licensed under MIT OR Apache-2.0.
+#
+# Installs the pinned `denext` CLI binary directly from Brainwires/denext GitHub Releases,
+# verifying the archive's SHA-256 against the digests pinned below (no remote `curl | sh` or
+# `irm | iex`), then installs the matching denext runtime.
+name: Install pinned denext
+description: Download, SHA-256 verify, and install the pinned denext CLI and its runtime.
+
+inputs:
+  version:
+    description: Exact denext release tag to install (must match the pinned SHA-256 table).
+    required: false
+    default: v4.25.1
+
+runs:
+  using: composite
+  steps:
+    - name: Download, verify, and install denext (Unix)
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        DENEXT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [ "$DENEXT_VERSION" != "v4.25.1" ]; then
+          echo "::error::update pinned SHA-256 digests in .github/actions/install-denext/action.yml for $DENEXT_VERSION"
+          exit 1
+        fi
+        os="$(uname -s)"
+        arch="$(uname -m)"
+        case "$os/$arch" in
+          Darwin/arm64|Darwin/aarch64)
+            asset="denext-aarch64-apple-darwin.tar.gz"
+            expected="c59aac55e3dadac90d776a7fb0e34f5a54470e5c778c8c51a0f3b1919256e03c"
+            ;;
+          Darwin/x86_64)
+            asset="denext-x86_64-apple-darwin.tar.gz"
+            expected="3f291e7a8fb4d43b5d0ef786e882f5826131e230203b4e8e320dcb7ccce19910"
+            ;;
+          Linux/x86_64)
+            asset="denext-x86_64-unknown-linux-gnu.tar.gz"
+            expected="69204129cac40b85ac29f7de0db4cfb04b4fa7aee8a21309a8d6f318ee2f57c4"
+            ;;
+          Linux/aarch64|Linux/arm64)
+            asset="denext-aarch64-unknown-linux-gnu.tar.gz"
+            expected="57e58ea75482119d9d3db6345633a106fcb51b9ebcb308573937d44970072015"
+            ;;
+          *)
+            echo "::error::unsupported platform $os/$arch"
+            exit 1
+            ;;
+        esac
+        tmp="$(mktemp -d)"
+        trap 'rm -rf "$tmp"' EXIT
+        url="https://github.com/Brainwires/denext/releases/download/${DENEXT_VERSION}/${asset}"
+        curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$tmp/$asset"
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual="$(sha256sum "$tmp/$asset" | awk '{print $1}')"
+        else
+          actual="$(shasum -a 256 "$tmp/$asset" | awk '{print $1}')"
+        fi
+        if [ "$actual" != "$expected" ]; then
+          echo "::error::SHA-256 mismatch for $asset: expected $expected, got $actual"
+          exit 1
+        fi
+        tar -xzf "$tmp/$asset" -C "$tmp"
+        bin_dir="$HOME/.denext/bin"
+        mkdir -p "$bin_dir"
+        install -m 0755 "$tmp/denext" "$bin_dir/denext"
+        if [ "$os" = "Darwin" ]; then
+          xattr -d com.apple.quarantine "$bin_dir/denext" 2>/dev/null || true
+        fi
+        DENEXT_INSTALL="$HOME/.denext" "$bin_dir/denext" runtime upgrade || \
+          DENEXT_INSTALL="$HOME/.denext" "$bin_dir/denext" runtime install || true
+        if ! command -v deno >/dev/null 2>&1; then
+          DENEXT_INSTALL="$HOME/.denext" "$bin_dir/denext" runtime link || true
+        fi
+        echo "$bin_dir" >> "$GITHUB_PATH"
+
+    - name: Download, verify, and install denext (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        DENEXT_VERSION: ${{ inputs.version }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if ($env:DENEXT_VERSION -ne 'v4.25.1') {
+          throw "update pinned SHA-256 digests in .github/actions/install-denext/action.yml for $($env:DENEXT_VERSION)"
+        }
+        $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+        if ($arch -eq 'Arm64') {
+          $asset = 'denext-aarch64-pc-windows-msvc.zip'
+          $expected = '5a57df8370bf3964dc847608529664a8c253dab7ffba796b31752fea530feef2'
+        } else {
+          $asset = 'denext-x86_64-pc-windows-msvc.zip'
+          $expected = 'cf044921cae738588951ee50475a1834cd05305b8f50600b5e1c4e21d47b4b13'
+        }
+        $tmp = Join-Path $env:RUNNER_TEMP ("denext-" + [System.Guid]::NewGuid().ToString())
+        New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+        try {
+          $zipPath = Join-Path $tmp $asset
+          $url = "https://github.com/Brainwires/denext/releases/download/$($env:DENEXT_VERSION)/$asset"
+          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "SHA-256 mismatch for ${asset}: expected $expected, got $actual"
+          }
+          Expand-Archive -Path $zipPath -DestinationPath $tmp -Force
+          $binDir = Join-Path $HOME '.denext\bin'
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          Copy-Item -Path (Join-Path $tmp 'denext.exe') -Destination (Join-Path $binDir 'denext.exe') -Force
+          $env:DENEXT_INSTALL = Join-Path $HOME '.denext'
+          $exe = Join-Path $binDir 'denext.exe'
+          & $exe runtime upgrade
+          if ($LASTEXITCODE -ne 0) { & $exe runtime install }
+          if (-not (Get-Command deno -ErrorAction SilentlyContinue)) {
+            & $exe runtime link
+          }
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+        } finally {
+          Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+        }

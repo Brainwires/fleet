@@ -858,3 +858,28 @@ export function expandHome(path: string, home: string | null): string | null {
   if (!path.startsWith("~/")) return path;
   return home ? `${home}/${path.slice(2)}` : null;
 }
+
+/**
+ * Strip server-only fields from an untrusted settings payload sent by the renderer IPC, keeping
+ * the backend's current values for file-only sections (`integrations.runnerScheduler`,
+ * `integrations.machines`, `runnerHosts`, `stream`) so a compromised page cannot point Fleet at
+ * arbitrary executables, token files, or telemetry endpoints.
+ */
+export function preserveServerOnlySettings(incoming: unknown, current: FleetSettings): unknown {
+  if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) return incoming;
+  const raw = incoming as Record<string, unknown>;
+  const incInteg = raw.integrations && typeof raw.integrations === "object" &&
+      !Array.isArray(raw.integrations)
+    ? raw.integrations as Record<string, unknown>
+    : {};
+  return {
+    ...raw,
+    runnerHosts: current.runnerHosts,
+    stream: current.stream,
+    integrations: {
+      ...incInteg,
+      runnerScheduler: current.integrations.runnerScheduler,
+      machines: current.integrations.machines,
+    },
+  };
+}

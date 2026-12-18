@@ -32,6 +32,7 @@ import {
   machinePaths,
   parsePluginConfig,
   PLUGIN_CONFIG_FILE,
+  safeGrantPath,
   SETTINGS_FILE,
   streamArgs,
 } from "./paths.ts";
@@ -78,6 +79,9 @@ async function main(): Promise<void> {
   }
   const dataDir = fleetDataDir(OS, env);
   if (!dataDir) fail("no home folder in the environment: set FLEET_DATA_DIR to Fleet's data dir");
+  if (!safeGrantPath(dataDir)) {
+    fail("FLEET_DATA_DIR must not contain commas, control characters, or '..' segments");
+  }
   const home = homeDir(OS, env);
   const sep = OS === "windows" ? "\\" : "/";
   const settings = chooseSettings(
@@ -98,11 +102,12 @@ async function main(): Promise<void> {
   }
   const script = server.path;
 
+  const denoBin = Deno.execPath();
   let argv: string[];
   if (which === "fleet") {
-    argv = ["deno", ...fleetServerArgs(paths, script)];
+    argv = [denoBin, ...fleetServerArgs(paths, script)];
   } else if (which === "stream") {
-    argv = ["deno", ...streamArgs(paths, script, Deno.args.slice(1))];
+    argv = [denoBin, ...streamArgs(paths, script, Deno.args.slice(1))];
   } else {
     // The ci server's own parser and least-privilege command (imported only for `ci`), from the
     // same file the server runs from: the bundle exports them too.
@@ -111,7 +116,8 @@ async function main(): Promise<void> {
       : await import("../../mcp/ci-mcp.ts");
     const parsed = ci.ciPathsFromArgs(ciServerFlags(paths, cfg.ci));
     if (typeof parsed === "string") fail(`${PLUGIN_CONFIG_FILE}: ${parsed}`);
-    argv = ci.serverCommand(parsed, script);
+    const cmd = ci.serverCommand(parsed, script);
+    argv = [denoBin, ...cmd.slice(1)];
   }
 
   const child = new Deno.Command(argv[0], {

@@ -13,6 +13,11 @@ export interface LineServer {
   close(): void;
 }
 
+/** Maximum single JSON-RPC line length accepted on stdin (4 MiB). */
+const MAX_LINE_BYTES = 4 * 1024 * 1024;
+/** Maximum concurrent in-flight JSON-RPC requests. */
+const MAX_INFLIGHT = 64;
+
 /** Serve `server` over stdin / stdout until stdin closes. */
 export async function serveLines(server: LineServer): Promise<void> {
   const enc = new TextEncoder();
@@ -26,6 +31,7 @@ export async function serveLines(server: LineServer): Promise<void> {
   };
   const pending = new Set<Promise<void>>();
   let buf = "";
+  let oversized = false;
   const dispatch = (line: string) => {
     if (!line.trim()) return;
     let msg: unknown;
@@ -35,20 +41,56 @@ export async function serveLines(server: LineServer): Promise<void> {
       send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } });
       return;
     }
+    if (pending.size >= MAX_INFLIGHT) {
+      const id = typeof msg === "object" && msg !== null && !Array.isArray(msg)
+        ? (msg as Json).id
+        : undefined;
+      if (id !== undefined) {
+        send({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32000, message: "too many concurrent requests" },
+        });
+      }
+      return;
+    }
     const p = server.handle(msg, send).then((r) => {
       if (r) send(r);
-    }).catch(() => {}).finally(() => pending.delete(p));
+    }).catch(() => {
+      const id = typeof msg === "object" && msg !== null && !Array.isArray(msg)
+        ? (msg as Json).id
+        : undefined;
+      if (id !== undefined) {
+        send({ jsonrpc: "2.0", id, error: { code: -32603, message: "internal error" } });
+      }
+    }).finally(() => pending.delete(p));
     pending.add(p);
   };
   for await (const chunk of Deno.stdin.readable.pipeThrough(new TextDecoderStream())) {
-    buf += chunk;
+    if (oversized) {
+      const nl = chunk.indexOf("\n");
+      if (nl < 0) continue;
+      oversized = false;
+      buf = chunk.slice(nl + 1);
+    } else {
+      buf += chunk;
+    }
     let i;
     while ((i = buf.indexOf("\n")) >= 0) {
-      dispatch(buf.slice(0, i));
+      if (i > MAX_LINE_BYTES) {
+        send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "message too large" } });
+      } else {
+        dispatch(buf.slice(0, i));
+      }
       buf = buf.slice(i + 1);
     }
+    if (buf.length > MAX_LINE_BYTES) {
+      buf = "";
+      oversized = true;
+      send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "message too large" } });
+    }
   }
-  dispatch(buf);
+  if (!oversized) dispatch(buf);
   server.close();
   await Promise.all(pending);
   await out;

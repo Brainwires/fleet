@@ -27,6 +27,7 @@ import type { LauncherLog } from "../lib/runner-logs.ts";
 import { formatAgo, formatClock, formatDuration, shortRepo, shortRunner } from "../lib/format.ts";
 import { drainText, startLine } from "../lib/pool-state.ts";
 import { POOL_STATE_TEXT } from "../lib/pool-status.ts";
+import { isGitHubUrl } from "./web-panel/github-browser.ts";
 
 /** What the Logs tab loads (the backend's methods). */
 export interface LogsApi {
@@ -383,7 +384,7 @@ function JobsTable(
                   {formatClock(j.completed)}
                 </td>
                 <td class="cell-clip" title={what}>
-                  {j.url
+                  {j.url && isGitHubUrl(j.url)
                     ? (
                       <a
                         href={j.url}
@@ -442,7 +443,7 @@ function EventsList({ d, onOpen }: { d: PoolDetail; onOpen: (u: string) => void 
             {eventText(e.text).text}
             {eventText(e.text).runner ? ` · ${eventText(e.text).runner}` : ""}
           </span>
-          {e.url
+          {e.url && isGitHubUrl(e.url)
             ? (
               <a
                 class="devent-link"

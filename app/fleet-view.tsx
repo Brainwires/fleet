@@ -22,6 +22,7 @@ import type { FinishedJob, JobRow, PoolCard, RepoGroup, RunGroup, Snapshot } fro
 import { type FreshState, sourceLine, statusFreshness } from "../lib/status-line.ts";
 import { drainText, startLine } from "../lib/pool-state.ts";
 import { POOL_STATE_TEXT } from "../lib/pool-status.ts";
+import { isGitHubUrl } from "./web-panel/github-browser.ts";
 
 /** The view's props. */
 export interface FleetViewProps {
@@ -65,7 +66,9 @@ function Out(
     children: ReactNode;
   },
 ) {
-  if (!props.href) return <span class={props.class} title={props.title}>{props.children}</span>;
+  if (!props.href || !isGitHubUrl(props.href)) {
+    return <span class={props.class} title={props.title}>{props.children}</span>;
+  }
   const href = props.href;
   return (
     <a

@@ -196,11 +196,7 @@ impl PoolManager {
         if let Some((pool_idx, slot_idx)) =
             runner_name.and_then(|rn| self.runner_index.get(rn).copied())
         {
-            let current_id = match self
-                .pools
-                .get(pool_idx)
-                .and_then(|p| p.slots.get(slot_idx))
-            {
+            let current_id = match self.pools.get(pool_idx).and_then(|p| p.slots.get(slot_idx)) {
                 Some(SlotState::Running { job, .. }) => job.job_id,
                 _ => return (None, Vec::new()),
             };
@@ -462,8 +458,7 @@ impl PoolManager {
         self.expire_warm_slots(now_s);
         let slot_idx = slot.saturating_sub(1);
         if let Some(pool_idx) = self.pools.iter().position(|p| p.config.name == pool_name) {
-            if let Some(SlotState::Running { job, .. }) = self.pools[pool_idx].slots.get(slot_idx)
-            {
+            if let Some(SlotState::Running { job, .. }) = self.pools[pool_idx].slots.get(slot_idx) {
                 let active_job_id = job.job_id;
                 self.known_jobs.remove(&active_job_id);
                 self.cancelled_jobs.remove(&active_job_id);
@@ -526,9 +521,9 @@ impl PoolManager {
                 }
                 // First prefer a pending job whose `run_id` matches a warm slot in this pool.
                 let warm_pos = self.pools[pool_idx].pending.iter().position(|job| {
-                    self.pools[pool_idx].slots.iter().any(|s| {
-                        matches!(*s, SlotState::Warm { run_id, .. } if run_id == job.run_id)
-                    })
+                    self.pools[pool_idx].slots.iter().any(
+                        |s| matches!(*s, SlotState::Warm { run_id, .. } if run_id == job.run_id),
+                    )
                 });
                 let candidate_pos = warm_pos.unwrap_or(0);
                 let job = self.pools[pool_idx].pending[candidate_pos].clone();
@@ -939,11 +934,8 @@ mod tests {
             EnqueueOutcome::Queued { depth: 1, .. }
         ));
         // Another host picked up job 200.
-        let (displaced, _) = mgr.on_webhook_job_in_progress(
-            job(200, 20, "acme-win"),
-            Some("other-host-win-1"),
-            102,
-        );
+        let (displaced, _) =
+            mgr.on_webhook_job_in_progress(job(200, 20, "acme-win"), Some("other-host-win-1"), 102);
         assert_eq!(displaced, None);
         assert_eq!(mgr.snapshot(102)[0].queued, 0);
     }

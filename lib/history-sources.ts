@@ -11,6 +11,9 @@ import { imageKey } from "./history.ts";
 import type { JobRow, PoolCard } from "./model.ts";
 import { GITHUB_POOL } from "./pools.ts";
 
+const safeGhUrl = (u: string | null | undefined): string | null =>
+  typeof u === "string" && u.startsWith("https://github.com/") ? u : null;
+
 /** A completed job as the poller saw it: the record the history keeps. */
 export function jobRecord(
   repo: string,
@@ -35,7 +38,7 @@ export function jobRecord(
     started: job.runner_name ? time(job.started_at) : null,
     completed,
     conclusion: job.conclusion ?? "unknown",
-    url: job.html_url ?? null,
+    url: safeGhUrl(job.html_url),
   };
 }
 
@@ -137,7 +140,7 @@ export function intervalsFromSpool(deliveries: readonly HookDelivery[]): Map<num
       conclusion: job.status === "completed"
         ? job.conclusion ?? "unknown"
         : prev?.conclusion ?? null,
-      url: job.html_url ?? prev?.url ?? null,
+      url: safeGhUrl(job.html_url) ?? prev?.url ?? null,
     });
   }
   return out;
@@ -184,7 +187,7 @@ export function intervalsFromJournal(events: readonly FleetEvent[]): Map<number,
         started: null,
         completed: null,
         conclusion: null,
-        url: e.url,
+        url: safeGhUrl(e.url),
       };
       out.set(e.job_id, d);
     }

@@ -3,14 +3,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "DATA=\"${PLUGIN_DATA:-${TMPDIR:-/tmp}/fleet-agy-plugin}\"; mkdir -p \"$DATA\"; exec deno run --no-config --no-prompt --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR,FLEET_NUDGE --allow-read --allow-write=\"$DATA\" ./scripts/fleet-nudge.ts --agy --context --memo \"$DATA/nudge.json\"",
+        "command": "DATA=\"${PLUGIN_DATA:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet-agy-plugin}\"; mkdir -m 0700 -p \"$DATA\"; exec deno run --no-config --no-prompt --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR,FLEET_NUDGE --allow-read --allow-write=\"$DATA\" \"${PLUGIN_ROOT}/scripts/fleet-nudge.ts\" --agy --context --memo \"$DATA/nudge.json\"",
         "timeout": 10
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "DATA=\"${PLUGIN_DATA:-${TMPDIR:-/tmp}/fleet-agy-plugin}\"; mkdir -p \"$DATA\"; exec deno run --no-config --no-prompt --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR,FLEET_NUDGE --allow-read --allow-write=\"$DATA\" ./scripts/fleet-nudge.ts --agy --pre-invocation --memo \"$DATA/nudge.json\"",
+        "command": "DATA=\"${PLUGIN_DATA:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet-agy-plugin}\"; mkdir -m 0700 -p \"$DATA\"; exec deno run --no-config --no-prompt --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR,FLEET_NUDGE --allow-read --allow-write=\"$DATA\" \"${PLUGIN_ROOT}/scripts/fleet-nudge.ts\" --agy --pre-invocation --memo \"$DATA/nudge.json\"",
         "timeout": 10
       }
     ],
@@ -20,7 +20,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "DATA=\"${PLUGIN_DATA:-${TMPDIR:-/tmp}/fleet-agy-plugin}\"; mkdir -p \"$DATA\"; exec deno run --no-config --no-prompt --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR,FLEET_NUDGE --allow-read --allow-write=\"$DATA\" ./scripts/fleet-nudge.ts --agy --post-tool --memo \"$DATA/nudge.json\"",
+            "command": "DATA=\"${PLUGIN_DATA:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet-agy-plugin}\"; mkdir -m 0700 -p \"$DATA\"; exec deno run --no-config --no-prompt --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR,FLEET_NUDGE --allow-read --allow-write=\"$DATA\" \"${PLUGIN_ROOT}/scripts/fleet-nudge.ts\" --agy --post-tool --memo \"$DATA/nudge.json\"",
             "timeout": 10
           }
         ]
@@ -29,7 +29,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "DATA=\"${PLUGIN_DATA:-${TMPDIR:-/tmp}/fleet-agy-plugin}\"; mkdir -p \"$DATA\"; exec deno run --no-config --no-prompt --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR,FLEET_NUDGE --allow-read --allow-write=\"$DATA\" ./scripts/fleet-nudge.ts --agy --stop --memo \"$DATA/nudge.json\"",
+        "command": "DATA=\"${PLUGIN_DATA:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet-agy-plugin}\"; mkdir -m 0700 -p \"$DATA\"; exec deno run --no-config --no-prompt --allow-env=HOME,USERPROFILE,APPDATA,XDG_DATA_HOME,FLEET_DATA_DIR,FLEET_NUDGE --allow-read --allow-write=\"$DATA\" \"${PLUGIN_ROOT}/scripts/fleet-nudge.ts\" --agy --stop --memo \"$DATA/nudge.json\"",
         "timeout": 10
       }
     ]

@@ -33,6 +33,26 @@ const UA: &str = "fleet-hookd/0.2";
 const REFRESH_MARGIN_S: u64 = 600;
 /// Cache verified workflow run trust metadata for 10 minutes per `run_id`.
 const RUN_TRUST_TTL_S: u64 = 600;
+/// Cap in-memory conditional ETag entries to prevent unbounded growth.
+const MAX_ETAGS: usize = 2048;
+
+/// Snapshot of the GitHub API rate-limit headers seen by this client.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RateLimitSnapshot {
+    pub remaining: Option<u64>,
+    pub limit: Option<u64>,
+    pub reset_at_s: Option<u64>,
+    pub limited_until_s: Option<u64>,
+    pub is_limited: bool,
+}
+
+#[derive(Default)]
+struct RateLimitState {
+    remaining: Option<u64>,
+    limit: Option<u64>,
+    reset_at_s: Option<u64>,
+    limited_until_s: Option<u64>,
+}
 
 /// Single-use JIT runner registration returned by GitHub.
 /// Deliberately omits `Debug` printing of `encoded_jit_config` so secrets never hit logs.
@@ -152,12 +172,14 @@ pub struct GitHubClient {
     runner_name_prefix: String,
     etags: Mutex<HashMap<String, String>>,
     run_trust_cache: Mutex<HashMap<u64, (RunTrust, u64)>>,
+    rate_limit: Mutex<RateLimitState>,
 }
 
 impl GitHubClient {
     /// Construct from `[github]` config and environment/key files.
     pub fn from_config(cfg: &GitHubConfig) -> Result<Arc<Self>> {
         let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .build()
             .context("building reqwest client")?;
@@ -189,7 +211,79 @@ impl GitHubClient {
             runner_name_prefix: cfg.runner_name_prefix.clone(),
             etags: Mutex::new(HashMap::new()),
             run_trust_cache: Mutex::new(HashMap::new()),
+            rate_limit: Mutex::new(RateLimitState::default()),
         }))
+    }
+
+    /// Current GitHub API rate-limit status for `/health` and `/state`.
+    pub async fn rate_limit_snapshot(&self) -> RateLimitSnapshot {
+        let now = now_epoch_s();
+        let rl = self.rate_limit.lock().await;
+        let is_limited = rl.limited_until_s.is_some_and(|u| now < u);
+        RateLimitSnapshot {
+            remaining: rl.remaining,
+            limit: rl.limit,
+            reset_at_s: rl.reset_at_s,
+            limited_until_s: if is_limited { rl.limited_until_s } else { None },
+            is_limited,
+        }
+    }
+
+    async fn rate_limited_until(&self, now: u64) -> Option<u64> {
+        let rl = self.rate_limit.lock().await;
+        rl.limited_until_s.filter(|&u| now < u)
+    }
+
+    async fn record_rate_limit(&self, status: StatusCode, headers: &reqwest::header::HeaderMap) {
+        let now = now_epoch_s();
+        let header_u64 = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        };
+        let remaining = header_u64("x-ratelimit-remaining");
+        let limit = header_u64("x-ratelimit-limit");
+        let reset_at = header_u64("x-ratelimit-reset");
+        let retry_after = header_u64("retry-after");
+
+        let mut rl = self.rate_limit.lock().await;
+        if let Some(r) = remaining {
+            rl.remaining = Some(r);
+        }
+        if let Some(l) = limit {
+            rl.limit = Some(l);
+        }
+        if let Some(ts) = reset_at {
+            rl.reset_at_s = Some(ts);
+        }
+
+        let is_rate_error = status == StatusCode::TOO_MANY_REQUESTS
+            || (status == StatusCode::FORBIDDEN && (remaining == Some(0) || retry_after.is_some()));
+        if is_rate_error || remaining == Some(0) {
+            let until = retry_after
+                .map(|s| now.saturating_add(s.clamp(5, 3600)))
+                .or(reset_at)
+                .unwrap_or_else(|| now.saturating_add(60));
+            // Bound backoff to at most 1 hour + 60s in case of clock skew.
+            let capped = until.min(now.saturating_add(3660));
+            if capped > now {
+                rl.limited_until_s = Some(capped);
+            }
+        } else if status.is_success() && remaining.is_some_and(|r| r > 0) {
+            rl.limited_until_s = None;
+        }
+    }
+
+    /// Seed the `run_trust_cache` from an HMAC-verified `workflow_run` webhook payload so
+    /// subsequent `workflow_job` deliveries for the same run require zero GitHub API calls.
+    pub async fn cache_run_trust(&self, run_id: u64, trust: RunTrust) {
+        let now = now_epoch_s();
+        let mut cache = self.run_trust_cache.lock().await;
+        if cache.len() > 1024 {
+            cache.retain(|_, (_, exp)| *exp > now);
+        }
+        cache.insert(run_id, (trust, now.saturating_add(RUN_TRUST_TTL_S)));
     }
 
     pub fn runner_name_for(&self, pool: &str, slot: usize, now_s: u64) -> String {
@@ -228,6 +322,7 @@ impl GitHubClient {
                 .send()
                 .await
                 .context("calling generate-jitconfig")?;
+            self.record_rate_limit(resp.status(), resp.headers()).await;
 
             if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
                 continue;
@@ -254,38 +349,45 @@ impl GitHubClient {
     /// while GitHub still reports it `offline` and `!busy`).
     pub async fn delete_runner_if_offline(&self, org: &str, runner_id: u64) -> Result<bool> {
         let url = format!("{}/orgs/{org}/actions/runners/{runner_id}", self.api_url);
-        let token = self.bearer_token(false).await?;
-        let get_resp = self
-            .http
-            .get(&url)
-            .header(USER_AGENT, UA)
-            .header(ACCEPT, "application/vnd.github+json")
-            .header(API_VERSION_HEADER, API_VERSION)
-            .header(AUTHORIZATION, format!("Bearer {token}"))
-            .send()
-            .await?;
+        for attempt in 0..2 {
+            let token = self.bearer_token(attempt > 0).await?;
+            let get_resp = self
+                .http
+                .get(&url)
+                .header(USER_AGENT, UA)
+                .header(ACCEPT, "application/vnd.github+json")
+                .header(API_VERSION_HEADER, API_VERSION)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .send()
+                .await?;
+            self.record_rate_limit(get_resp.status(), get_resp.headers())
+                .await;
 
-        if get_resp.status() == StatusCode::NOT_FOUND {
-            return Ok(false);
-        }
-        if !get_resp.status().is_success() {
-            return Ok(false);
-        }
-        let detail: RunnerDetail = get_resp.json().await?;
-        if detail.busy || !detail.status.eq_ignore_ascii_case("offline") {
-            return Ok(false);
-        }
+            if get_resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+                continue;
+            }
+            if get_resp.status() == StatusCode::NOT_FOUND || !get_resp.status().is_success() {
+                return Ok(false);
+            }
+            let detail: RunnerDetail = get_resp.json().await?;
+            if detail.busy || !detail.status.eq_ignore_ascii_case("offline") {
+                return Ok(false);
+            }
 
-        let del_resp = self
-            .http
-            .delete(&url)
-            .header(USER_AGENT, UA)
-            .header(ACCEPT, "application/vnd.github+json")
-            .header(API_VERSION_HEADER, API_VERSION)
-            .header(AUTHORIZATION, format!("Bearer {token}"))
-            .send()
-            .await?;
-        Ok(del_resp.status().is_success())
+            let del_resp = self
+                .http
+                .delete(&url)
+                .header(USER_AGENT, UA)
+                .header(ACCEPT, "application/vnd.github+json")
+                .header(API_VERSION_HEADER, API_VERSION)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .send()
+                .await?;
+            self.record_rate_limit(del_resp.status(), del_resp.headers())
+                .await;
+            return Ok(del_resp.status().is_success());
+        }
+        Ok(false)
     }
 
     /// Fetch (and cache) trust metadata for a parent `workflow_run` so the host can
@@ -299,6 +401,12 @@ impl GitHubClient {
                     return Ok(trust.clone());
                 }
             }
+        }
+        if let Some(until) = self.rate_limited_until(now).await {
+            bail!(
+                "GitHub API rate-limited until epoch {until} ({}s remaining)",
+                until.saturating_sub(now)
+            );
         }
 
         let url = format!(
@@ -317,6 +425,7 @@ impl GitHubClient {
                 .send()
                 .await
                 .context("fetching workflow_run trust metadata")?;
+            self.record_rate_limit(resp.status(), resp.headers()).await;
             if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
                 continue;
             }
@@ -325,10 +434,8 @@ impl GitHubClient {
                 let text = resp.text().await.unwrap_or_default();
                 bail!("GET {url} failed ({status}): {text}");
             }
-            let detail: WorkflowRunDetail = resp
-                .json()
-                .await
-                .context("decoding workflow_run detail")?;
+            let detail: WorkflowRunDetail =
+                resp.json().await.context("decoding workflow_run detail")?;
             let base_name = detail
                 .repository
                 .as_ref()
@@ -344,11 +451,7 @@ impl GitHubClient {
                 event: detail.event,
                 default_branch: detail.repository.and_then(|r| r.default_branch),
             };
-            let mut cache = self.run_trust_cache.lock().await;
-            if cache.len() > 1024 {
-                cache.retain(|_, (_, exp)| *exp > now);
-            }
-            cache.insert(run_id, (trust.clone(), now.saturating_add(RUN_TRUST_TTL_S)));
+            self.cache_run_trust(run_id, trust.clone()).await;
             return Ok(trust);
         }
         bail!("GET {url} failed after token refresh")
@@ -359,16 +462,23 @@ impl GitHubClient {
     pub async fn reconcile_queued_jobs(&self, repos: &[String]) -> Result<Vec<QueuedJob>> {
         let mut found = Vec::new();
         let now = now_epoch_s();
+        if let Some(until) = self.rate_limited_until(now).await {
+            warn!(
+                reset_at_s = until,
+                wait_s = until.saturating_sub(now),
+                "skipping reconcile: GitHub API rate-limited"
+            );
+            return Ok(found);
+        }
 
         for full_name in repos {
-            let short = full_name
-                .split('/')
-                .nth(1)
-                .unwrap_or(full_name)
-                .to_string();
+            let short = full_name.split('/').nth(1).unwrap_or(full_name).to_string();
             for status in ["queued", "in_progress"] {
+                if self.rate_limited_until(now_epoch_s()).await.is_some() {
+                    return Ok(found);
+                }
                 let runs_url = format!(
-                    "{}/repos/{full_name}/actions/runs?status={status}&per_page=50",
+                    "{}/repos/{full_name}/actions/runs?status={status}&per_page=30",
                     self.api_url
                 );
                 let Some(runs) = self
@@ -379,6 +489,9 @@ impl GitHubClient {
                     continue;
                 };
                 for run in runs.workflow_runs {
+                    if self.rate_limited_until(now_epoch_s()).await.is_some() {
+                        return Ok(found);
+                    }
                     if let Some(event) = run.event.clone() {
                         let base_name = run
                             .repository
@@ -395,10 +508,7 @@ impl GitHubClient {
                             event,
                             default_branch: run.repository.and_then(|r| r.default_branch),
                         };
-                        self.run_trust_cache
-                            .lock()
-                            .await
-                            .insert(run.id, (trust, now.saturating_add(RUN_TRUST_TTL_S)));
+                        self.cache_run_trust(run.id, trust).await;
                     }
                     let jobs_url = format!(
                         "{}/repos/{full_name}/actions/runs/{}/jobs?per_page=100",
@@ -433,6 +543,9 @@ impl GitHubClient {
     }
 
     async fn get_conditional<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<Option<T>> {
+        if self.rate_limited_until(now_epoch_s()).await.is_some() {
+            return Ok(None);
+        }
         let prev_etag = self.etags.lock().await.get(url).cloned();
         for attempt in 0..2 {
             let token = self.bearer_token(attempt > 0).await?;
@@ -447,6 +560,7 @@ impl GitHubClient {
                 req = req.header(IF_NONE_MATCH, etag);
             }
             let resp = req.send().await?;
+            self.record_rate_limit(resp.status(), resp.headers()).await;
             if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
                 continue;
             }
@@ -459,10 +573,11 @@ impl GitHubClient {
                 return Ok(None);
             }
             if let Some(etag) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
-                self.etags
-                    .lock()
-                    .await
-                    .insert(url.to_string(), etag.to_string());
+                let mut map = self.etags.lock().await;
+                if map.len() >= MAX_ETAGS {
+                    map.clear();
+                }
+                map.insert(url.to_string(), etag.to_string());
             }
             let parsed = resp.json::<T>().await?;
             return Ok(Some(parsed));
@@ -575,7 +690,11 @@ fn load_static_token(env_name: Option<&str>, file: Option<&Path>) -> Result<Stri
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("reading GitHub token {}", path.display()))?;
         let trimmed = content.trim().to_string();
-        anyhow::ensure!(!trimmed.is_empty(), "token file {} is empty", path.display());
+        anyhow::ensure!(
+            !trimmed.is_empty(),
+            "token file {} is empty",
+            path.display()
+        );
         return Ok(trimmed);
     }
     let _ = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -670,6 +789,7 @@ mod tests {
             runner_name_prefix: "acme".to_string(),
             etags: Mutex::new(HashMap::new()),
             run_trust_cache: Mutex::new(HashMap::new()),
+            rate_limit: Mutex::new(RateLimitState::default()),
         });
 
         let jit = client
@@ -767,6 +887,7 @@ mod tests {
             runner_name_prefix: "acme".to_string(),
             etags: Mutex::new(HashMap::new()),
             run_trust_cache: Mutex::new(HashMap::new()),
+            rate_limit: Mutex::new(RateLimitState::default()),
         };
 
         let runner = RunnerConfig {
@@ -797,6 +918,94 @@ mod tests {
         assert!(runner.allows_verified_run("acme/app", Some("main"), &t4));
         assert!(runner.allows_verified_run("acme/app", Some("train/v2"), &t4));
         assert!(!runner.allows_verified_run("acme/app", Some("random-branch"), &t4));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn backs_off_on_rate_limit_without_hammering_api() {
+        use axum::http::HeaderMap;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let reset_at = now_epoch_s() + 300;
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/app/actions/runs",
+                get(move || {
+                    let hits = hits_clone.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let mut headers = HeaderMap::new();
+                        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+                        headers.insert("x-ratelimit-limit", "5000".parse().unwrap());
+                        headers.insert("x-ratelimit-reset", reset_at.to_string().parse().unwrap());
+                        (StatusCode::FORBIDDEN, headers, "rate limit exceeded").into_response()
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/app/actions/runs/999",
+                get(|| async { StatusCode::OK }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = GitHubClient {
+            http: Client::new(),
+            api_url: format!("http://{addr}"),
+            auth: AuthMode::StaticToken("test-pat".to_string()),
+            runner_group_id: 3,
+            runner_name_prefix: "acme".to_string(),
+            etags: Mutex::new(HashMap::new()),
+            run_trust_cache: Mutex::new(HashMap::new()),
+            rate_limit: Mutex::new(RateLimitState::default()),
+        };
+
+        // First reconcile hits 403 on the first repo/status and immediately stops.
+        let _ = client
+            .reconcile_queued_jobs(&["acme/app".to_string(), "acme/other".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let snap = client.rate_limit_snapshot().await;
+        assert!(snap.is_limited);
+        assert_eq!(snap.remaining, Some(0));
+        assert_eq!(snap.limit, Some(5000));
+
+        // Subsequent reconcile and uncached get_run_trust skip HTTP entirely.
+        let _ = client
+            .reconcile_queued_jobs(&["acme/app".to_string()])
+            .await
+            .unwrap();
+        assert!(client.get_run_trust("acme/app", 999).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Cached trust from webhook still succeeds with zero API calls!
+        client
+            .cache_run_trust(
+                999,
+                RunTrust {
+                    same_repo: true,
+                    event: "push".to_string(),
+                    default_branch: Some("main".to_string()),
+                },
+            )
+            .await;
+        let cached = client.get_run_trust("acme/app", 999).await.unwrap();
+        assert!(cached.same_repo);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         srv.abort();
     }

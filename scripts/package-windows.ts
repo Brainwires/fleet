@@ -176,7 +176,13 @@ async function zipBundle(
   await Deno.remove(zip).catch(() => {});
   const rel = dir.replace(/^dist\//, "");
   if (await has("zip")) {
-    await run(["sh", "-c", `cd dist && zip -r "${rel}-windows.zip" "${rel}"`]);
+    const { code } = await new Deno.Command("zip", {
+      args: ["-r", `${rel}-windows.zip`, rel],
+      cwd: "dist",
+      stdout: "inherit",
+      stderr: "inherit",
+    }).spawn().status;
+    if (code !== 0) throw new Error(`zip exited ${code}`);
   } else {
     // bsdtar (default on Windows 10+/macOS) writes zip from the .zip suffix via -a.
     await run(["tar", "-a", "-c", "-f", zip, "-C", "dist", rel]);

@@ -114,6 +114,20 @@ async function secret(d: ChannelDeps, path: string, what: string): Promise<strin
   return value;
 }
 
+/** Remove URLs (which may contain bearer/webhook secrets, e.g. Slack) from transport errors. */
+function redactErrorUrl(msg: string, secretUrl: string): string {
+  let out = secretUrl ? msg.replaceAll(secretUrl, "[redacted-url]") : msg;
+  out = out.replace(/https?:\/\/[^\s)'"`]+/gi, (m) => {
+    try {
+      const u = new URL(m);
+      return `${u.protocol}//${u.host}/[redacted]`;
+    } catch {
+      return "[redacted-url]";
+    }
+  });
+  return out;
+}
+
 async function post(
   d: ChannelDeps,
   url: string,
@@ -121,7 +135,13 @@ async function post(
   headers: Record<string, string>,
   signal: AbortSignal,
 ): Promise<void> {
-  const res = await d.fetch(url, { method: "POST", body, headers, signal, redirect: "manual" });
+  let res: Response;
+  try {
+    res = await d.fetch(url, { method: "POST", body, headers, signal, redirect: "manual" });
+  } catch (e) {
+    const raw = e instanceof Error ? e.message : String(e);
+    throw new Error(redactErrorUrl(raw, url));
+  }
   await res.body?.cancel();
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
 }
@@ -265,7 +285,30 @@ export async function sendMail(
   password: string | null,
   signal: AbortSignal,
 ): Promise<void> {
-  let conn = await d.connect({ hostname: ch.smtp.host, port: ch.smtp.port });
+  if (signal.aborted) throw new Error("timed out");
+  let conn = await new Promise<Deno.Conn>((resolve, reject) => {
+    const abort = () => reject(new Error("timed out"));
+    signal.addEventListener("abort", abort, { once: true });
+    d.connect({ hostname: ch.smtp.host, port: ch.smtp.port }).then(
+      (c) => {
+        signal.removeEventListener("abort", abort);
+        if (signal.aborted) {
+          try {
+            c.close();
+          } catch {
+            // already closed
+          }
+          reject(new Error("timed out"));
+          return;
+        }
+        resolve(c);
+      },
+      (err) => {
+        signal.removeEventListener("abort", abort);
+        reject(err);
+      },
+    );
+  });
   const close = () => {
     try {
       conn.close();

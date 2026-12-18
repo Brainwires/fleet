@@ -144,11 +144,16 @@ function flag(name: string): string | null {
 }
 
 function saveJson(path: string, value: unknown): void {
+  const tmp = `${path}.${crypto.randomUUID()}.tmp`;
   try {
-    const tmp = `${path}.tmp`;
-    Deno.writeTextFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
+    Deno.writeTextFileSync(tmp, JSON.stringify(value), { createNew: true, mode: 0o600 });
     Deno.renameSync(tmp, path);
   } catch {
+    try {
+      Deno.removeSync(tmp);
+    } catch {
+      // already absent
+    }
     // the memo is a nicety: without it the hook only repeats itself
   }
 }
@@ -339,7 +344,8 @@ async function main(): Promise<void> {
       console.log("fleet nudges resumed");
       return;
     }
-    const secs = parseDuration(Deno.args[1] ?? "") ?? 8 * 3600;
+    const rawDur = flag("--pause");
+    const secs = parseDuration(rawDur && !rawDur.startsWith("--") ? rawDur : "") ?? 8 * 3600;
     saveMemo(memoPath, { ...memo, paused_until: now + secs });
     console.log(`fleet nudges paused until ${new Date((now + secs) * 1000).toISOString()}`);
     return;

@@ -594,10 +594,15 @@ export class EventLog {
   static from(raw: unknown): EventLog {
     const r = raw as { seq?: unknown; events?: unknown } | null;
     if (!r || !Array.isArray(r.events)) return new EventLog();
-    const events = r.events.filter((e): e is FleetEvent =>
-      typeof e === "object" && e !== null && typeof (e as FleetEvent).seq === "number" &&
-      typeof (e as FleetEvent).text === "string"
-    );
+    const events = r.events
+      .filter((e): e is FleetEvent =>
+        typeof e === "object" && e !== null && typeof (e as FleetEvent).seq === "number" &&
+        typeof (e as FleetEvent).text === "string"
+      )
+      .map((e) => ({
+        ...e,
+        url: typeof e.url === "string" && e.url.startsWith("https://github.com/") ? e.url : null,
+      }));
     return new EventLog(events, typeof r.seq === "number" ? r.seq : 0);
   }
 }

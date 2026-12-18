@@ -1117,12 +1117,25 @@ export function machinesResult(raw: unknown, now: number, args: Args) {
   };
 }
 
-/** `*` and `?` globs over an agent id (as the hub's rules and silences match hosts). */
+/** `*` and `?` globs over an agent id (linear-time, no regex backtracking). */
 function hostGlob(pattern: string, host: string): boolean {
-  const body = pattern.split("").map((c) =>
-    c === "*" ? ".*" : c === "?" ? "." : c.replace(/[.+^${}()|[\]\\]/g, "\\$&")
-  ).join("");
-  return new RegExp(`^${body}$`).test(host);
+  let pi = 0, ti = 0, star = -1, match = 0;
+  while (ti < host.length) {
+    if (pi < pattern.length && (pattern[pi] === "?" || pattern[pi] === host[ti])) {
+      pi++;
+      ti++;
+    } else if (pi < pattern.length && pattern[pi] === "*") {
+      star = pi++;
+      match = ti;
+    } else if (star !== -1) {
+      pi = star + 1;
+      ti = ++match;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === "*") pi++;
+  return pi === pattern.length;
 }
 
 /**

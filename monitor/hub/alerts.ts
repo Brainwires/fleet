@@ -52,21 +52,30 @@ export interface AlertDeps {
   onChange(): void;
 }
 
-const globCache = new Map<string, RegExp>();
+/** Linear-time `*` and `?` wildcard matcher (no regex backtracking). */
+function globMatch(pattern: string, text: string): boolean {
+  let pi = 0, ti = 0, star = -1, match = 0;
+  while (ti < text.length) {
+    if (pi < pattern.length && (pattern[pi] === "?" || pattern[pi] === text[ti])) {
+      pi++;
+      ti++;
+    } else if (pi < pattern.length && pattern[pi] === "*") {
+      star = pi++;
+      match = ti;
+    } else if (star !== -1) {
+      pi = star + 1;
+      ti = ++match;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === "*") pi++;
+  return pi === pattern.length;
+}
 
 /** `*` and `?` globs over an agent id, case-sensitive. */
 export function hostMatches(globs: readonly string[], host: string): boolean {
-  return globs.some((g) => {
-    let re = globCache.get(g);
-    if (!re) {
-      re = new RegExp(
-        `^${g.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`,
-      );
-      if (globCache.size > 500) globCache.clear();
-      globCache.set(g, re);
-    }
-    return re.test(host);
-  });
+  return globs.some((g) => globMatch(g, host));
 }
 
 const pct = (used: number, total: number): number | null =>

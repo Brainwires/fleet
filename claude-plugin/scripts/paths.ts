@@ -75,10 +75,18 @@ export interface PluginConfig {
   readonly nudge: NudgeConfig;
 }
 
-/** A path from the config with `~/` expanded, or `null`. */
+/** Reject paths that could inject extra Deno permission roots (`,`), control chars, or `..`. */
+export function safeGrantPath(p: string): boolean {
+  if (!p || /[,\0\r\n]/.test(p)) return false;
+  return !p.split(/[\\/]/).includes("..");
+}
+
+/** A path from the config with `~/` expanded, or `null` (invalid/unsafe paths are rejected). */
 function pathOf(v: unknown, home: string | null): string | null {
   const s = str(v).trim();
-  return s ? expandHome(s, home) : null;
+  if (!s) return null;
+  const expanded = expandHome(s, home);
+  return expanded && safeGrantPath(expanded) ? expanded : null;
 }
 
 const bool = (v: unknown, dflt: boolean): boolean => (typeof v === "boolean" ? v : dflt);
@@ -164,10 +172,13 @@ export function machinePaths(
  * the data folder and the optional paths; no network, environment, write or subprocess.
  */
 export function fleetServerArgs(p: FleetMachinePaths, script: string): string[] {
+  if (!safeGrantPath(p.dataDir)) {
+    throw new Error("invalid Fleet dataDir (contains comma, control character, or '..')");
+  }
   const reads = [
     ...new Set(
       [p.dataDir, p.spoolDir, p.healthFile, p.poolStateFile, p.logsDir, p.runnersDir]
-        .filter((x): x is string => !!x),
+        .filter((x): x is string => !!x && safeGrantPath(x)),
     ),
   ];
   return [
@@ -190,6 +201,9 @@ export function fleetServerArgs(p: FleetMachinePaths, script: string): string[] 
  * to 127.0.0.1 only; `extra` are its own filters (`--kinds problems`, `--repo r`, ...).
  */
 export function streamArgs(p: FleetMachinePaths, script: string, extra: readonly string[]) {
+  if (!safeGrantPath(p.dataDir)) {
+    throw new Error("invalid Fleet dataDir (contains comma, control character, or '..')");
+  }
   return [
     "run",
     "--no-config",

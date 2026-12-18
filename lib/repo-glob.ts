@@ -8,7 +8,29 @@ export function repoMatches(filter: string, repo: string): boolean {
   return r === f || r.endsWith(`/${f}`);
 }
 
-const globCache = new Map<string, RegExp>();
+/** Linear-time glob match where `*` and `?` match any character except `/`. */
+function matchNoSlash(pattern: string, text: string): boolean {
+  let pi = 0, ti = 0, star = -1, match = 0;
+  while (ti < text.length) {
+    if (
+      pi < pattern.length &&
+      (pattern[pi] === text[ti] || (pattern[pi] === "?" && text[ti] !== "/"))
+    ) {
+      pi++;
+      ti++;
+    } else if (pi < pattern.length && pattern[pi] === "*") {
+      star = pi++;
+      match = ti;
+    } else if (star !== -1 && text[match] !== "/") {
+      pi = star + 1;
+      ti = ++match;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === "*") pi++;
+  return pi === pattern.length;
+}
 
 /**
  * A repo pattern: `owner/name` or just `name` (any owner), with `*` (any run of characters but
@@ -18,14 +40,9 @@ const globCache = new Map<string, RegExp>();
 export function repoGlob(pattern: string, repo: string): boolean {
   if (!repo) return false;
   if (!/[*?]/.test(pattern)) return repoMatches(pattern, repo);
-  let re = globCache.get(pattern);
-  if (!re) {
-    const body = pattern.toLowerCase().split("").map((c) =>
-      c === "*" ? "[^/]*" : c === "?" ? "[^/]" : c.replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    ).join("");
-    re = new RegExp(pattern.includes("/") ? `^${body}$` : `^(?:[^/]+/)?${body}$`);
-    if (globCache.size > 200) globCache.clear();
-    globCache.set(pattern, re);
-  }
-  return re.test(repo.toLowerCase());
+  const p = pattern.toLowerCase();
+  const r = repo.toLowerCase();
+  if (p.includes("/")) return matchNoSlash(p, r);
+  const slash = r.indexOf("/");
+  return matchNoSlash(p, slash >= 0 ? r.slice(slash + 1) : r);
 }

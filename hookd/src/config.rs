@@ -61,6 +61,34 @@ impl WebhookConfig {
             repo_config.deployments.get(ref_name)
         }
     }
+
+    /// Environment variable names that hold `fleet-hookd` credentials and must be scrubbed
+    /// before spawning any deployment or runner launcher subprocess.
+    pub fn secret_env_vars(&self) -> Vec<String> {
+        let mut keys = vec![
+            "FLEET_HOOKD_SECRET".to_string(),
+            "FLEET_HOOKD_SECRET_FILE".to_string(),
+            "RMD_CI_SECRET".to_string(),
+            "RMD_CI_SECRET_FILE".to_string(),
+            "FLEET_HOOKD_ADMIN_TOKEN".to_string(),
+            "FLEET_HOOKD_ADMIN_TOKEN_FILE".to_string(),
+            "FLEET_HOOKD_GITHUB_APP_KEY".to_string(),
+            "FLEET_HOOKD_GITHUB_TOKEN".to_string(),
+        ];
+        if let Some(gh) = &self.github {
+            if let Some(k) = &gh.private_key_env {
+                if !k.trim().is_empty() && !keys.iter().any(|existing| existing == k) {
+                    keys.push(k.clone());
+                }
+            }
+            if let Some(k) = &gh.token_env {
+                if !k.trim().is_empty() && !keys.iter().any(|existing| existing == k) {
+                    keys.push(k.clone());
+                }
+            }
+        }
+        keys
+    }
 }
 
 /// Server bind and optional JSONL webhook spool configuration.
@@ -523,10 +551,8 @@ command = { cmd = "bash", args = ["launch.sh", "--slot", "${SLOT}", "--job", "${
             config.pools[0].jit_labels(),
             vec!["self-hosted", "acme-linux-arm64"]
         );
-        assert!(config.pools[0].matches_labels(&[
-            "self-hosted".to_string(),
-            "acme-linux-arm64".to_string()
-        ]));
+        assert!(config.pools[0]
+            .matches_labels(&["self-hosted".to_string(), "acme-linux-arm64".to_string()]));
         assert!(!config.pools[0].matches_labels(&["ubuntu-latest".to_string()]));
 
         assert!(config.runner.allows_job("acme/app", Some("main")));

@@ -36,13 +36,11 @@ async fn main() -> Result<()> {
 
     let config_path = resolve_config_path();
     let secret = load_secret().context("loading webhook secret")?;
-    let admin_token = std::env::var("FLEET_HOOKD_ADMIN_TOKEN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let admin_token = load_admin_token().context("loading admin token")?;
 
-    let server = server::DaemonServer::new(Path::new(&config_path), secret, admin_token, None, None)
-        .with_context(|| format!("loading config {config_path}"))?;
+    let server =
+        server::DaemonServer::new(Path::new(&config_path), secret, admin_token, None, None)
+            .with_context(|| format!("loading config {config_path}"))?;
     server.run().await
 }
 
@@ -91,6 +89,26 @@ fn load_secret() -> Result<String> {
     }
     let legacy = PathBuf::from(&home).join(".rmd").join("webhook.secret");
     read_secret_file(&legacy)
+}
+
+fn load_admin_token() -> Result<Option<String>> {
+    if let Ok(s) = std::env::var("FLEET_HOOKD_ADMIN_TOKEN") {
+        let s = s.trim().to_string();
+        if !s.is_empty() {
+            return Ok(Some(s));
+        }
+    }
+    if let Ok(p) = std::env::var("FLEET_HOOKD_ADMIN_TOKEN_FILE") {
+        let p = p.trim();
+        if !p.is_empty() {
+            let s = std::fs::read_to_string(p)
+                .with_context(|| format!("reading FLEET_HOOKD_ADMIN_TOKEN_FILE {p}"))?;
+            let s = s.trim().to_string();
+            anyhow::ensure!(!s.is_empty(), "admin token file {p} is empty");
+            return Ok(Some(s));
+        }
+    }
+    Ok(None)
 }
 
 fn read_secret_file(path: &Path) -> Result<String> {

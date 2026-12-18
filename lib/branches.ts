@@ -29,13 +29,26 @@ export function forgetDefaultBranches(): void {
   defaults.clear();
 }
 
-/** Whether `branch` matches a rule's pattern (`*` is any run of characters). */
+/** Whether `branch` matches a rule's pattern (`*` is any run of characters, linear-time). */
 export function branchMatches(pattern: string, branch: string): boolean {
   if (!pattern.includes("*")) return pattern === branch;
-  const re = new RegExp(
-    `^${pattern.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`,
-  );
-  return re.test(branch);
+  let pi = 0, ti = 0, star = -1, match = 0;
+  while (ti < branch.length) {
+    if (pi < pattern.length && pattern[pi] === branch[ti]) {
+      pi++;
+      ti++;
+    } else if (pi < pattern.length && pattern[pi] === "*") {
+      star = pi++;
+      match = ti;
+    } else if (star !== -1) {
+      pi = star + 1;
+      ti = ++match;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === "*") pi++;
+  return pi === pattern.length;
 }
 
 /**

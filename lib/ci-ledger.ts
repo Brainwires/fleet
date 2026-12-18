@@ -122,6 +122,10 @@ const AUDIT_TEXT: readonly (readonly [keyof CiAuditRecord, number])[] = [
   ["url", 300],
 ];
 
+const GITHUB_URL_PREFIX = "https://github.com/";
+const safeGitHubUrl = (v: string | undefined): string | undefined =>
+  v && v.startsWith(GITHUB_URL_PREFIX) ? v : undefined;
+
 const OPS = new Set(["dispatch", "rerun", "cancel"]);
 const OUTCOMES = new Set(["failure", "completed", "expired"]);
 
@@ -140,7 +144,14 @@ function auditOf(r: Record<string, unknown>, owner: string, repo: string): CiAud
   };
   for (const [k, max] of AUDIT_TEXT) {
     const v = str(r[k], max);
-    if (v !== undefined) out[k] = v;
+    if (v !== undefined) {
+      if (k === "url") {
+        const safe = safeGitHubUrl(v);
+        if (safe !== undefined) out[k] = safe;
+      } else {
+        out[k] = v;
+      }
+    }
   }
   if (typeof r.inputs === "string") out.inputs = r.inputs.slice(0, 4000);
   if (r.deduped === true) out.deduped = true;
@@ -155,7 +166,7 @@ function noticeOf(r: Record<string, unknown>, owner: string, repo: string): CiNo
     return null;
   }
   const failed = Array.isArray(r.failed_jobs) ? r.failed_jobs : [];
-  const url = str(r.url, 300);
+  const url = safeGitHubUrl(str(r.url, 300));
   return {
     v: 1,
     kind: "notice",

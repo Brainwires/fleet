@@ -69,6 +69,12 @@ impl DaemonServer {
             None => None,
         };
 
+        if self.admin_token.is_none() {
+            warn!(
+                "FLEET_HOOKD_ADMIN_TOKEN / FLEET_HOOKD_ADMIN_TOKEN_FILE is unset; GET /state and POST /pools/{{name}}/pause|resume will reject all requests (fail-closed)"
+            );
+        }
+
         let state = AppState::new(self.config, self.secret, github, self.admin_token);
 
         // Lightweight local timer to expire warm-slot reservations and drain queued jobs

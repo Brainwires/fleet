@@ -901,7 +901,9 @@ export function asJob(v: unknown): GhJob | null {
   const j = v as Record<string, unknown> | null;
   if (!j || typeof j.id !== "number" || typeof j.run_id !== "number") return null;
   if (!isStr(j.name) || !isStr(j.status) || !isStr(j.created_at)) return null;
-  if (j.html_url !== undefined && j.html_url !== null && !isStr(j.html_url)) return null;
+  if (j.html_url !== undefined && j.html_url !== null) {
+    if (!isStr(j.html_url) || !j.html_url.startsWith("https://github.com/")) return null;
+  }
   if (j.labels !== undefined && !Array.isArray(j.labels)) return null;
   return j as unknown as GhJob;
 }

@@ -30,7 +30,12 @@ import {
   queueBlockersForRun,
   runEta,
 } from "./ax-helpers.ts";
-import { DEFAULT_SETTINGS, type FleetSettings, validateSettings } from "../lib/settings.ts";
+import {
+  DEFAULT_SETTINGS,
+  type FleetSettings,
+  repoWatched,
+  validateSettings,
+} from "../lib/settings.ts";
 import {
   type Allowlist,
   ArgError,
@@ -108,12 +113,17 @@ export interface CiDeps {
   readonly paths: CiPaths;
   readonly github: CiGitHub;
   readonly now: () => number;
-  /** A text file's content, or `null` when it can't be read. */
+  /** A text/JSON file's content, or `null` when it can't be read. */
   readonly readText: (path: string) => Promise<string | null>;
+  /** Tail-read a JSONL ledger file (up to CI_LEDGER_READ_MAX), defaulting to `readText`. */
+  readonly readTail?: (path: string) => Promise<string | null>;
   /** Append one line (with its newline) to a ledger file. */
   readonly append: (path: string, line: string) => Promise<void>;
   readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
+
+/** Maximum full JSON file size read by `fileDeps.readText` (32 MiB). */
+const CI_JSON_READ_MAX = 32 * 1024 * 1024;
 
 const join = (dir: string, name: string) => (dir.endsWith("/") ? dir + name : `${dir}/${name}`);
 /** The ledger's folder for `paths`: the runner scheduler's when given, else Fleet's data folder. */
@@ -122,9 +132,59 @@ export function ciLedgerDirOf(paths: Pick<CiPaths, "dataDir" | "runnersDir">): s
 }
 const enc = (ref: string) => ref.split("/").map(encodeURIComponent).join("/");
 
+/** Reject regex patterns known to trigger catastrophic backtracking (nested quantifiers / backrefs). */
+export function safeGrepPattern(pattern: string): boolean {
+  // Reject backreferences (\1..\9) and lookbehind/lookahead assertions.
+  if (/\\[1-9]|\(\?[=<!]/.test(pattern)) return false;
+  // Detect nested quantifiers: a group containing a quantifier (+, *, {m,n}) followed by a quantifier.
+  let depth = 0;
+  let inClass = false;
+  const groupHasQuantifier: boolean[] = [];
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i];
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (c === "]") inClass = false;
+      continue;
+    }
+    if (c === "[") {
+      inClass = true;
+      continue;
+    }
+    if (c === "(") {
+      depth++;
+      groupHasQuantifier.push(false);
+    } else if (c === ")" && depth > 0) {
+      const innerQuant = groupHasQuantifier.pop() ?? false;
+      depth--;
+      const next = pattern[i + 1];
+      const quantified = next === "+" || next === "*" || next === "{";
+      if (innerQuant && quantified) return false;
+      if ((innerQuant || quantified) && depth > 0) {
+        groupHasQuantifier[depth - 1] = true;
+      }
+    } else if ((c === "+" || c === "*" || c === "{") && depth > 0) {
+      groupHasQuantifier[depth - 1] = true;
+    }
+  }
+  return true;
+}
+
 /** The default Deno file access (the server's own, under its --allow-read / --allow-write). */
 export const fileDeps = {
   async readText(path: string): Promise<string | null> {
+    try {
+      const st = await Deno.stat(path);
+      if (!st.isFile || st.size > CI_JSON_READ_MAX) return null;
+      return await Deno.readTextFile(path);
+    } catch {
+      return null;
+    }
+  },
+  async readTail(path: string): Promise<string | null> {
     try {
       const st = await Deno.stat(path);
       if (st.size <= CI_LEDGER_READ_MAX) return await Deno.readTextFile(path);
@@ -227,10 +287,17 @@ export class CiTools {
     return parseAllowlist(await this.#json(this.deps.paths.allowlist));
   }
 
-  /** The audit ledger (the newest 2 MB). */
+  /** The audit ledger (rotated `.1` + current, tail-bounded). */
   async ledger(): Promise<CiAuditRecord[]> {
-    const text = await this.deps.readText(join(this.ledgerDir(), CI_AUDIT_FILE));
-    return text ? parseCiText(text).filter((r): r is CiAuditRecord => r.kind === "audit") : [];
+    const read = this.deps.readTail ?? this.deps.readText;
+    const base = join(this.ledgerDir(), CI_AUDIT_FILE);
+    const [older, cur] = await Promise.all([read(`${base}.1`), read(base)]);
+    const out: CiAuditRecord[] = [];
+    if (older) {
+      out.push(...parseCiText(older).filter((r): r is CiAuditRecord => r.kind === "audit"));
+    }
+    if (cur) out.push(...parseCiText(cur).filter((r): r is CiAuditRecord => r.kind === "audit"));
+    return out;
   }
 
   async ownership(): Promise<Map<number, CiOwnership>> {
@@ -291,6 +358,17 @@ export class CiTools {
     return out;
   }
 
+  /** Enforce Fleet's configured repo watch scope when `fleet-settings.json` defines one. */
+  async #assertWatchedRepo(repo: string): Promise<string> {
+    const s = await this.settings();
+    const scoped = s.owners.length > 0 || s.repos.allow.length > 0 ||
+      s.repos.pinned.length > 0 || s.repos.deny.length > 0;
+    if (scoped && !repoWatched(repo, s)) {
+      throw new Refusal(`${repo} is outside Fleet's configured repository scope`);
+    }
+    return repo;
+  }
+
   /**
    * The repo a call is about: `owner/name` as given, a bare name under the one watched owner, or the
    * run's repo from Fleet's cache.
@@ -298,17 +376,19 @@ export class CiTools {
   async resolveRepo(args: Json, runId?: number, jobId?: number): Promise<string> {
     const raw = optStr(args, "repo", 140);
     const snap = await this.snapshot();
-    if (raw?.includes("/")) return fullRepoArg(raw);
+    if (raw?.includes("/")) return await this.#assertWatchedRepo(fullRepoArg(raw));
     if (raw) {
       const owners = snap?.owners ?? [];
-      if (owners.length === 1) return fullRepoArg(`${owners[0]}/${raw}`);
+      if (owners.length === 1) {
+        return await this.#assertWatchedRepo(fullRepoArg(`${owners[0]}/${raw}`));
+      }
       throw new ArgError("repo must be owner/name (Fleet watches more than one owner)");
     }
     const hit = runId !== undefined
       ? snap?.runs.find((r) => r.run_id === runId)?.repo ??
         snap?.jobs.find((j) => j.run_id === runId)?.repo
       : snap?.jobs.find((j) => j.job_id === jobId)?.repo;
-    if (hit) return hit;
+    if (hit) return await this.#assertWatchedRepo(fullRepoArg(hit));
     throw new ArgError("repo is required (Fleet's cache doesn't hold this run / job)");
   }
 
@@ -416,6 +496,11 @@ export class CiTools {
     const maxMatches = Math.min(optInt(args, "max_matches") ?? 40, 200);
     let re: RegExp | null = null;
     if (grep) {
+      if (!safeGrepPattern(grep)) {
+        throw new ArgError(
+          "grep pattern is too complex (nested quantifiers, lookarounds, and backreferences are not allowed)",
+        );
+      }
       try {
         re = new RegExp(grep, optBool(args, "case_sensitive", false) ? "" : "i");
       } catch {
@@ -547,6 +632,7 @@ export class CiTools {
     const pruneSuperseded = optBool(args, "prune_superseded", false);
     const base = { owner, purpose, repo, workflow, ref, inputs: canonicalInputs(inputs) };
     try {
+      await this.#assertWatchedRepo(repo);
       const def = await this.repoDefault(repo, signal);
       const head = await this.#checkHead(repo, ref, expect, signal);
       const sha = head.sha;
@@ -1058,12 +1144,15 @@ export class CiTools {
     ) {
       return ` (superseded_by ${by} isn't a newer run of the same workflow on this branch at another commit)`;
     }
-    // The ref's path keeps a branch's slashes (train/4.24.1) as they are.
-    const ref = await this.deps.github.get<{ object?: { sha?: string } }>(
-      `/repos/${repo}/git/ref/heads/${run.head_branch ?? ""}`,
+    // The ref's path keeps a branch's slashes (train/4.24.1) while encoding special characters.
+    const ref = await this.deps.github.get<{ object?: { sha?: string } } | unknown[]>(
+      `/repos/${repo}/git/ref/heads/${enc(run.head_branch ?? "")}`,
       signal,
     );
-    if (ref.object?.sha === run.head_sha) return " (it is on the branch's tip)";
+    if (Array.isArray(ref) || typeof ref?.object?.sha !== "string") {
+      return " (couldn't verify the branch's tip)";
+    }
+    if (ref.object.sha === run.head_sha) return " (it is on the branch's tip)";
     return null;
   }
 

@@ -14,6 +14,8 @@ name: release
 on:
   push:
     tags: ["v*"]
+  release:
+    types: [published]
 
 permissions: {}
 
@@ -31,6 +33,7 @@ env:
 jobs:
   meta:
     name: version and notes
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     # runners-first: public repo; release artifacts build on GitHub-hosted runners only
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -40,20 +43,26 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - name: The tag matches deno.json's version
         id: version
         run: |
           version="${GITHUB_REF_NAME#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::invalid release version: $version"
+            exit 1
+          fi
           declared="$(jq -r .version deno.json)"
           if [ "$version" != "$declared" ]; then
             echo "::error::tag $GITHUB_REF_NAME, but deno.json's version is $declared"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Install denext
-        run: |
-          curl -fsSL https://denext.dev/install.sh | sh -s -- --no-modify-path
-          echo "$HOME/.denext/bin" >> "$GITHUB_PATH"
+      - name: Install denext (pinned & SHA-256 verified)
+        uses: ./.github/actions/install-denext
+        with:
+          version: ${{ env.DENEXT_VERSION }}
       - name: The release notes (CHANGELOG.md's section)
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -105,17 +114,10 @@ jobs:
           path: ${{ env.DENO_DIR }}
           key: deno-dir-${{ matrix.os }}-${{ env.DENEXT_VERSION }}-${{ hashFiles('deno.lock') }}
           restore-keys: deno-dir-${{ matrix.os }}-${{ env.DENEXT_VERSION }}-
-      - name: Install denext
-        if: runner.os != 'Windows'
-        run: |
-          curl -fsSL https://denext.dev/install.sh | sh -s -- --no-modify-path
-          echo "$HOME/.denext/bin" >> "$GITHUB_PATH"
-      - name: Install denext
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          irm https://denext.dev/install.ps1 | iex
-          "$HOME\.denext\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Install denext (pinned & SHA-256 verified)
+        uses: ./.github/actions/install-denext
+        with:
+          version: ${{ env.DENEXT_VERSION }}
       # A release build: FLEET_INTERNAL is never set here, so only the public grants are baked.
       - name: Package
         run: ${{ matrix.command }}
@@ -136,10 +138,10 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - name: Install denext
-        run: |
-          curl -fsSL https://denext.dev/install.sh | sh -s -- --no-modify-path
-          echo "$HOME/.denext/bin" >> "$GITHUB_PATH"
+      - name: Install denext (pinned & SHA-256 verified)
+        uses: ./.github/actions/install-denext
+        with:
+          version: ${{ env.DENEXT_VERSION }}
       # The self-contained plugin (scripts/plugin-tree.ts) with its servers bundled into dist/.
       - name: Stage the plugin in out/fleet/
         run: denext run -A scripts/plugin-tree.ts out/fleet --bundle
@@ -243,7 +245,7 @@ jobs:
             gh release download "$TAG" --pattern SHA256SUMS --dir ../old || true
             if [ -f ../old/SHA256SUMS ]; then
               for f in *; do
-                grep -v "  $f\$" ../old/SHA256SUMS > ../old/keep || true
+                awk -v f="$f" '$2 != f' ../old/SHA256SUMS > ../old/keep || true
                 mv ../old/keep ../old/SHA256SUMS
               done
               cat ../old/SHA256SUMS >> ../SHA256SUMS.new
@@ -266,13 +268,11 @@ jobs:
           fi
 
   # Fleet Monitor's images, multi-arch (linux/amd64, linux/arm64), pushed to GitHub's registry as
-  # ghcr.io/brainwires/fleet-hub and ghcr.io/brainwires/fleet-agent, tagged with the version and,
-  # for a release that isn't a pre-release, `latest`. The Dockerfiles cross-compile on the build
-  # platform; QEMU is there for any step that runs on the target's architecture.
+  # ghcr.io/brainwires/fleet-hub and ghcr.io/brainwires/fleet-agent ONLY once the draft release is
+  # published (so `:latest` and `/install.sh` never point at an unpublished/404 draft release).
   images:
     name: docker images
-    needs: [meta, draft]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'release' && github.event.action == 'published' && startsWith(github.event.release.tag_name, 'v')
     # runners-first: public repo; published images build on GitHub-hosted runners only
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -280,10 +280,13 @@ jobs:
       contents: read
       packages: write
     env:
-      VERSION: ${{ needs.meta.outputs.version }}
+      TAG: ${{ github.event.release.tag_name }}
       REPO_URL: ${{ github.server_url }}/${{ github.repository }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
       - name: QEMU and buildx
         run: |
           docker run --privileged --rm \
@@ -297,13 +300,20 @@ jobs:
         run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
       - name: Build and push fleet-hub and fleet-agent
         run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::invalid release version: $VERSION"
+            exit 1
+          fi
           for name in hub agent; do
             image="ghcr.io/brainwires/fleet-$name"
-            tags="-t $image:$VERSION"
-            case "$VERSION" in *-*) ;; *) tags="$tags -t $image:latest" ;; esac
-            # shellcheck disable=SC2086 # $tags is a list of -t options
+            tags=(-t "$image:$VERSION")
+            case "$VERSION" in *-*) ;; *) tags+=(-t "$image:latest") ;; esac
             docker buildx build --push \
               --platform linux/amd64,linux/arm64 \
+              --sbom=true \
+              --provenance=mode=max \
               -f "monitor/$name/Dockerfile" \
               --build-arg "VERSION=$VERSION" \
               --label "org.opencontainers.image.revision=$GITHUB_SHA" \
@@ -311,7 +321,7 @@ jobs:
               --annotation "index:org.opencontainers.image.licenses=MIT OR Apache-2.0" \
               --annotation "index:org.opencontainers.image.version=$VERSION" \
               --annotation "index:org.opencontainers.image.revision=$GITHUB_SHA" \
-              $tags .
+              "${tags[@]}" .
           done
       - name: Sign out
         if: always()

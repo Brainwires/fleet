@@ -70,7 +70,7 @@ import {
   startReceiver,
   tailSpool,
 } from "../lib/deno-hooks.ts";
-import { expandHome, settings } from "../lib/settings.ts";
+import { expandHome, preserveServerOnlySettings, settings } from "../lib/settings.ts";
 import { agentMachines, MACHINES_EVENT, type MachinesView } from "../lib/machines.ts";
 import { type MachinesStream, startMachinesStream } from "../lib/deno-machines.ts";
 import { alertNotifications } from "../lib/alerts.ts";
@@ -206,6 +206,7 @@ function start(host: DesktopExtensionHost): void {
   if (demo) machines = demoMachinesStream(demo);
   else startLive(service, host, dir);
   host.onAppQuit(async () => {
+    service?.stop();
     machines?.stop();
     clearTimeout(machinesPending);
     stopSpool?.();
@@ -701,7 +702,10 @@ export default defineDesktopExtension({
     /** New settings: validated, saved (0600) and applied; the problems when they don't validate. */
     saveSettings: {
       timeoutMs: 60_000,
-      handler: (raw: unknown) => svc().saveSettings(obj(raw).settings),
+      handler: (raw: unknown) => {
+        const s = svc();
+        return s.saveSettings(preserveServerOnlySettings(obj(raw).settings, s.settings()));
+      },
     },
     /** The token's account, scopes and organizations (the wizard's sign-in step). */
     tokenInfo: { timeoutMs: 60_000, handler: () => svc().tokenInfo() },

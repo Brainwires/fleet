@@ -6,6 +6,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "denext";
 import { type FleetEvent, isProblem } from "../lib/events.ts";
 import { shortRepo, shortRunner } from "../lib/format.ts";
+import { isGitHubUrl } from "./web-panel/github-browser.ts";
 
 /** A severity's glyph and label (never colour alone). */
 export const SEV_MARK: Record<FleetEvent["sev"], { glyph: string; label: string }> = {
@@ -240,7 +241,7 @@ function EventLine({ e, onOpen }: { e: FleetEvent; onOpen: (url: string) => void
           </>
         )}
       </span>
-      {e.url
+      {e.url && isGitHubUrl(e.url)
         ? (
           <a
             class="ev-link"

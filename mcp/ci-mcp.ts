@@ -781,6 +781,12 @@ export function parseSharedBudget(v: string | undefined): SharedBudget | null | 
   };
 }
 
+/** Reject paths that could inject extra Deno permission roots (`,`) or traverse (`..`). */
+function safeFlagPath(p: string): boolean {
+  if (!p || /[,\0\r\n]/.test(p)) return false;
+  return !p.split(/[\\/]/).includes("..");
+}
+
 /**
  * The paths from the arguments (`--data-dir` defaults to this OS's Fleet data folder, from the
  * environment variables already granted). Without `--runners-dir` every tool works: the ledger
@@ -789,6 +795,21 @@ export function parseSharedBudget(v: string | undefined): SharedBudget | null | 
 export function ciPathsFromArgs(args: readonly string[]): CiPaths | string {
   const dataDir = flag(args, "--data-dir") ?? fleetDataDir(Deno.build.os, grantedEnv);
   if (!dataDir) return USAGE;
+  const runnersDir = flag(args, "--runners-dir") ?? null;
+  const allowlist = flag(args, "--allowlist") ?? null;
+  const tunables = flag(args, "--tunables") ?? null;
+  for (
+    const [name, value] of [
+      ["--data-dir", dataDir],
+      ["--runners-dir", runnersDir],
+      ["--allowlist", allowlist],
+      ["--tunables", tunables],
+    ] as const
+  ) {
+    if (value !== null && !safeFlagPath(value)) {
+      return `${name} must not contain commas, control characters, or '..' segments\n${USAGE}`;
+    }
+  }
   const shared = parseSharedBudget(flag(args, "--shared-budget"));
   if (typeof shared === "string") return shared;
   const fullGates: FullGate[] = [];
@@ -799,9 +820,9 @@ export function ciPathsFromArgs(args: readonly string[]): CiPaths | string {
   }
   return {
     dataDir,
-    runnersDir: flag(args, "--runners-dir") ?? null,
-    allowlist: flag(args, "--allowlist") ?? null,
-    tunables: flag(args, "--tunables") ?? null,
+    runnersDir,
+    allowlist,
+    tunables,
     shared,
     fullGates,
   };
@@ -867,9 +888,11 @@ function liveDeps(paths: CiPaths): CiDeps {
     github: ciGitHub(),
     now: Date.now,
     readText: fileDeps.readText,
+    readTail: fileDeps.readTail,
     append: fileDeps.append,
-    sleep: (ms, signal) =>
-      new Promise((resolve) => {
+    sleep: (ms, signal) => {
+      if (signal?.aborted) return Promise.resolve();
+      return new Promise((resolve) => {
         const t = setTimeout(done, Math.max(0, ms));
         function done() {
           clearTimeout(t);
@@ -877,7 +900,8 @@ function liveDeps(paths: CiPaths): CiDeps {
           resolve();
         }
         signal?.addEventListener("abort", done, { once: true });
-      }),
+      });
+    },
   };
 }
 
@@ -892,7 +916,11 @@ if (import.meta.main) {
   }
   if (Deno.args.includes("--print-command")) {
     // The registration line: `{ "command": argv[0], "args": argv.slice(1) }` in an MCP config.
-    console.log(JSON.stringify(serverCommand(paths, new URL(import.meta.url).pathname)));
+    const selfPath = decodeURIComponent(new URL(import.meta.url).pathname);
+    const scriptPath = Deno.build.os === "windows" && /^\/[A-Za-z]:/.test(selfPath)
+      ? selfPath.slice(1)
+      : selfPath;
+    console.log(JSON.stringify(serverCommand(paths, scriptPath)));
     Deno.exit(0);
   }
   await serveStdio(new CiTools(liveDeps(paths)));

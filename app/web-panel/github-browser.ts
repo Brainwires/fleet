@@ -53,23 +53,42 @@ const QUIET_RELOAD_MS = 300;
 /** The site the view stays on: github.com (sign-in, 2FA and passkeys too) and its subdomains. */
 const GITHUB_HOST = "github.com";
 
-/** Whether Fleet may open `url` (its GitHub allowlist). */
+/** Whether Fleet may open `url` (its GitHub allowlist: https://github.com/ with no port/creds). */
 export function isGitHubUrl(url: string): boolean {
-  return url.startsWith(GITHUB_PREFIX);
+  if (!url.startsWith(GITHUB_PREFIX)) return false;
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" && u.hostname === GITHUB_HOST && u.port === "" &&
+      u.username === "" && u.password === "";
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `url` is a web URL (`http:` or `https:`) safe to hand off to the system browser. */
+function isHttpOrHttps(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" || u.protocol === "http:";
+  } catch {
+    return false;
+  }
 }
 
 /**
  * Whether the view may stay on `url`: GitHub's site over https (github.com, docs.github.com,
- * gist.github.com), or anything not a web page (about:blank).
+ * gist.github.com), or exact `about:blank`. Fails closed on any other scheme or malformed URL.
  */
-function staysInView(url: string): boolean {
-  if (!url.startsWith("https://") && !url.startsWith("http://")) return true;
+export function staysInView(url: string): boolean {
+  if (url === "about:blank") return true;
   try {
     const u = new URL(url);
-    if (u.protocol !== "https:" || u.port !== "" || u.username !== "") return false;
+    if (u.protocol !== "https:" || u.port !== "" || u.username !== "" || u.password !== "") {
+      return false;
+    }
     return u.hostname === GITHUB_HOST || u.hostname.endsWith(`.${GITHUB_HOST}`);
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -377,7 +396,7 @@ export class GitHubBrowser<O = unknown> {
   #leaveGitHub(view: WebViewHandle, url: string, committed: boolean, canGoBack: boolean): void {
     if (this.#handedOff !== url) {
       this.#handedOff = url;
-      this.#external(url);
+      if (isHttpOrHttps(url)) this.#external(url);
     }
     void view.stop().catch(() => {});
     if (!committed) return;

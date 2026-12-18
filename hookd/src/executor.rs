@@ -36,11 +36,33 @@ pub struct LauncherVerdict {
     pub aborted: bool,
 }
 
+/// Default credential env vars that must never leak into spawned child processes.
+const DEFAULT_SECRET_ENVS: &[&str] = &[
+    "FLEET_HOOKD_SECRET",
+    "FLEET_HOOKD_SECRET_FILE",
+    "RMD_CI_SECRET",
+    "RMD_CI_SECRET_FILE",
+    "FLEET_HOOKD_ADMIN_TOKEN",
+    "FLEET_HOOKD_ADMIN_TOKEN_FILE",
+    "FLEET_HOOKD_GITHUB_APP_KEY",
+    "FLEET_HOOKD_GITHUB_TOKEN",
+];
+
+fn scrub_secret_env(command: &mut Command, extra_secret_envs: &[String]) {
+    for key in DEFAULT_SECRET_ENVS {
+        command.env_remove(key);
+    }
+    for key in extra_secret_envs {
+        command.env_remove(key);
+    }
+}
+
 pub async fn execute_deployment(
     config: DeploymentConfig,
     vars: HashMap<String, String>,
     cancel: Arc<Mutex<bool>>,
     pgid: Arc<AtomicI32>,
+    extra_secret_envs: &[String],
 ) -> Result<()> {
     info!(
         "deployment starting in {:?} ({} command(s))",
@@ -64,6 +86,7 @@ pub async fn execute_deployment(
         );
 
         let mut command = Command::new(&cmd.cmd);
+        scrub_secret_env(&mut command, extra_secret_envs);
         command
             .args(&cmd.args)
             .current_dir(&config.working_dir)
@@ -95,11 +118,13 @@ pub async fn execute_pool_command(
     working_dir: &Path,
     cmd_config: &CommandConfig,
     vars: &HashMap<String, String>,
+    extra_secret_envs: &[String],
 ) -> Result<()> {
     let cmd = cmd_config.interpolate(vars);
     info!("pool launcher starting: {} {:?}", cmd.cmd, cmd.args);
 
     let mut command = Command::new(&cmd.cmd);
+    scrub_secret_env(&mut command, extra_secret_envs);
     command
         .args(&cmd.args)
         .current_dir(working_dir)
@@ -112,7 +137,11 @@ pub async fn execute_pool_command(
 
     let status = command.status().await?;
     if !status.success() {
-        bail!("pool launcher '{}' exited with {:?}", cmd.cmd, status.code());
+        bail!(
+            "pool launcher '{}' exited with {:?}",
+            cmd.cmd,
+            status.code()
+        );
     }
     Ok(())
 }
@@ -128,6 +157,7 @@ pub async fn execute_jit_launcher<F, Fut>(
     working_dir: &Path,
     cmd_config: &CommandConfig,
     vars: &HashMap<String, String>,
+    extra_secret_envs: &[String],
     ready_marker: &str,
     ready_timeout: Duration,
     on_ready: F,
@@ -140,6 +170,7 @@ where
     info!("jit launcher starting: {} {:?}", cmd.cmd, cmd.args);
 
     let mut command = Command::new(&cmd.cmd);
+    scrub_secret_env(&mut command, extra_secret_envs);
     command
         .args(&cmd.args)
         .current_dir(working_dir)
@@ -296,7 +327,8 @@ mod tests {
             config,
             HashMap::new(),
             cancel,
-            Arc::new(AtomicI32::new(0))
+            Arc::new(AtomicI32::new(0)),
+            &[],
         )
         .await
         .is_ok());
@@ -317,7 +349,8 @@ mod tests {
             config,
             HashMap::new(),
             cancel,
-            Arc::new(AtomicI32::new(0))
+            Arc::new(AtomicI32::new(0)),
+            &[],
         )
         .await
         .is_ok());
@@ -338,7 +371,8 @@ mod tests {
             config,
             HashMap::new(),
             cancel,
-            Arc::new(AtomicI32::new(0))
+            Arc::new(AtomicI32::new(0)),
+            &[],
         )
         .await
         .is_err());
@@ -358,6 +392,7 @@ mod tests {
             Path::new("/tmp"),
             &clean_cmd,
             &HashMap::new(),
+            &[],
             "DENEXT_RUNNER_READY",
             Duration::from_secs(5),
             || async { Ok(Some("JIT_SECRET".to_string())) },
@@ -380,6 +415,7 @@ mod tests {
             Path::new("/tmp"),
             &dirty_cmd,
             &HashMap::new(),
+            &[],
             "DENEXT_RUNNER_READY",
             Duration::from_secs(5),
             || async { Ok(Some("JIT_SECRET".to_string())) },
@@ -389,5 +425,68 @@ mod tests {
         assert!(v2.reached_ready);
         assert!(!v2.clean);
         assert_eq!(v2.exit_code, Some(6));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scrubs_hookd_secret_env_vars_from_child() {
+        std::env::set_var("FLEET_HOOKD_SECRET", "top-secret-webhook");
+        std::env::set_var("FLEET_HOOKD_ADMIN_TOKEN", "top-secret-admin");
+        std::env::set_var("FLEET_HOOKD_GITHUB_APP_KEY", "top-secret-pem");
+        std::env::set_var("CUSTOM_GH_APP_KEY", "custom-secret-pem");
+
+        let extra = vec!["CUSTOM_GH_APP_KEY".to_string()];
+        let check_script = "test -z \"$FLEET_HOOKD_SECRET\" && test -z \"$FLEET_HOOKD_ADMIN_TOKEN\" && test -z \"$FLEET_HOOKD_GITHUB_APP_KEY\" && test -z \"$CUSTOM_GH_APP_KEY\"";
+
+        let dep_cfg = DeploymentConfig {
+            working_dir: PathBuf::from("/tmp"),
+            commands: vec![CommandConfig {
+                cmd: "sh".to_string(),
+                args: vec!["-c".to_string(), check_script.to_string()],
+            }],
+        };
+        execute_deployment(
+            dep_cfg,
+            HashMap::new(),
+            Arc::new(Mutex::new(false)),
+            Arc::new(AtomicI32::new(0)),
+            &extra,
+        )
+        .await
+        .expect("deployment child should not inherit hookd secret env vars");
+
+        let pool_cmd = CommandConfig {
+            cmd: "sh".to_string(),
+            args: vec!["-c".to_string(), check_script.to_string()],
+        };
+        execute_pool_command(Path::new("/tmp"), &pool_cmd, &HashMap::new(), &extra)
+            .await
+            .expect("pool launcher child should not inherit hookd secret env vars");
+
+        let jit_cmd = CommandConfig {
+            cmd: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                format!("echo READY; read line; {check_script} && echo 'VERDICT: CLEAN'"),
+            ],
+        };
+        let v = execute_jit_launcher(
+            Path::new("/tmp"),
+            &jit_cmd,
+            &HashMap::new(),
+            &extra,
+            "READY",
+            Duration::from_secs(5),
+            || async { Ok(Some("JIT".to_string())) },
+        )
+        .await
+        .expect("jit launcher should succeed");
+        assert!(v.clean);
+        assert_eq!(v.exit_code, Some(0));
+
+        std::env::remove_var("FLEET_HOOKD_SECRET");
+        std::env::remove_var("FLEET_HOOKD_ADMIN_TOKEN");
+        std::env::remove_var("FLEET_HOOKD_GITHUB_APP_KEY");
+        std::env::remove_var("CUSTOM_GH_APP_KEY");
     }
 }

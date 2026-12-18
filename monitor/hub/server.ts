@@ -29,6 +29,7 @@ import {
   JOIN_TOKEN_MAX_TTL_S,
   MAX_AHEAD_MS,
   MAX_BODY_BYTES,
+  MAX_CLOCK_SKEW_MS,
   MAX_SAMPLE_AGE_MS,
   MAX_SAMPLES_PER_PUSH,
   NONCE_WINDOW_MS,
@@ -114,6 +115,12 @@ export class RateLimiter {
       for (const [k, v] of this.seen) {
         if (!v.some((t) => t > now - this.windowMs)) this.seen.delete(k);
       }
+      // If >10,000 keys are all active within the window, evict oldest entries to bound memory/CPU.
+      while (this.seen.size > 10_000) {
+        const oldest = this.seen.keys().next().value;
+        if (oldest === undefined) break;
+        this.seen.delete(oldest);
+      }
     }
     return true;
   }
@@ -141,6 +148,8 @@ export interface HubHandler {
   handle(req: Request, remoteAddr: string): Promise<Response>;
   /** Open live streams. */
   streams(): number;
+  /** Close all open SSE streams (for clean server shutdown). */
+  closeStreams(): void;
 }
 
 const enc = new TextEncoder();
@@ -177,17 +186,31 @@ export function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0 && x.length === y.length;
 }
 
+/** Maximum time to read a request body before aborting (mitigates slow-loris). */
+const BODY_READ_TIMEOUT_MS = 10_000;
+
 /** The request's body, at most `max` bytes (the header first, then the stream itself). */
-export async function readBody(req: Request, max: number): Promise<Uint8Array | "too_large"> {
+export async function readBody(
+  req: Request,
+  max: number,
+  timeoutMs = BODY_READ_TIMEOUT_MS,
+): Promise<Uint8Array | "too_large"> {
   const declared = Number(req.headers.get("content-length") ?? "0");
   if (Number.isFinite(declared) && declared > max) return "too_large";
   if (!req.body) return new Uint8Array();
   const chunks: Uint8Array[] = [];
   let size = 0;
   const reader = req.body.getReader();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      void reader.cancel().catch(() => {});
+      reject(new Error("body read timed out"));
+    }, timeoutMs);
+  });
   try {
     for (;;) {
-      const { value, done } = await reader.read();
+      const { value, done } = await Promise.race([reader.read(), deadline]);
       if (done) break;
       size += value.byteLength;
       if (size > max) {
@@ -197,6 +220,7 @@ export async function readBody(req: Request, max: number): Promise<Uint8Array | 
       chunks.push(value);
     }
   } finally {
+    if (timer !== undefined) clearTimeout(timer);
     reader.releaseLock();
   }
   const out = new Uint8Array(size);
@@ -365,6 +389,7 @@ export function agentView(
 
 export function createHandler(d: ServerDeps): HubHandler {
   const enrolls = new RateLimiter(ENROLL_RATE.max, ENROLL_RATE.windowMs);
+  const openStreams = new Set<() => void>();
   let streams = 0;
 
   const actorOf = (req: Request, fallback = "admin"): string => {
@@ -443,10 +468,8 @@ export function createHandler(d: ServerDeps): HubHandler {
     req: Request,
     path: string,
   ): Promise<{ ok: true; agent: AgentRow; body: Uint8Array } | { ok: false; res: Response }> {
-    const bytes = await readBody(req, MAX_BODY_BYTES);
-    if (bytes === "too_large") {
-      return { ok: false, res: fail(413, "too_large", `the body is over ${MAX_BODY_BYTES} bytes`) };
-    }
+    // Reject missing/malformed headers, unknown/revoked agents, and excessive clock skew
+    // BEFORE reading up to 1 MiB from the body.
     const parts = signedParts(req.headers);
     if (!parts) {
       return {
@@ -465,6 +488,16 @@ export function createHandler(d: ServerDeps): HubHandler {
     const key = await importPublicKey(agent.publicKey);
     if (!key) return { ok: false, res: fail(401, "revoked", "this agent was revoked") };
     const now = d.now();
+    if (Math.abs(now - parts.time) > MAX_CLOCK_SKEW_MS) {
+      return {
+        ok: false,
+        res: fail(401, "clock_skew", "the request's time is too far from the hub's"),
+      };
+    }
+    const bytes = await readBody(req, MAX_BODY_BYTES);
+    if (bytes === "too_large") {
+      return { ok: false, res: fail(413, "too_large", `the body is over ${MAX_BODY_BYTES} bytes`) };
+    }
     const v = await verifyRequest(key, parts, req.method, path, bytes, now);
     if (v === "clock_skew") {
       return {
@@ -530,7 +563,16 @@ export function createHandler(d: ServerDeps): HubHandler {
     const since = sinceText !== null && /^\d{1,16}$/.test(sinceText) ? Number(sinceText) : null;
     let unsubscribe: (() => void) | null = null;
     let timer: ReturnType<typeof setInterval> | undefined;
+    let closed = false;
+    let closer: (() => void) | null = null;
     const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      streams = Math.max(0, streams - 1);
+      if (closer) {
+        openStreams.delete(closer);
+        closer = null;
+      }
       unsubscribe?.();
       unsubscribe = null;
       if (timer !== undefined) clearInterval(timer);
@@ -539,7 +581,17 @@ export function createHandler(d: ServerDeps): HubHandler {
     const body = new ReadableStream<Uint8Array>({
       start: (ctl) => {
         streams++;
+        closer = () => {
+          cleanup();
+          try {
+            ctl.close();
+          } catch {
+            // already closed
+          }
+        };
+        openStreams.add(closer);
         const send = (event: string, data: unknown) => {
+          if (closed) return;
           try {
             ctl.enqueue(enc.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
           } catch {
@@ -556,11 +608,12 @@ export function createHandler(d: ServerDeps): HubHandler {
           }
         }
         send("alerts", d.alerts.document());
-        unsubscribe = d.bus.subscribe((f) => send(f.event, f.data));
-        timer = setInterval(machines, d.streamResendMs ?? STREAM_RESEND_MS);
+        if (!closed) {
+          unsubscribe = d.bus.subscribe((f) => send(f.event, f.data));
+          timer = setInterval(machines, d.streamResendMs ?? STREAM_RESEND_MS);
+        }
       },
       cancel: () => {
-        streams--;
         cleanup();
       },
     });
@@ -734,12 +787,20 @@ export function createHandler(d: ServerDeps): HubHandler {
     }
     if (path === "/install.sh" && req.method === "GET") {
       return new Response(installSh(d.version), {
-        headers: { "content-type": "text/x-shellscript; charset=utf-8" },
+        headers: {
+          "content-type": "text/x-shellscript; charset=utf-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        },
       });
     }
     if (path === "/install.ps1" && req.method === "GET") {
       return new Response(installPs1(d.version), {
-        headers: { "content-type": "text/plain; charset=utf-8" },
+        headers: {
+          "content-type": "text/plain; charset=utf-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        },
       });
     }
     if (path.startsWith(`${TELEMETRY_API}/`)) {
@@ -774,6 +835,9 @@ export function createHandler(d: ServerDeps): HubHandler {
       }
     },
     streams: () => streams,
+    closeStreams: () => {
+      for (const close of [...openStreams]) close();
+    },
   };
 }
 
@@ -792,6 +856,9 @@ export async function mintJoinToken(
     commands: ReturnType<typeof joinCommands>;
   }
 > {
+  if (name !== null && !AGENT_ID.test(name)) {
+    throw new Error("name: letters, digits, . _ + -, at most 100 characters");
+  }
   const token = `fj_${randomB64url(32)}`;
   const expiresAt = now + ttlS * 1000;
   d.store.mintJoinToken(await sha256Hex(enc.encode(token)), name, expiresAt, now);

@@ -12,7 +12,7 @@
  */
 
 const CONFIG = new URL("../.deno-desktop/config.json", import.meta.url);
-const CLI = "jsr:@denext/denext@^4.18.0/cli";
+const CLI = "jsr:@denext/denext@4.25.1/cli";
 
 async function readIfThere(url: URL): Promise<Uint8Array | null> {
   try {

@@ -23,7 +23,7 @@ trap '' PIPE
 
 CONTAINER_BIN="${CONTAINER_BIN:-docker}"
 STATE_DIR="${FLEET_HOOKD_STATE_DIR:-${HOME}/.fleet-hookd}"
-POOL="${FLEET_HOOKD_POOL:-linux}"
+POOL="${FLEET_HOOKD_POOL_NAME:-${FLEET_HOOKD_POOL:-linux}}"
 SLOT="${FLEET_HOOKD_SLOT:-1}"
 IMAGE=""
 CPUS="4"
@@ -47,22 +47,29 @@ log() {
   printf '%s docker-job: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
 }
 
+require_arg() {
+  if [ "$1" -lt 2 ]; then
+    log "missing value for $2"
+    exit 2
+  fi
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --pool) POOL="$2"; shift 2 ;;
-    --slot) SLOT="$2"; shift 2 ;;
-    --image) IMAGE="$2"; shift 2 ;;
-    --cpus) CPUS="$2"; shift 2 ;;
-    --mem) MEM="$2"; shift 2 ;;
-    --pids) PIDS="$2"; shift 2 ;;
-    --disk-floor) DISK_FLOOR_GB="$2"; shift 2 ;;
-    --network) NETWORK="$2"; shift 2 ;;
-    --work-dir) WORK_DIR="$2"; shift 2 ;;
-    --ready-marker) READY_MARKER="$2"; shift 2 ;;
-    --max-seconds) MAX_SECONDS="$2"; shift 2 ;;
+    --pool) require_arg $# "$1"; POOL="$2"; shift 2 ;;
+    --slot) require_arg $# "$1"; SLOT="$2"; shift 2 ;;
+    --image) require_arg $# "$1"; IMAGE="$2"; shift 2 ;;
+    --cpus) require_arg $# "$1"; CPUS="$2"; shift 2 ;;
+    --mem) require_arg $# "$1"; MEM="$2"; shift 2 ;;
+    --pids) require_arg $# "$1"; PIDS="$2"; shift 2 ;;
+    --disk-floor) require_arg $# "$1"; DISK_FLOOR_GB="$2"; shift 2 ;;
+    --network) require_arg $# "$1"; NETWORK="$2"; shift 2 ;;
+    --work-dir) require_arg $# "$1"; WORK_DIR="$2"; shift 2 ;;
+    --ready-marker) require_arg $# "$1"; READY_MARKER="$2"; shift 2 ;;
+    --max-seconds) require_arg $# "$1"; MAX_SECONDS="$2"; shift 2 ;;
     --sudo) JOB_SUDO=1; shift 1 ;;
-    --seccomp) SECCOMP="$2"; shift 2 ;;
-    --env) ENV_ARGS+=(-e "$2"); shift 2 ;;
+    --seccomp) require_arg $# "$1"; SECCOMP="$2"; shift 2 ;;
+    --env) require_arg $# "$1"; ENV_ARGS+=(-e "$2"); shift 2 ;;
     *) log "unknown argument: $1"; exit 2 ;;
   esac
 done
@@ -72,7 +79,7 @@ if [ -z "$IMAGE" ]; then
   exit 2
 fi
 
-mkdir -p "$STATE_DIR"
+mkdir -m 0700 -p "$STATE_DIR"
 LOCK_FILE="${STATE_DIR}/lock-${POOL}-${SLOT}"
 exec 9>"$LOCK_FILE"
 if command -v flock >/dev/null 2>&1; then
@@ -107,7 +114,7 @@ scrub_slot() {
 }
 
 free_gb() {
-  df -BG "${STATE_DIR}" 2>/dev/null | awk 'NR==2 { gsub(/G/, "", $4); print $4 }'
+  df -P -k "${STATE_DIR}" 2>/dev/null | awk 'NR==2 { printf "%d\n", int($4 / 1048576) }'
 }
 
 # Preflight: runtime available, image present, disk floor, clean slot.
@@ -135,7 +142,13 @@ fi
 
 "$CONTAINER_BIN" volume create --label "$LABEL" "$VOL" >/dev/null || exit 3
 
+CLEANED=0
 cleanup() {
+  if [ "$CLEANED" = "1" ]; then
+    return 0
+  fi
+  CLEANED=1
+  "$CONTAINER_BIN" stop -t 15 "$CNAME" >/dev/null 2>&1 || true
   "$CONTAINER_BIN" rm -f "$CNAME" >/dev/null 2>&1 || true
   if scrub_slot; then
     log "VERDICT: CLEAN"
@@ -144,6 +157,12 @@ cleanup() {
     exit "$RC_NOT_CLEAN"
   fi
 }
+
+on_signal() {
+  cleanup
+  exit 143
+}
+trap on_signal INT TERM HUP
 
 # Signal readiness and read JIT config (or ABORT) on stdin.
 printf '%s\n' "$READY_MARKER"
@@ -198,13 +217,23 @@ if [ "$JOB_SUDO" = "1" ]; then
     if [ "${#IMG_CMD[@]}" -gt 0 ]; then
       ENTRYPOINT_ARGS=(--entrypoint /usr/bin/setpriv)
       CMD_ARGS=(--inh-caps=-all --ambient-caps=-all -- "${IMG_CMD[@]}")
+    else
+      log "could not inspect image entrypoint/cmd under Podman --sudo; failing closed"
+      cleanup
+      exit 3
     fi
   fi
 fi
 
 # Run the ephemeral container; pass JIT config only via container stdin (never argv/env).
+# Redirect container stdout to stderr so untrusted job output cannot spoof launcher
+# protocol markers (`VERDICT: NOT CLEAN`, `READY_MARKER`) on stdout.
 RC=0
-printf '%s\n' "$JIT_CONFIG" | timeout --signal=TERM --kill-after=30 "$MAX_SECONDS" \
+(
+  JIT_PAYLOAD="$JIT_CONFIG"
+  unset JIT_CONFIG
+  printf '%s\n' "$JIT_PAYLOAD"
+) | timeout --signal=TERM --kill-after=30 "$MAX_SECONDS" \
   "$CONTAINER_BIN" run --rm -i --init \
     --name "$CNAME" \
     --label "$LABEL" \
@@ -212,13 +241,14 @@ printf '%s\n' "$JIT_CONFIG" | timeout --signal=TERM --kill-after=30 "$MAX_SECOND
     "${SECCOMP_ARGS[@]}" \
     --cpus "$CPUS" \
     --memory "$MEM" \
+    --memory-swap "$MEM" \
     --pids-limit "$PIDS" \
     -v "${VOL}:${WORK_DIR}" \
     "${ENV_ARGS[@]}" \
     "${NET_ARGS[@]}" \
     "${ENTRYPOINT_ARGS[@]}" \
     "$IMAGE" \
-    "${CMD_ARGS[@]}" || RC=$?
+    "${CMD_ARGS[@]}" >&2 || RC=$?
 
 unset JIT_CONFIG
 cleanup

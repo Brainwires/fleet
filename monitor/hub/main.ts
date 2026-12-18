@@ -138,19 +138,44 @@ export async function ensureAdminToken(path: string): Promise<void> {
   log(`admin token created: ${path}`);
 }
 
-async function readAdminToken(path: string): Promise<string | null> {
-  const text = (await readFileOrNull(path))?.trim() ?? "";
-  return ADMIN_TOKEN.test(text) ? text : null;
+function adminTokenReader(path: string): () => Promise<string | null> {
+  let cachedMtime = -1;
+  let cachedSize = -1;
+  let cached: string | null = null;
+  return async () => {
+    try {
+      const st = await Deno.stat(path);
+      const mtime = st.mtime?.getTime() ?? -1;
+      if (mtime === cachedMtime && st.size === cachedSize) return cached;
+      const text = (await Deno.readTextFile(path)).trim();
+      cachedMtime = mtime;
+      cachedSize = st.size;
+      cached = ADMIN_TOKEN.test(text) ? text : null;
+      return cached;
+    } catch {
+      cachedMtime = -1;
+      cachedSize = -1;
+      cached = null;
+      return null;
+    }
+  };
 }
 
-function auditAppender(dataDir: string): (entry: Record<string, unknown>) => void {
+function auditAppender(
+  dataDir: string,
+): { write: (entry: Record<string, unknown>) => void; flush: () => Promise<void> } {
   const path = `${dataDir.replace(/\/+$/, "")}/audit.jsonl`;
   let chain = Promise.resolve();
-  return (entry) => {
-    const line = `${JSON.stringify(entry)}\n`;
-    chain = chain.then(() => Deno.writeTextFile(path, line, { append: true, mode: 0o600 })).catch((
-      e,
-    ) => log(`audit: can't append to ${path}: ${e instanceof Error ? e.message : String(e)}`));
+  return {
+    write: (entry) => {
+      const line = `${JSON.stringify(entry)}\n`;
+      chain = chain.then(() => Deno.writeTextFile(path, line, { append: true, mode: 0o600 })).catch(
+        (
+          e,
+        ) => log(`audit: can't append to ${path}: ${e instanceof Error ? e.message : String(e)}`),
+      );
+    },
+    flush: () => chain,
   };
 }
 
@@ -173,7 +198,9 @@ export async function startHub(opts: StartOptions): Promise<RunningHub> {
   const cfg0 = live.current();
   const store = await openStore(cfg0);
   await ensureAdminToken(cfg0.adminTokenFile);
-  const audit = auditAppender(cfg0.dataDir);
+  const auditSink = auditAppender(cfg0.dataDir);
+  const audit = auditSink.write;
+  const readToken = adminTokenReader(cfg0.adminTokenFile);
   const bus = new Broadcaster();
   const config = () => live.current();
 
@@ -217,7 +244,7 @@ export async function startHub(opts: StartOptions): Promise<RunningHub> {
     store,
     config,
     configCheck: () => live.validateFile(Date.now()),
-    adminToken: () => readAdminToken(cfg0.adminTokenFile),
+    adminToken: readToken,
     now: Date.now,
     version: SERVER_VERSION,
     audit,
@@ -249,49 +276,63 @@ export async function startHub(opts: StartOptions): Promise<RunningHub> {
         `; ${Math.round(r.bytes / 1048576)} MB`,
     );
   });
-  const timers = [
-    setInterval(maintain, ROLLUP_MS),
-    setInterval(retention, RETENTION_MS),
-    setInterval(guard("alerts", () => engine.tick(store.agents())), ALERT_TICK_MS),
-    setInterval(guard("config", () => live.check(Date.now()).then(() => {})), CONFIG_CHECK_MS),
-  ];
-  await maintain();
-  await retention();
-
   const listen = opts.listen ?? { hostname: cfg0.listen.host, port: cfg0.listen.port };
   let tls: { cert: string; key: string } | null = null;
   if (cfg0.listen.cert && cfg0.listen.key) {
     const cert = await readFileOrNull(cfg0.listen.cert),
       key = await readFileOrNull(cfg0.listen.key);
     if (cert === null || key === null) {
+      store.close();
       throw new Error("listen.cert / listen.key: can't read the files");
     }
     tls = { cert, key };
   } else {
     log("WARNING: serving plain HTTP; put a TLS proxy in front or set listen.cert and listen.key");
   }
-  const server = Deno.serve(
-    {
-      hostname: listen.hostname,
-      port: listen.port,
-      ...(tls ?? {}),
-      onListen: ({ hostname, port }) =>
-        log(
-          `fleet-hub ${SERVER_VERSION} listening on ${
-            tls ? "https" : "http"
-          }://${hostname}:${port} (public URL ${cfg0.publicUrl})`,
+  await maintain();
+  await retention();
+  let server: Deno.HttpServer<Deno.NetAddr>;
+  try {
+    server = Deno.serve(
+      {
+        hostname: listen.hostname,
+        port: listen.port,
+        ...(tls ?? {}),
+        onListen: ({ hostname, port }) =>
+          log(
+            `fleet-hub ${SERVER_VERSION} listening on ${
+              tls ? "https" : "http"
+            }://${hostname}:${port} (public URL ${cfg0.publicUrl})`,
+          ),
+      },
+      (req, info) =>
+        handler.handle(
+          req,
+          info.remoteAddr.transport === "tcp" ? info.remoteAddr.hostname : "local",
         ),
-    },
-    (req, info) =>
-      handler.handle(req, info.remoteAddr.transport === "tcp" ? info.remoteAddr.hostname : "local"),
-  );
+    );
+  } catch (e) {
+    store.close();
+    throw e;
+  }
+  const timers = [
+    setInterval(maintain, ROLLUP_MS),
+    setInterval(retention, RETENTION_MS),
+    setInterval(guard("alerts", () => engine.tick(store.agents())), ALERT_TICK_MS),
+    setInterval(guard("config", () => live.check(Date.now()).then(() => {})), CONFIG_CHECK_MS),
+  ];
+  let stopped = false;
   return {
     addr: { hostname: server.addr.hostname, port: server.addr.port },
     config: live,
     store,
     shutdown: async () => {
+      if (stopped) return;
+      stopped = true;
       for (const t of timers) clearInterval(t);
+      handler.closeStreams();
       await server.shutdown();
+      await auditSink.flush();
       store.close();
     },
   };
@@ -299,7 +340,10 @@ export async function startHub(opts: StartOptions): Promise<RunningHub> {
 
 async function cmdServe(flags: Record<string, string>): Promise<void> {
   const hub = await startHub({ configPath: await configPath(flags) });
+  let stopping = false;
   const stop = async () => {
+    if (stopping) return;
+    stopping = true;
     log("shutting down");
     await hub.shutdown();
     Deno.exit(0);
@@ -321,13 +365,14 @@ async function cmdJoinToken(flags: Record<string, string>): Promise<void> {
   const live = await openConfig(await configPath(flags));
   const cfg = live.current();
   const store = await openStore(cfg);
+  const auditSink = auditAppender(cfg.dataDir);
   try {
     const r = await mintJoinToken(
       {
         store,
         config: () => cfg,
         version: SERVER_VERSION,
-        audit: auditAppender(cfg.dataDir),
+        audit: auditSink.write,
         log: () => {},
       },
       flags.name ?? null,
@@ -335,6 +380,7 @@ async function cmdJoinToken(flags: Record<string, string>): Promise<void> {
       Date.now(),
       "cli",
     );
+    await auditSink.flush();
     console.log(
       `Join token (single use, expires ${new Date(r.expiresAt).toISOString()}${
         r.name ? `, for ${r.name}` : ""
@@ -394,7 +440,9 @@ async function cmdRevoke(id: string | undefined, flags: Record<string, string>):
       console.log(`${id} was revoked already`);
       return;
     }
-    auditAppender(cfg.dataDir)({ at: now, actor: "cli", action: "revoke", agent: id });
+    const auditSink = auditAppender(cfg.dataDir);
+    auditSink.write({ at: now, actor: "cli", action: "revoke", agent: id });
+    await auditSink.flush();
     console.log(`${id} revoked; its next push is refused`);
   } finally {
     store.close();
