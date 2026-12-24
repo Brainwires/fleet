@@ -36,6 +36,8 @@ READY_MARKER="DENEXT_RUNNER_READY"
 MAX_SECONDS="21600"
 JOB_SUDO=0
 SECCOMP=""
+POLICY_FILE=""
+JOB_ORG=""
 ENV_ARGS=()
 
 RC_BUSY=5
@@ -69,6 +71,8 @@ while [ $# -gt 0 ]; do
     --max-seconds) require_arg $# "$1"; MAX_SECONDS="$2"; shift 2 ;;
     --sudo) JOB_SUDO=1; shift 1 ;;
     --seccomp) require_arg $# "$1"; SECCOMP="$2"; shift 2 ;;
+    --policy-file) require_arg $# "$1"; POLICY_FILE="$2"; shift 2 ;;
+    --job-org) require_arg $# "$1"; JOB_ORG="$2"; shift 2 ;;
     --env) require_arg $# "$1"; ENV_ARGS+=(-e "$2"); shift 2 ;;
     *) log "unknown argument: $1"; exit 2 ;;
   esac
@@ -143,6 +147,7 @@ fi
 "$CONTAINER_BIN" volume create --label "$LABEL" "$VOL" >/dev/null || exit 3
 
 CLEANED=0
+POLICY_TMP=""
 cleanup() {
   if [ "$CLEANED" = "1" ]; then
     return 0
@@ -150,6 +155,9 @@ cleanup() {
   CLEANED=1
   "$CONTAINER_BIN" stop -t 15 "$CNAME" >/dev/null 2>&1 || true
   "$CONTAINER_BIN" rm -f "$CNAME" >/dev/null 2>&1 || true
+  if [ -n "$POLICY_TMP" ]; then
+    rm -f "$POLICY_TMP" 2>/dev/null || true
+  fi
   if scrub_slot; then
     log "VERDICT: CLEAN"
   else
@@ -185,6 +193,37 @@ fi
 SECCOMP_ARGS=()
 if [ -n "$SECCOMP" ]; then
   SECCOMP_ARGS=(--security-opt "seccomp=${SECCOMP}")
+fi
+
+POLICY_MOUNT_ARGS=()
+if [ -n "$POLICY_FILE" ]; then
+  if [ ! -r "$POLICY_FILE" ]; then
+    log "policy file not readable: ${POLICY_FILE}"
+    cleanup
+    exit 3
+  fi
+  POLICY_TMP="${STATE_DIR}/policy-${POOL}-${SLOT}-$$.json"
+  if [ -n "$JOB_ORG" ] && command -v jq >/dev/null 2>&1; then
+    jq -ce --arg org "$JOB_ORG" '
+      with_entries(select(.key | startswith("_") | not))
+      | ([.owner] + (.owners // [])) as $allowed
+      | if ($allowed | any(.[]; ascii_downcase == ($org | ascii_downcase)))
+        then .owner = $org
+        else . end
+    ' "$POLICY_FILE" >"$POLICY_TMP" || {
+      log "failed to render policy from ${POLICY_FILE}"
+      cleanup
+      exit 3
+    }
+  else
+    cp "$POLICY_FILE" "$POLICY_TMP" || {
+      log "failed to copy policy from ${POLICY_FILE}"
+      cleanup
+      exit 3
+    }
+  fi
+  chmod 0644 "$POLICY_TMP"
+  POLICY_MOUNT_ARGS=(-v "${POLICY_TMP}:/usr/local/libexec/denext-ci/allowlist.json:ro,z")
 fi
 
 CAP_ARGS=(--cap-drop ALL --security-opt no-new-privileges)
@@ -244,6 +283,7 @@ RC=0
     --memory-swap "$MEM" \
     --pids-limit "$PIDS" \
     -v "${VOL}:${WORK_DIR}" \
+    "${POLICY_MOUNT_ARGS[@]}" \
     "${ENV_ARGS[@]}" \
     "${NET_ARGS[@]}" \
     "${ENTRYPOINT_ARGS[@]}" \
