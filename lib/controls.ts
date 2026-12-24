@@ -21,7 +21,7 @@
 //   reason; the scheduler refuses an unknown host (exit 2 / `404 not_found`).
 
 import { PR_EVENTS } from "./classify.ts";
-import { currentPools } from "./pools.ts";
+import { resolvePoolId } from "./pools.ts";
 import { duplicateDispatchPolicy, protectingRule } from "./branches.ts";
 import { type BranchRule, expandHome, repoWatched, type SchedulerControls } from "./settings.ts";
 import { ACTOR_RE, API_PREFIX, exitCodeFor, type RunnersClient } from "./runners-api.ts";
@@ -494,11 +494,11 @@ export interface PoolRequest {
 export function poolApiRequest(
   c: PoolControl,
 ): { ok: true; request: PoolRequest } | { ok: false; message: string } {
-  const known = (p: string) => currentPools().some((x) => x.id === p);
   const path = (pool: string, verb: string) => `/api/v1/pools/${encodeURIComponent(pool)}/${verb}`;
   switch (c.kind) {
     case "pause": {
-      if (!known(c.pool)) return { ok: false, message: `unknown pool "${c.pool}"` };
+      const pool = resolvePoolId(c.pool);
+      if (!pool) return { ok: false, message: `unknown pool "${c.pool}"` };
       if (!PAUSE_SECONDS.includes(c.seconds as typeof PAUSE_SECONDS[number])) {
         return { ok: false, message: `a pause is ${PAUSE_SECONDS.join(", ")} seconds` };
       }
@@ -507,25 +507,27 @@ export function poolApiRequest(
         ok: true,
         request: {
           method: "POST",
-          path: path(c.pool, "pause"),
+          path: path(pool, "pause"),
           body: { seconds: c.seconds, reason: reason ? `fleet: ${reason}` : "fleet" },
-          message: pauseText(c.pool, c.seconds),
+          message: pauseText(pool, c.seconds),
           confirmLabel: "Pause pool",
         },
       };
     }
-    case "resume":
-      if (!known(c.pool)) return { ok: false, message: `unknown pool "${c.pool}"` };
+    case "resume": {
+      const pool = resolvePoolId(c.pool);
+      if (!pool) return { ok: false, message: `unknown pool "${c.pool}"` };
       return {
         ok: true,
         request: {
           method: "POST",
-          path: path(c.pool, "resume"),
+          path: path(pool, "resume"),
           body: {},
-          message: resumeText(c.pool),
+          message: resumeText(pool),
           confirmLabel: "Resume pool",
         },
       };
+    }
     case "restart-scheduler":
       return { ok: false, message: "the runners API has no scheduler restart" };
     case "watchdog-pass":
@@ -539,10 +541,10 @@ export function poolCommand(
   paths: PoolPaths,
   uid: number,
 ): { ok: true; command: PoolCommand } | { ok: false; message: string } {
-  const known = (p: string) => currentPools().some((x) => x.id === p);
   switch (c.kind) {
     case "pause": {
-      if (!known(c.pool)) return { ok: false, message: `unknown pool "${c.pool}"` };
+      const pool = resolvePoolId(c.pool);
+      if (!pool) return { ok: false, message: `unknown pool "${c.pool}"` };
       if (!PAUSE_SECONDS.includes(c.seconds as typeof PAUSE_SECONDS[number])) {
         return { ok: false, message: `a pause is ${PAUSE_SECONDS.join(", ")} seconds` };
       }
@@ -552,27 +554,29 @@ export function poolCommand(
         command: {
           program: paths.pausePool,
           args: [
-            c.pool,
+            pool,
             "--seconds",
             String(c.seconds),
             ...(reason ? [`fleet: ${reason}`] : ["fleet"]),
           ],
-          message: pauseText(c.pool, c.seconds),
+          message: pauseText(pool, c.seconds),
           confirmLabel: "Pause pool",
         },
       };
     }
-    case "resume":
-      if (!known(c.pool)) return { ok: false, message: `unknown pool "${c.pool}"` };
+    case "resume": {
+      const pool = resolvePoolId(c.pool);
+      if (!pool) return { ok: false, message: `unknown pool "${c.pool}"` };
       return {
         ok: true,
         command: {
           program: paths.pausePool,
-          args: ["--resume", c.pool],
-          message: resumeText(c.pool),
+          args: ["--resume", pool],
+          message: resumeText(pool),
           confirmLabel: "Resume pool",
         },
       };
+    }
     case "restart-scheduler":
       if (!paths.launchdLabel) return { ok: false, message: "no scheduler to restart here" };
       if (!Number.isInteger(uid) || uid < 0) return { ok: false, message: "no user id" };

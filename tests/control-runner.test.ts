@@ -237,3 +237,54 @@ Deno.test("dry run: the dialog shows and says so; nothing is sent even when conf
   assertEquals(pool.ok, false);
   assertEquals(ran, []);
 });
+
+Deno.test("pool and host controls: await onStateChanged on success; skip it on failure or cancel", async () => {
+  const { runHostControl } = await import("../lib/control-runner.ts");
+  const s = await setup();
+  const order: string[] = [];
+  const deps = {
+    ...s.deps,
+    poolPaths: { ...TEST_POOL_PATHS, drainHost: "/opt/test-ops/drain-host.sh" },
+    uid: 501,
+    runProgram: (p: string, a: readonly string[]) => {
+      order.push(`run:${p.split("/").at(-1)}:${a.join(",")}`);
+      return Promise.resolve({ code: 0, out: "ok\n" });
+    },
+    onStateChanged: async (kind: string) => {
+      await Promise.resolve();
+      order.push(`refresh:${kind}`);
+    },
+  };
+  const wd = await runPoolControl(deps, { kind: "watchdog-pass" });
+  assert(wd.ok);
+  assertEquals(order, ["run:watchdog.sh:", "refresh:watchdog-pass"]);
+
+  order.length = 0;
+  const res = await runPoolControl(deps, { kind: "resume", pool: "win-amd64" });
+  assert(res.ok);
+  assertEquals(order, ["run:pause-pool.sh:--resume,win-amd64", "refresh:resume"]);
+
+  order.length = 0;
+  const drain = await runHostControl(deps, { kind: "drain", host: "host-a", reason: "maint" });
+  assert(drain.ok);
+  assertEquals(order, [
+    "run:drain-host.sh:host-a,--reason,maint,--actor,fleet",
+    "refresh:drain",
+  ]);
+
+  // Failure or cancel must not trigger onStateChanged.
+  order.length = 0;
+  const fail = await runPoolControl(
+    { ...deps, runProgram: () => Promise.resolve({ code: 1, out: "boom" }) },
+    { kind: "watchdog-pass" },
+  );
+  assertEquals(fail.ok, false);
+  assertEquals(order, []);
+
+  const cancelled = await runPoolControl(
+    { ...deps, confirm: () => Promise.resolve(1) },
+    { kind: "watchdog-pass" },
+  );
+  assertEquals(cancelled.ok, false);
+  assertEquals(order, []);
+});

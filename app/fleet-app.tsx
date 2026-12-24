@@ -19,14 +19,8 @@ import { type MachinesApi, MachinesView } from "./machines-view.tsx";
 import type { RoutingApi } from "./routing-form.tsx";
 import type { MachinesView as MachinesViewData } from "../lib/machines.ts";
 import { FleetView } from "./fleet-view.tsx";
-import {
-  type ControlRequest,
-  DispatchPanel,
-  type HostRequest,
-  type PoolRequest,
-} from "./controls.tsx";
+import { DispatchPanel, useControlState } from "./controls.tsx";
 import { hostStates } from "../lib/pool-state.ts";
-import type { ControlResult } from "../lib/control-runner.ts";
 import { TokenScreen } from "./token-screen.tsx";
 import { type MachineInfo, type SettingsApi, SettingsView, SetupWizard } from "./settings-view.tsx";
 import type { FleetSettings } from "../lib/settings.ts";
@@ -152,10 +146,8 @@ export function FleetApp() {
   );
   /** Which settings screen shows over the main view. */
   const [screen, setScreen] = useState<"main" | "settings" | "wizard" | "machines">("main");
-  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [dispatching, setDispatching] = useState(false);
   const [repos, setRepos] = useState<string[]>([]);
-  const busy = useRef(false);
   /** The pool detail screen (`null`: the dashboard), its range and its data. */
   const [detailPool, setDetailPool] = useState<string | null>(null);
   const [range, setRange] = useState<HistoryRange>("24h");
@@ -228,20 +220,6 @@ export function FleetApp() {
     [browser],
   );
 
-  /** Run a control: the backend checks it and asks in a system dialog; show its outcome. */
-  const act = useCallback(async (call: () => Promise<ControlResult>) => {
-    if (busy.current) return;
-    busy.current = true;
-    try {
-      const r = await call();
-      // A dialog the user dismissed is no news.
-      if (!(r.ok === false && r.cancelled)) setMessage({ ok: r.ok, text: r.message });
-    } catch (err) {
-      setMessage({ ok: false, text: errorText(err) });
-    } finally {
-      busy.current = false;
-    }
-  }, []);
   const lastSeq = useRef(0);
   const fetching = useRef(false);
 
@@ -296,6 +274,21 @@ export function FleetApp() {
       setDetailError(errorText(err));
     }
   }, []);
+  const refreshAfterControl = useCallback(async () => {
+    await read();
+    if (wanted.current.pool !== null) {
+      setDetailError("");
+      await loadDetail(wanted.current.pool, wanted.current.range);
+    }
+  }, [read, loadDetail]);
+  const controls = useControlState({
+    control: (c) => fleet.control(c),
+    poolControl: (c) => fleet.poolControl(c),
+    hostControl: (c) => fleet.hostControl(c),
+    alertControl: (c) => fleet.alertControl(c),
+    onAfterSuccess: refreshAfterControl,
+    formatError: errorText,
+  });
   useEffect(() => {
     if (detailPool === null) return;
     setDetail((d) => (d && d.pool === detailPool && d.range === range ? d : null));
@@ -500,14 +493,15 @@ export function FleetApp() {
         logs={LOGS}
         controls={pools.pools
           ? {
-            onControl: (c: ControlRequest) => void act(() => fleet.control(c)),
-            onPool: (c: PoolRequest) => void act(() => fleet.poolControl(c)),
-            ...(pools.drain
-              ? { onHost: (c: HostRequest) => void act(() => fleet.hostControl(c)) }
-              : {}),
-            message,
+            onControl: controls.onControl,
+            onPool: controls.onPool,
+            ...(pools.drain ? { onHost: controls.onHost } : {}),
+            pendingPools: controls.pendingPools,
+            pendingHosts: controls.pendingHosts,
+            pendingScheduler: controls.pendingScheduler,
+            message: controls.message,
           }
-          : { onControl: (c: ControlRequest) => void act(() => fleet.control(c)), message }}
+          : { onControl: controls.onControl, message: controls.message }}
       />,
     );
   }
@@ -521,8 +515,8 @@ export function FleetApp() {
         initialTab={pools.machines ? "machines" : "routing"}
         onBack={() => setScreen("main")}
         hosts={hostStates(snap.pools.map((p) => p.start))}
-        onAlert={(c) => void act(() => fleet.alertControl(c))}
-        message={message}
+        onAlert={controls.onAlert}
+        message={controls.message}
       />
     );
   }
@@ -555,18 +549,21 @@ export function FleetApp() {
         setDetailPool(pool);
       }}
       controls={{
-        onControl: (c: ControlRequest) => void act(() => fleet.control(c)),
+        onControl: controls.onControl,
         ...(pools.pools
           ? {
-            onPool: (c: PoolRequest) => void act(() => fleet.poolControl(c)),
+            onPool: controls.onPool,
             scheduler: { restart: pools.restart !== false, watchdog: pools.watchdog !== false },
+            pendingPools: controls.pendingPools,
+            pendingHosts: controls.pendingHosts,
+            pendingScheduler: controls.pendingScheduler,
           }
           : {}),
         onDispatch: () => {
           setDispatching(true);
           void fleet.repos().then(setRepos).catch(() => {});
         },
-        message,
+        message: controls.message,
       }}
       dispatchPanel={dispatching
         ? (
@@ -574,7 +571,7 @@ export function FleetApp() {
             api={{
               repos,
               workflows: (r) => fleet.workflows({ repo: r }),
-              submit: (c) => void act(() => fleet.control(c)),
+              submit: controls.onControl,
               close: () => setDispatching(false),
             }}
           />
@@ -584,6 +581,8 @@ export function FleetApp() {
         setRefreshing(true);
         try {
           setSnap(await fleet.refresh());
+          setError("");
+          controls.clearError();
         } catch (err) {
           setError(errorText(err));
         } finally {

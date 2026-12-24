@@ -2,7 +2,9 @@
 // The controls' page side: small buttons that ask the backend, which applies the guardrails and asks
 // for confirmation in the OS's own dialog before anything happens. The page never talks to GitHub.
 
-import { useState } from "denext";
+import { useCallback, useRef, useState } from "denext";
+import type { AlertRequest } from "../lib/alerts.ts";
+import type { ControlResult } from "../lib/control-runner.ts";
 import type { DispatchInput } from "../lib/controls.ts";
 import { shortRepo } from "../lib/format.ts";
 import { type HostState, releaseText, upgradePending } from "../lib/pool-state.ts";
@@ -31,6 +33,23 @@ export type HostRequest =
   | { kind: "drain"; host: string; reason?: string }
   | { kind: "resume"; host: string };
 
+/** A pool's in-flight transition (shown as a badge and disabled button while running). */
+export type PoolPendingState = "pausing" | "resuming" | "draining" | "transitioning";
+
+/** A host's in-flight transition. */
+export type HostPendingState = "draining" | "resuming";
+
+/** A scheduler-wide command currently in flight. */
+export type SchedulerPendingState = "watchdog-pass" | "restart-scheduler";
+
+/** Badge and button text for each pool transition state. */
+export const POOL_PENDING_TEXT: Readonly<Record<PoolPendingState, string>> = {
+  pausing: "Pausing…",
+  resuming: "Resuming…",
+  draining: "Draining…",
+  transitioning: "Transitioning…",
+};
+
 /** The control handlers the view gets (absent: no controls shown). */
 export interface ControlHandlers {
   readonly onControl: (c: ControlRequest) => void;
@@ -43,6 +62,140 @@ export interface ControlHandlers {
   readonly onDispatch?: () => void;
   /** The last control's outcome. */
   readonly message?: { readonly ok: boolean; readonly text: string } | null;
+  /** Per-pool transitions currently in flight (pool id → pending state). */
+  readonly pendingPools?: Readonly<Record<string, PoolPendingState>>;
+  /** Per-host transitions currently in flight (host id → pending state). */
+  readonly pendingHosts?: Readonly<Record<string, HostPendingState>>;
+  /** Scheduler-wide command currently in flight (`watchdog-pass` / `restart-scheduler`). */
+  readonly pendingScheduler?: SchedulerPendingState | null;
+}
+
+/** Backend calls driven by {@linkcode useControlState}. */
+export interface ControlStateDeps {
+  readonly control: (c: ControlRequest) => Promise<ControlResult>;
+  readonly poolControl: (c: PoolRequest) => Promise<ControlResult>;
+  readonly hostControl: (c: HostRequest) => Promise<ControlResult>;
+  readonly alertControl?: (c: AlertRequest) => Promise<ControlResult>;
+  /** Called immediately after a control succeeds so pool and snapshot state refresh before clearing pending UI. */
+  readonly onAfterSuccess?: () => Promise<void>;
+  readonly formatError?: (err: unknown) => string;
+}
+
+const defaultError = (err: unknown): string => {
+  const e = err as { message?: unknown } | null;
+  return typeof e?.message === "string" ? e.message : String(err);
+};
+
+/**
+ * Shared control runner state for the window: serializes confirmations, tracks per-pool, per-host
+ * and scheduler-wide transitioning badges while commands are in flight, immediately refreshes state
+ * on completion, and clears stale error banners when a new action starts or succeeds.
+ */
+export function useControlState(deps: ControlStateDeps) {
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [pendingPools, setPendingPools] = useState<Record<string, PoolPendingState>>({});
+  const [pendingHosts, setPendingHosts] = useState<Record<string, HostPendingState>>({});
+  const [pendingScheduler, setPendingScheduler] = useState<SchedulerPendingState | null>(null);
+  const busy = useRef(false);
+  const depsRef = useRef(deps);
+  depsRef.current = deps;
+
+  const clearError = useCallback(() => {
+    setMessage((m) => (m && !m.ok ? null : m));
+  }, []);
+
+  const run = useCallback(async (
+    call: () => Promise<ControlResult>,
+    before?: () => void,
+    after?: () => void,
+  ) => {
+    if (busy.current) return;
+    busy.current = true;
+    setMessage((m) => (m && !m.ok ? null : m));
+    before?.();
+    try {
+      const r = await call();
+      if (r.ok) {
+        try {
+          await depsRef.current.onAfterSuccess?.();
+        } catch {
+          // Best-effort refresh; keep the control's own success outcome.
+        }
+        setMessage({ ok: true, text: r.message });
+      } else if (!r.cancelled) {
+        setMessage({ ok: false, text: r.message });
+      }
+    } catch (err) {
+      const fmt = depsRef.current.formatError ?? defaultError;
+      setMessage({ ok: false, text: fmt(err) });
+    } finally {
+      after?.();
+      busy.current = false;
+    }
+  }, []);
+
+  const onControl = useCallback((c: ControlRequest) => {
+    void run(() => depsRef.current.control(c));
+  }, [run]);
+
+  const onPool = useCallback((c: PoolRequest) => {
+    if (c.kind === "pause" || c.kind === "resume") {
+      const pool = c.pool;
+      const state: PoolPendingState = c.kind === "pause" ? "pausing" : "resuming";
+      void run(
+        () => depsRef.current.poolControl(c),
+        () => setPendingPools((prev) => ({ ...prev, [pool]: state })),
+        () =>
+          setPendingPools((prev) => {
+            if (!(pool in prev)) return prev;
+            const next = { ...prev };
+            delete next[pool];
+            return next;
+          }),
+      );
+      return;
+    }
+    const kind: SchedulerPendingState = c.kind;
+    void run(
+      () => depsRef.current.poolControl(c),
+      () => setPendingScheduler(kind),
+      () => setPendingScheduler((cur) => (cur === kind ? null : cur)),
+    );
+  }, [run]);
+
+  const onHost = useCallback((c: HostRequest) => {
+    const host = c.host;
+    const state: HostPendingState = c.kind === "drain" ? "draining" : "resuming";
+    void run(
+      () => depsRef.current.hostControl(c),
+      () => setPendingHosts((prev) => ({ ...prev, [host]: state })),
+      () =>
+        setPendingHosts((prev) => {
+          if (!(host in prev)) return prev;
+          const next = { ...prev };
+          delete next[host];
+          return next;
+        }),
+    );
+  }, [run]);
+
+  const onAlert = useCallback((c: AlertRequest) => {
+    const fn = depsRef.current.alertControl;
+    if (!fn) return;
+    void run(() => fn(c));
+  }, [run]);
+
+  return {
+    message,
+    pendingPools,
+    pendingHosts,
+    pendingScheduler,
+    clearError,
+    onControl,
+    onPool,
+    onHost,
+    onAlert,
+  };
 }
 
 /** A run's buttons. */
@@ -81,14 +234,26 @@ export function RunControls(
 
 /** A pool card's buttons (the runner scheduler integration only). */
 export function PoolControls(
-  { pool, paused, onPool }: { pool: string; paused: boolean; onPool: (c: PoolRequest) => void },
+  { pool, paused, pending, onPool }: {
+    pool: string;
+    paused: boolean;
+    pending?: PoolPendingState | null;
+    onPool: (c: PoolRequest) => void;
+  },
 ) {
   const [seconds, setSeconds] = useState(180);
+  const busy = pending != null;
   return paused
     ? (
       <span class="ctl-group">
-        <button type="button" class="ctl" onClick={() => onPool({ kind: "resume", pool })}>
-          Resume
+        <button
+          type="button"
+          class="ctl"
+          disabled={busy}
+          aria-busy={busy || undefined}
+          onClick={() => onPool({ kind: "resume", pool })}
+        >
+          {pending ? POOL_PENDING_TEXT[pending] : "Resume"}
         </button>
       </span>
     )
@@ -97,10 +262,12 @@ export function PoolControls(
         <button
           type="button"
           class="ctl"
+          disabled={busy}
+          aria-busy={busy || undefined}
           title="Pause launches (the script's own expiry still applies)"
           onClick={() => onPool({ kind: "pause", pool, seconds })}
         >
-          Pause
+          {pending ? POOL_PENDING_TEXT[pending] : "Pause"}
         </button>
         <span class="ctl-seg" role="group" aria-label="Pause for">
           {[60, 120, 180].map((s) => (
@@ -109,6 +276,7 @@ export function PoolControls(
               type="button"
               class={`ctl ctl-dur${seconds === s ? " is-on" : ""}`}
               aria-pressed={seconds === s}
+              disabled={busy}
               title={`Pause for ${s} seconds`}
               onClick={() => setSeconds(s)}
             >
@@ -153,23 +321,27 @@ export function HostBadges({ host }: { host: HostState }) {
 
 /** A host's buttons: Drain host with an optional reason, or Resume host while it drains. */
 export function HostControls(
-  { host, draining, onHost }: {
+  { host, draining, pending, onHost }: {
     host: string;
     draining: boolean;
+    pending?: HostPendingState | null;
     onHost: (c: HostRequest) => void;
   },
 ) {
   const [reason, setReason] = useState("");
+  const busy = pending != null;
   return draining
     ? (
       <span class="ctl-group">
         <button
           type="button"
           class="ctl"
+          disabled={busy}
+          aria-busy={busy || undefined}
           title={`Launch jobs on ${host}'s pools again`}
           onClick={() => onHost({ kind: "resume", host })}
         >
-          Resume host
+          {pending === "resuming" ? "Resuming host…" : busy ? "Transitioning…" : "Resume host"}
         </button>
       </span>
     )
@@ -181,17 +353,20 @@ export function HostControls(
           placeholder="reason (optional)"
           aria-label={`Why drain ${host}`}
           maxLength={300}
+          disabled={busy}
           value={reason}
           onInput={(e) => setReason((e.target as HTMLInputElement).value)}
         />
         <button
           type="button"
           class="ctl ctl-danger"
+          disabled={busy}
+          aria-busy={busy || undefined}
           title={`Running jobs finish; nothing new launches on ${host}'s pools until you resume it`}
           onClick={() =>
             onHost({ kind: "drain", host, ...(reason.trim() ? { reason: reason.trim() } : {}) })}
         >
-          Drain host
+          {pending === "draining" ? "Draining host…" : busy ? "Transitioning…" : "Drain host"}
         </button>
       </span>
     );

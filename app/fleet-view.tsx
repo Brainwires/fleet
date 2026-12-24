@@ -17,7 +17,13 @@ import {
   shortRunner,
 } from "../lib/format.ts";
 import { EventLog } from "./event-log.tsx";
-import { type ControlHandlers, PoolControls, RunControls } from "./controls.tsx";
+import {
+  type ControlHandlers,
+  POOL_PENDING_TEXT,
+  PoolControls,
+  type PoolPendingState,
+  RunControls,
+} from "./controls.tsx";
 import type { FinishedJob, JobRow, PoolCard, RepoGroup, RunGroup, Snapshot } from "../lib/model.ts";
 import { type FreshState, sourceLine, statusFreshness } from "../lib/status-line.ts";
 import { drainText, startLine } from "../lib/pool-state.ts";
@@ -191,12 +197,14 @@ function onControl(target: EventTarget | null): boolean {
 }
 
 function PoolCardView(
-  { pool, now, onPool, runners, onOpen, onDetail, stale }: {
+  { pool, now, onPool, pending, runners, onOpen, onDetail, stale }: {
     pool: PoolCard;
     now: number;
     /** Polls are failing: the card is the last good poll's view, not current. */
     stale?: string | null;
     onPool?: ControlHandlers["onPool"];
+    /** In-flight pause / resume / drain transition for this pool. */
+    pending?: PoolPendingState | null;
     runners: readonly RunnerEntry[];
     onOpen: (u: string) => void;
     onDetail?: () => void;
@@ -222,9 +230,11 @@ function PoolCardView(
   const Tag = github ? "div" : "li";
   return (
     <Tag
-      class={`pool pool-${pool.state}${github ? " pool-github" : ""}${
-        expanded && !github ? " pool-open" : ""
-      }${onDetail ? " pool-clickable" : ""}${stale ? " pool-stale" : ""}`}
+      class={`pool pool-${pool.state}${pending ? " pool-transitioning" : ""}${
+        github ? " pool-github" : ""
+      }${expanded && !github ? " pool-open" : ""}${onDetail ? " pool-clickable" : ""}${
+        stale ? " pool-stale" : ""
+      }`}
       title={stale ?? undefined}
       onClick={onDetail
         ? (e) => {
@@ -246,8 +256,14 @@ function PoolCardView(
             </button>
           )
           : <span class="pool-name" title={pool.title}>{pool.title}</span>}
-        <span class={`chip chip-${pool.state}`}>{POOL_STATE_TEXT[pool.state]}</span>
-        {drain ? <span class="chip chip-paused" title={drain}>draining</span> : null}
+        {pending
+          ? (
+            <span class="chip chip-transitioning" role="status" aria-live="polite">
+              {POOL_PENDING_TEXT[pending]}
+            </span>
+          )
+          : <span class={`chip chip-${pool.state}`}>{POOL_STATE_TEXT[pool.state]}</span>}
+        {!pending && drain ? <span class="chip chip-paused" title={drain}>draining</span> : null}
       </div>
       <div class="pool-load">
         <Pips busy={pool.busy} slots={pool.slots} />
@@ -309,8 +325,15 @@ function PoolCardView(
           />
         )
         : null}
-      {onPool && !github
-        ? <PoolControls pool={pool.id} paused={pool.state === "paused"} onPool={onPool} />
+      {onPool && !github && pool.controllable !== false
+        ? (
+          <PoolControls
+            pool={pool.id}
+            paused={pool.state === "paused"}
+            pending={pending}
+            onPool={onPool}
+          />
+        )
         : null}
     </Tag>
   );
@@ -750,18 +773,24 @@ export function FleetView(props: FleetViewProps) {
       <section class="pools-wrap" aria-label="Runner pools">
         <div class="pools-row">
           <ul class="pools">
-            {hosts.map((p) => (
-              <PoolCardView
-                key={p.id}
-                pool={p}
-                now={now}
-                onPool={props.controls?.onPool}
-                runners={busy.get(p.id) ?? []}
-                onOpen={onOpen}
-                onDetail={props.onPoolDetail ? () => props.onPoolDetail!(p.id) : undefined}
-                stale={stale}
-              />
-            ))}
+            {hosts.map((p) => {
+              const hostId = p.start?.hostState?.id ?? p.host;
+              const pending = props.controls?.pendingPools?.[p.id] ??
+                (hostId ? props.controls?.pendingHosts?.[hostId] : undefined) ?? null;
+              return (
+                <PoolCardView
+                  key={p.id}
+                  pool={p}
+                  now={now}
+                  onPool={props.controls?.onPool}
+                  pending={pending}
+                  runners={busy.get(p.id) ?? []}
+                  onOpen={onOpen}
+                  onDetail={props.onPoolDetail ? () => props.onPoolDetail!(p.id) : undefined}
+                  stale={stale}
+                />
+              );
+            })}
           </ul>
           {github
             ? (
@@ -779,33 +808,47 @@ export function FleetView(props: FleetViewProps) {
         {props.controls?.onPool &&
             (props.controls.scheduler?.restart !== false ||
               props.controls.scheduler?.watchdog !== false)
-          ? (
-            <p class="pool-fleet">
-              <span class="muted small">Runner scheduler (this machine):</span>
-              {props.controls.scheduler?.restart !== false
-                ? (
-                  <button
-                    type="button"
-                    class="ctl"
-                    onClick={() => props.controls!.onPool!({ kind: "restart-scheduler" })}
-                  >
-                    Restart scheduler
-                  </button>
-                )
-                : null}
-              {props.controls.scheduler?.watchdog !== false
-                ? (
-                  <button
-                    type="button"
-                    class="ctl"
-                    onClick={() => props.controls!.onPool!({ kind: "watchdog-pass" })}
-                  >
-                    Run watchdog pass now
-                  </button>
-                )
-                : null}
-            </p>
-          )
+          ? (() => {
+            const schedPending = props.controls!.pendingScheduler ?? null;
+            return (
+              <p class="pool-fleet">
+                <span class="muted small">Runner scheduler (this machine):</span>
+                {props.controls!.scheduler?.restart !== false
+                  ? (
+                    <button
+                      type="button"
+                      class="ctl"
+                      disabled={schedPending !== null}
+                      aria-busy={schedPending === "restart-scheduler" || undefined}
+                      onClick={() => props.controls!.onPool!({ kind: "restart-scheduler" })}
+                    >
+                      {schedPending === "restart-scheduler" ? "Restarting…" : "Restart scheduler"}
+                    </button>
+                  )
+                  : null}
+                {props.controls!.scheduler?.watchdog !== false
+                  ? (
+                    <button
+                      type="button"
+                      class="ctl"
+                      disabled={schedPending !== null}
+                      aria-busy={schedPending === "watchdog-pass" || undefined}
+                      onClick={() => props.controls!.onPool!({ kind: "watchdog-pass" })}
+                    >
+                      {schedPending === "watchdog-pass" ? "Checking…" : "Run watchdog pass now"}
+                    </button>
+                  )
+                  : null}
+                {schedPending === "watchdog-pass"
+                  ? (
+                    <span class="chip chip-transitioning" role="status" aria-live="polite">
+                      Refreshing…
+                    </span>
+                  )
+                  : null}
+              </p>
+            );
+          })()
           : null}
         {s.health.message
           ? <p class={`health-note health-${s.health.state}`}>{s.health.message}</p>

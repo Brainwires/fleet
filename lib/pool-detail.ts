@@ -128,7 +128,11 @@ export function poolDetail(input: {
     range,
     at: now,
     card,
-    labels: def ? [...(def.labels ?? [def.label])] : card?.label ? [card.label] : [],
+    labels: def
+      ? [...new Set([...(def.labels ?? [def.label]), ...(def.extraLabels ?? [])])]
+      : card?.label
+      ? [card.label]
+      : [],
     host: shared?.host ??
       settings().integrations.runnerScheduler?.pools.find((p) => p.id === pool)?.host ?? null,
     shared,

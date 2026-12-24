@@ -524,6 +524,12 @@ function controlDeps(): ControlDeps {
     // The runners API, when configured, takes pool controls instead of the scripts.
     runners: runnersClient(),
     actor: fleetActor(),
+    onStateChanged: async (kind) => {
+      const hasLocal = !!settings().integrations.runnerScheduler?.localHealthFile ||
+        !!settings().integrations.runners;
+      if (hasLocal) await s.localStateChanged();
+      else if (kind === "watchdog-pass") await s.refresh();
+    },
     dryRun: DRY_RUN,
   };
 }

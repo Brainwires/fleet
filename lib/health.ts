@@ -26,6 +26,8 @@ export interface PoolHealth {
 export interface HostHealth extends PoolHealth {
   /** The runs-on label (`null` when the source doesn't say). */
   readonly label: string | null;
+  /** Extra runs-on labels this pool's runners also carry (aliases), when reported. */
+  readonly extraLabels?: readonly string[];
   /** The runner-name prefix (`acme-win-amd64-b-`), `null` when the source doesn't say. */
   readonly runnerPrefix: string | null;
   /** Whether the pool can START jobs and why not (the scheduler's pool-state file); absent without one. */
@@ -70,6 +72,28 @@ const isObj = (v: unknown): v is Record<string, unknown> =>
 /** Epoch seconds to ms (null stays null). */
 const ms = (secs: number | null): number | null => (secs === null ? null : secs * 1000);
 
+/** Extra runs-on labels from a host entry's `labels` / `extra_labels` arrays, excluding `primary`. */
+export function parseExtraLabels(
+  labels: unknown,
+  extraLabels: unknown,
+  primary: string | null,
+): string[] {
+  const seen = new Set<string>();
+  if (primary) seen.add(primary.toLowerCase());
+  const out: string[] = [];
+  for (const list of [labels, extraLabels]) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (typeof item !== "string" || !item) continue;
+      const key = item.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
 /**
  * Parse the variable's value.
  *
@@ -107,6 +131,8 @@ export function parsePoolHealth(raw: string | null, now: number): HealthState {
   if (isObj(data.hosts)) {
     for (const [id, p] of Object.entries(data.hosts)) {
       if (!isObj(p) || typeof p.ok !== "boolean") continue;
+      const label = str(p.label) || null;
+      const extraLabels = parseExtraLabels(p.labels, p.extra_labels, label);
       hosts[id] = {
         ok: p.ok,
         reason: str(p.reason),
@@ -115,7 +141,8 @@ export function parsePoolHealth(raw: string | null, now: number): HealthState {
         busy: num(p.busy),
         paused: p.paused === true,
         degraded: p.degraded === true,
-        label: str(p.label) || null,
+        label,
+        ...(extraLabels.length ? { extraLabels } : {}),
         runnerPrefix: str(p.runner_prefix) || null,
       };
     }

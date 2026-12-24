@@ -30,6 +30,7 @@ import type { GitHubClient } from "./github.ts";
 import type { GhJobList, GhRun } from "./github-types.ts";
 import type { Poller } from "./poller.ts";
 import { type RunnersClient, toJsonRun } from "./runners-api.ts";
+import { resolvePoolId } from "./pools.ts";
 
 /** The OS confirm dialog (denext's `host.confirm`). */
 export type ConfirmFn = (o: {
@@ -59,6 +60,11 @@ export interface ControlDeps {
   runners?: RunnersClient | null;
   /** Who acts, for the runners API's audit (a login name). */
   actor?: string;
+  /**
+   * Called after a pool or host control completes successfully so the backend immediately reloads
+   * scheduler / API pool state before answering the page.
+   */
+  onStateChanged?: (kind: PoolControl["kind"] | HostControl["kind"]) => Promise<void>;
   /**
    * Test builds only (FLEET_CONTROLS_DRY_RUN=1 in the app's environment at launch): every control
    * still runs its guardrails and shows its dialog, then sends nothing, whatever is pressed.
@@ -382,7 +388,7 @@ async function runPoolControlApi(
   const j = obj(run.json);
   const said = typeof j.message === "string" ? j.message : run.err;
   const first = said.replace(/\s+/g, " ").trim().slice(0, 200);
-  const where = "pool" in c ? `pool ${c.pool}` : "fleet";
+  const where = "pool" in c ? `pool ${resolvePoolId(c.pool) ?? c.pool}` : "fleet";
   const how = res.error ? `${res.error.code} (exit ${run.code})` : "done";
   await deps.log({
     repo: "",
@@ -393,6 +399,13 @@ async function runPoolControlApi(
     kind: "action",
     text: `${req.confirmLabel.toLowerCase()}: ${how}${first ? ` (${first})` : ""}`,
   });
+  if (run.code === 0) {
+    try {
+      await deps.onStateChanged?.(c.kind);
+    } catch {
+      // Best-effort immediate refresh; never mask the completed control's result.
+    }
+  }
   return run.code === 0
     ? { ok: true, message: `${req.confirmLabel}: done.${first ? ` ${first}` : ""}` }
     : {
@@ -428,7 +441,7 @@ export async function runPoolControl(deps: ControlDeps, raw: unknown): Promise<C
   if (deps.dryRun) return { ok: false, message: DRY_DONE };
   const r = await deps.runProgram(cmd.program, cmd.args);
   const first = r.out.split("\n").map((l) => l.trim()).filter(Boolean)[0]?.slice(0, 200) ?? "";
-  const where = "pool" in c ? `pool ${c.pool}` : "fleet";
+  const where = "pool" in c ? `pool ${resolvePoolId(c.pool) ?? c.pool}` : "fleet";
   await deps.log({
     repo: "",
     workflow: where,
@@ -438,6 +451,13 @@ export async function runPoolControl(deps: ControlDeps, raw: unknown): Promise<C
     kind: "action",
     text: `${cmd.confirmLabel.toLowerCase()}: exit ${r.code}${first ? ` (${first})` : ""}`,
   });
+  if (r.code === 0) {
+    try {
+      await deps.onStateChanged?.(c.kind);
+    } catch {
+      // Best-effort immediate refresh; never mask the completed control's result.
+    }
+  }
   return r.code === 0
     ? { ok: true, message: `${cmd.confirmLabel}: done.${first ? ` ${first}` : ""}` }
     : {
@@ -516,6 +536,11 @@ export async function runHostControl(deps: ControlDeps, raw: unknown): Promise<C
       ok: false,
       message: `${dialog.confirmLabel} failed (exit ${r.exit}).${said ? ` ${said}` : ""}`,
     };
+  }
+  try {
+    await deps.onStateChanged?.(c.kind);
+  } catch {
+    // Best-effort immediate refresh; never mask the completed control's result.
   }
   const already = c.kind === "drain" ? "It was already draining." : "It wasn't draining.";
   return {

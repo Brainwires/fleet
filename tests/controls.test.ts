@@ -310,3 +310,58 @@ Deno.test("local health: a healthy pool's degraded flag and reason survive the m
     "degraded: jobs waiting past spill",
   ]);
 });
+
+Deno.test("pool controls: unambiguous extra-label aliases resolve to their owning pool; shared labels are refused", async () => {
+  const { currentPools, resolvePoolId, setPools } = await import("../lib/pools.ts");
+  const { poolApiRequest } = await import("../lib/controls.ts");
+  const prev = currentPools();
+  setPools([
+    {
+      id: "win-amd64",
+      label: "denext-windows-x64",
+      runnerPrefix: "denext-win-amd64-",
+      slots: 1,
+    },
+    {
+      id: "win-amd64-pc",
+      label: "denext-windows-x64",
+      extraLabels: ["denext-windows-x64-fast"],
+      runnerPrefix: "denext-win-amd64-pc-",
+      slots: 1,
+    },
+  ]);
+  try {
+    assertEquals(resolvePoolId("win-amd64-pc"), "win-amd64-pc");
+    assertEquals(resolvePoolId("denext-windows-x64-fast"), "win-amd64-pc");
+    // Shared label across two pools is ambiguous -> refused.
+    assertEquals(resolvePoolId("denext-windows-x64"), null);
+    assertEquals(resolvePoolId("denext-unknown-pool"), null);
+
+    const cmd = poolCommand(
+      { kind: "resume", pool: "denext-windows-x64-fast" },
+      TEST_POOL_PATHS,
+      501,
+    );
+    assert(cmd.ok);
+    if (cmd.ok) {
+      assertEquals(cmd.command.args, ["--resume", "win-amd64-pc"]);
+      assertStringIncludes(cmd.command.message, "Resume pool win-amd64-pc?");
+    }
+
+    const api = poolApiRequest({ kind: "pause", pool: "denext-windows-x64-fast", seconds: 60 });
+    assert(api.ok);
+    if (api.ok) {
+      assertEquals(api.request.path, "/api/v1/pools/win-amd64-pc/pause");
+      assertStringIncludes(api.request.message, "Pause pool win-amd64-pc for 60 s?");
+    }
+
+    const shared = poolCommand(
+      { kind: "resume", pool: "denext-windows-x64" },
+      TEST_POOL_PATHS,
+      501,
+    );
+    assertFalse(shared.ok);
+  } finally {
+    setPools(prev);
+  }
+});

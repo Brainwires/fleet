@@ -372,6 +372,21 @@ a:hover {
   color: var(--run);
   border-color: transparent;
 }
+.chip-transitioning {
+  background: var(--run-soft);
+  color: var(--run);
+  border-color: transparent;
+  animation: chip-pulse 1.2s ease-in-out infinite;
+}
+@keyframes chip-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
 .chip-unhealthy {
   background: var(--bad);
   color: #fff;
@@ -445,6 +460,9 @@ a:hover {
 .pool-unhealthy {
   border-top-color: var(--bad);
   background: var(--bad-soft);
+}
+.pool-transitioning {
+  border-top-color: var(--run);
 }
 .pool-github {
   border-top-color: var(--text-3);
@@ -1001,11 +1019,15 @@ a:hover {
   cursor: pointer;
   white-space: nowrap;
 }
-.ctl:hover {
+.ctl:hover:not(:disabled) {
   color: var(--text);
   border-color: var(--text-3);
 }
-.ctl-danger:hover {
+.ctl:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.ctl-danger:hover:not(:disabled) {
   color: var(--bad);
   border-color: var(--bad);
 }

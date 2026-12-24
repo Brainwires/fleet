@@ -96,10 +96,15 @@ export function poolCards(
   for (const r of [...running, ...queued]) {
     if (r.pool !== GITHUB_POOL && !ids.includes(r.pool)) ids.push(r.pool);
   }
-  // Health for a label the pool list doesn't know (a new pool): a card too.
-  for (const label of Object.keys((fresh ?? stale)?.pools ?? {})) {
-    const id = poolIdOfLabel(label);
-    if (!ids.includes(id)) ids.push(id);
+  // Health for a label the pool list doesn't know (a new pool): a card too — only when the health
+  // doc does not carry per-pool `hosts` (when `hosts` is present it is the authoritative per-pool
+  // list, and extra keys in `pools` are alias labels that belong to an existing host).
+  const healthDoc = fresh ?? stale;
+  if (Object.keys(healthDoc?.hosts ?? {}).length === 0) {
+    for (const label of Object.keys(healthDoc?.pools ?? {})) {
+      const id = poolIdOfLabel(label);
+      if (!ids.includes(id)) ids.push(id);
+    }
   }
   // Online, busy runners per pool from the orgs' runner lists (ephemeral runners register per job).
   const busyRunners = new Map<string, number>();
@@ -145,6 +150,7 @@ export function poolCards(
       since: h?.since ?? null,
       oldestQueuedSince: q.length ? Math.min(...q.map((r) => r.since)) : null,
       start: host?.start ?? null,
+      ...(def ? {} : { controllable: false }),
     };
   });
   // Pools that share a machine share its capacity: sum their busy slots against the largest slot count.

@@ -251,3 +251,76 @@ Deno.test("local health: the mac-box's health.json keys hosts by pool, merging a
     [["win-amd64", 1, "ok"], ["win-amd64-pc", 1, "paused"]],
   );
 });
+
+Deno.test("extra labels: alias rows in health.pools never create duplicate unmanaged pool cards", () => {
+  const FAST_LABEL = "denext-windows-x64-fast";
+  // Variable has hosts (without labels) and pools (including the extra-label alias row).
+  const varWithAlias = parsePoolHealth(
+    JSON.stringify({
+      v: 1,
+      checked_at: SECS,
+      pools: {
+        [WIN_LABEL]: { ok: false, reason: "paused", since: 1, slots: 1, busy: 0, paused: true },
+        [FAST_LABEL]: { ok: false, reason: "paused", since: 1, slots: 1, busy: 0, paused: true },
+      },
+      hosts: {
+        "win-amd64-pc": {
+          label: WIN_LABEL,
+          ok: false,
+          reason: "paused",
+          since: 1,
+          slots: 1,
+          busy: 0,
+          paused: true,
+          runner_prefix: "denext-win-amd64-pc-",
+        },
+      },
+    }),
+    NOW,
+  );
+  // 1. Variable alone (no health.json): hosts is authoritative, so no bogus alias card is created.
+  const fromVar = withPools(varWithAlias, null, () => poolCards([], [], varWithAlias, null));
+  assertEquals(fromVar.map((c) => c.id), ["win-amd64-pc", "github"]);
+
+  // 2. Variable + registered runner carrying the extra label: jobs on the extra label map to the owning pool.
+  const r = [runner("denext-win-amd64-pc-1-42", false, ["self-hosted", WIN_LABEL, FAST_LABEL])];
+  withPools(varWithAlias, r, () => {
+    assertEquals(poolFromLabels(["self-hosted", FAST_LABEL]), "win-amd64-pc");
+    const cards = poolCards([], [row("win-amd64-pc", "queued")], varWithAlias, r);
+    assertEquals(cards.map((c) => c.id), ["win-amd64-pc", "github"]);
+  });
+
+  // 3. Same-second health.json with `labels` array merges live paused state + extraLabels.
+  const localSameSec = {
+    checked_at_epoch: SECS,
+    pools: {
+      "win-amd64-pc": {
+        healthy: true,
+        reason: "ok",
+        since_epoch: SECS,
+        label: WIN_LABEL,
+        labels: [WIN_LABEL, FAST_LABEL],
+        slots: 1,
+        runner_prefix: "denext-win-amd64-pc-",
+      },
+    },
+  };
+  const merged = mergeLocalHealth(varWithAlias, localSameSec, new Set(), NOW);
+  const doc = docOf(merged)!;
+  assertEquals(doc.hosts["win-amd64-pc"].extraLabels, [FAST_LABEL]);
+  assertEquals(doc.hosts["win-amd64-pc"].paused, false);
+  assertEquals(doc.pools[FAST_LABEL].ok, true);
+  assertEquals(doc.pools[FAST_LABEL].paused, false);
+  const cards = withPools(merged, null, () => poolCards([], [], merged, null));
+  assertEquals(cards.map((c) => c.id), ["win-amd64-pc", "github"]);
+  assertEquals(cards[0].state, "ok");
+
+  // 4. An orphaned queued job on a completely unknown label yields a non-controllable synthetic card.
+  const orphan = withPools(
+    merged,
+    null,
+    () => poolCards([], [row("denext-unknown-legacy", "queued")], merged, null),
+  );
+  const synth = orphan.find((c) => c.id === "denext-unknown-legacy")!;
+  assertEquals(synth.controllable, false);
+});

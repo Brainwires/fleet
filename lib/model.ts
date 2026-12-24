@@ -110,6 +110,11 @@ export interface PoolCard {
   readonly host?: string;
   readonly hostBusy?: number;
   readonly hostSlots?: number;
+  /**
+   * `false` for synthetic cards whose id is not a known pool in the current pool list (e.g. an
+   * orphaned or unmanaged runs-on label): pool controls (Pause / Resume) are omitted.
+   */
+  readonly controllable?: boolean;
 }
 
 /** A job that finished in the last 30 minutes. */

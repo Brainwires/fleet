@@ -22,6 +22,8 @@ export interface PoolDef {
   readonly label: string;
   /** Every label a job must carry to target it (a grouped pool's custom labels); `[label]` else. */
   readonly labels?: readonly string[];
+  /** Extra runs-on labels this pool's runners also carry (any one of them targets this pool). */
+  readonly extraLabels?: readonly string[];
   /** The runner-name prefix, for a running job whose labels say nothing (`""`: none). */
   readonly runnerPrefix: string;
   /** The pool's own slot count (`null`: unknown). */
@@ -88,7 +90,13 @@ const lc = (s: string) => s.toLowerCase();
 
 function firstByLabel(defs: readonly PoolDef[]): Map<string, PoolDef> {
   const m = new Map<string, PoolDef>();
+  // Primary labels first, so a pool's own label always wins over another pool's extra alias.
   for (const d of defs) if (!m.has(lc(d.label))) m.set(lc(d.label), d);
+  for (const d of defs) {
+    for (const extra of d.extraLabels ?? []) {
+      if (!m.has(lc(extra))) m.set(lc(extra), d);
+    }
+  }
   return m;
 }
 
@@ -219,13 +227,62 @@ export function derivePools(
   const hosts = Object.entries(doc.hosts ?? {});
   if (hosts.length > 0) {
     const out: PoolDef[] = [];
+    const primaryLabels = new Set<string>();
+    const entries: {
+      id: string;
+      h: (typeof hosts)[number][1];
+      label: string;
+      runnerPrefix: string;
+    }[] = [];
     for (const [id, h] of hosts) {
       const label = h.label ?? known.get(id)?.label;
       if (!label) continue;
+      primaryLabels.add(lc(label));
+      entries.push({ id, h, label, runnerPrefix: h.runnerPrefix ?? prefixOf(id) });
+    }
+    // Discover extra alias labels carried by registered runners of each host (when the health doc
+    // itself doesn't list them, e.g. from the org variable alone).
+    const runnerExtras = new Map<string, string[]>();
+    for (const r of runners ?? []) {
+      const named = poolNameOfRunner(r.name);
+      let owner = named && entries.some((e) => e.id === named) ? named : null;
+      if (!owner) {
+        let best: { id: string; len: number } | null = null;
+        for (const e of entries) {
+          if (e.runnerPrefix && r.name.startsWith(e.runnerPrefix)) {
+            if (!best || e.runnerPrefix.length > best.len) {
+              best = { id: e.id, len: e.runnerPrefix.length };
+            }
+          }
+        }
+        owner = best?.id ?? null;
+      }
+      if (!owner) continue;
+      const custom = (r.labels ?? [])
+        .filter((l) =>
+          l.type === "custom" || (l.type === undefined && !DEFAULT_RUNNER_LABELS.has(lc(l.name)))
+        )
+        .map((l) => l.name);
+      for (const l of custom) {
+        if (primaryLabels.has(lc(l))) continue;
+        const list = runnerExtras.get(owner) ?? [];
+        if (!list.some((x) => lc(x) === lc(l))) list.push(l);
+        runnerExtras.set(owner, list);
+      }
+    }
+    for (const { id, h, label, runnerPrefix } of entries) {
+      const seen = new Set<string>([lc(label)]);
+      const extraLabels: string[] = [];
+      for (const l of [...(h.extraLabels ?? []), ...(runnerExtras.get(id) ?? [])]) {
+        if (!l || seen.has(lc(l))) continue;
+        seen.add(lc(l));
+        extraLabels.push(l);
+      }
       out.push({
         id,
         label,
-        runnerPrefix: h.runnerPrefix ?? prefixOf(id),
+        ...(extraLabels.length ? { extraLabels } : {}),
+        runnerPrefix,
         slots: h.slots ?? known.get(id)?.slots ?? null,
         ...hostOf(id),
       });
@@ -271,6 +328,19 @@ export function poolByLabel(label: string): PoolDef | undefined {
 /** The short name for a pool label; an unknown label as is. */
 export function poolIdOfLabel(label: string): string {
   return byLabel.get(lc(label))?.id ?? label;
+}
+
+/**
+ * Resolve a pool id or unambiguous label alias (including `extraLabels`) to the owning pool's id
+ * in `defs`, or `null` when unknown or shared across multiple pools.
+ */
+export function resolvePoolId(pool: string, defs: readonly PoolDef[] = current): string | null {
+  if (defs.some((d) => d.id === pool)) return pool;
+  const key = lc(pool);
+  const matches = defs.filter((d) =>
+    lc(d.label) === key || (d.extraLabels?.some((l) => lc(l) === key) ?? false)
+  );
+  return matches.length === 1 ? matches[0].id : null;
 }
 
 /** The pool in `defs` whose labels a job's labels all include (the most specific first). */

@@ -11,7 +11,13 @@ import type { DetailTab } from "./web-panel/origin.ts";
 import { useCallback, useEffect, useRef, useState } from "denext";
 import { type ChartSeries, Histogram, TimeChart } from "./charts.tsx";
 import { LogViewer } from "./log-viewer.tsx";
-import { type ControlHandlers, HostBadges, HostControls, PoolControls } from "./controls.tsx";
+import {
+  type ControlHandlers,
+  HostBadges,
+  HostControls,
+  POOL_PENDING_TEXT,
+  PoolControls,
+} from "./controls.tsx";
 import { eventText } from "./event-log.tsx";
 import {
   binSpan,
@@ -745,10 +751,12 @@ export function PoolDetailView(props: PoolDetailProps) {
   // The scheduler's host for this pool (pool-state `hosts`): its drain and release.
   const host = card?.start?.hostState ?? null;
   const drain = drainText(card?.start);
+  const hostPending = host ? props.controls?.pendingHosts?.[host.id] ?? null : null;
+  const poolPending = props.controls?.pendingPools?.[props.pool] ?? hostPending ?? null;
 
   return (
     <div
-      class={`detail pool-${card?.state ?? "unknown"}`}
+      class={`detail pool-${card?.state ?? "unknown"}${poolPending ? " pool-transitioning" : ""}`}
       onKeyDown={(e) => onKey(e as unknown as KeyboardEvent)}
     >
       <header class="detail-top">
@@ -757,10 +765,16 @@ export function PoolDetailView(props: PoolDetailProps) {
         </button>
         <div class="detail-title">
           <h1 class="detail-name" ref={heading} tabIndex={-1}>{title}</h1>
-          {card
+          {poolPending
+            ? (
+              <span class="chip chip-transitioning" role="status" aria-live="polite">
+                {POOL_PENDING_TEXT[poolPending]}
+              </span>
+            )
+            : card
             ? <span class={`chip chip-${card.state}`}>{POOL_STATE_TEXT[card.state]}</span>
             : null}
-          {drain
+          {!poolPending && drain
             ? (
               <>
                 <span class="chip chip-paused" title={drain}>draining</span>
@@ -838,11 +852,12 @@ export function PoolDetailView(props: PoolDetailProps) {
             </dd>
           </div>
         </dl>
-        {props.controls?.onPool && !github
+        {props.controls?.onPool && !github && card?.controllable !== false
           ? (
             <PoolControls
               pool={props.pool}
               paused={card?.state === "paused"}
+              pending={poolPending}
               onPool={props.controls.onPool}
             />
           )
@@ -852,6 +867,7 @@ export function PoolDetailView(props: PoolDetailProps) {
             <HostControls
               host={host.id}
               draining={host.draining !== null}
+              pending={hostPending}
               onHost={props.controls.onHost}
             />
           )

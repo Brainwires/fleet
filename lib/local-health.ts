@@ -7,7 +7,13 @@
 // label the way the watchdog publishes it (ok while any is).
 // Pure: the files come in as values.
 
-import type { HealthState, HostHealth, PoolHealth, PoolHealthDoc } from "./health.ts";
+import {
+  type HealthState,
+  type HostHealth,
+  parseExtraLabels,
+  type PoolHealth,
+  type PoolHealthDoc,
+} from "./health.ts";
 import type { PoolStart } from "./pool-state.ts";
 import { seedPools } from "./pools.ts";
 import { settings } from "./settings.ts";
@@ -17,6 +23,8 @@ type LocalPool = {
   reason?: unknown;
   since_epoch?: unknown;
   label?: unknown;
+  labels?: unknown;
+  extra_labels?: unknown;
   slots?: unknown;
   runner_prefix?: unknown;
   degraded?: unknown;
@@ -55,7 +63,7 @@ export function mergeLocalHealth(
   }
   const checkedAt = l.checked_at_epoch * 1000;
   const base = variable.state === "ok" || variable.state === "stale" ? variable.doc : null;
-  if (base && base.checkedAt >= checkedAt) return withStarts(variable, starts);
+  if (base && base.checkedAt > checkedAt) return withStarts(variable, starts);
   const known = new Map(seedPools().map((p) => [p.id, p]));
   const prefix = settings().integrations.runnerScheduler?.runnerNamePrefix ?? "";
   const hosts: Record<string, HostHealth> = {};
@@ -65,6 +73,7 @@ export function mergeLocalHealth(
     const label = text(p.label) ?? known.get(id)?.label ?? null;
     if (!label) continue;
     const prev = base?.hosts?.[id];
+    const extraLabels = parseExtraLabels(p.labels, p.extra_labels, label);
     hosts[id] = {
       ok: p.healthy,
       reason: p.healthy && p.degraded !== true ? "" : text(p.reason) ?? "",
@@ -74,6 +83,7 @@ export function mergeLocalHealth(
       busy: prev?.busy ?? null,
       paused: paused.has(id),
       label,
+      ...(extraLabels.length ? { extraLabels } : {}),
       runnerPrefix: text(p.runner_prefix) ?? known.get(id)?.runnerPrefix ??
         (prefix ? `${prefix}${id}-` : null),
       start: starts[id] ?? null,
@@ -81,8 +91,10 @@ export function mergeLocalHealth(
   }
   const byLabel = new Map<string, HostHealth[]>();
   for (const h of Object.values(hosts)) {
-    const label = h.label ?? "";
-    byLabel.set(label, [...(byLabel.get(label) ?? []), h]);
+    const labels = [h.label ?? "", ...(h.extraLabels ?? [])].filter(Boolean);
+    for (const label of labels) {
+      byLabel.set(label, [...(byLabel.get(label) ?? []), h]);
+    }
   }
   const pools: Record<string, PoolHealth> = { ...(base?.pools ?? {}) };
   for (const [label, hs] of byLabel) {
