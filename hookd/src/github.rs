@@ -66,10 +66,16 @@ enum AuthMode {
     App {
         app_id: u64,
         installation_id: u64,
-        encoding_key: EncodingKey,
+        encoding_key: Arc<EncodingKey>,
         cached: Mutex<Option<CachedToken>>,
     },
     StaticToken(String),
+    Unconfigured,
+}
+
+struct OrgAuthEntry {
+    auth: AuthMode,
+    runner_group_id: u64,
 }
 
 struct CachedToken {
@@ -168,6 +174,7 @@ pub struct GitHubClient {
     http: Client,
     api_url: String,
     auth: AuthMode,
+    org_auths: HashMap<String, OrgAuthEntry>,
     runner_group_id: u64,
     runner_name_prefix: String,
     etags: Mutex<HashMap<String, String>>,
@@ -184,35 +191,97 @@ impl GitHubClient {
             .build()
             .context("building reqwest client")?;
 
-        let auth = if let (Some(app_id), Some(installation_id)) = (cfg.app_id, cfg.installation_id)
-        {
+        let needs_app_key = cfg.app_id.is_some()
+            && (cfg.installation_id.is_some()
+                || cfg.orgs.iter().any(|o| o.installation_id.is_some()));
+        let shared_encoding_key = if needs_app_key {
             let pem = load_private_key(
                 cfg.private_key_env.as_deref(),
                 cfg.private_key_file.as_deref(),
             )?;
-            let encoding_key = EncodingKey::from_rsa_pem(&pem)
-                .context("parsing GitHub App RSA private key PEM")?;
+            Some(Arc::new(
+                EncodingKey::from_rsa_pem(&pem)
+                    .context("parsing GitHub App RSA private key PEM")?,
+            ))
+        } else {
+            None
+        };
+
+        let mut org_auths = HashMap::new();
+        for org_cfg in &cfg.orgs {
+            let org_key = org_cfg.org.trim().to_ascii_lowercase();
+            anyhow::ensure!(!org_key.is_empty(), "github.orgs[].org must not be empty");
+            let org_auth = if let Some(installation_id) = org_cfg.installation_id {
+                let app_id = cfg.app_id.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "github.orgs ({}) sets installation_id but github.app_id is unset",
+                        org_cfg.org
+                    )
+                })?;
+                let encoding_key = shared_encoding_key
+                    .as_ref()
+                    .expect("shared encoding key loaded when installation_id is set")
+                    .clone();
+                AuthMode::App {
+                    app_id,
+                    installation_id,
+                    encoding_key,
+                    cached: Mutex::new(None),
+                }
+            } else {
+                let token =
+                    load_static_token(org_cfg.token_env.as_deref(), org_cfg.token_file.as_deref())
+                        .with_context(|| format!("loading credentials for org {}", org_cfg.org))?;
+                AuthMode::StaticToken(token)
+            };
+            org_auths.insert(
+                org_key,
+                OrgAuthEntry {
+                    auth: org_auth,
+                    runner_group_id: org_cfg.runner_group_id.unwrap_or(cfg.runner_group_id),
+                },
+            );
+        }
+
+        let auth = if let (Some(app_id), Some(installation_id)) = (cfg.app_id, cfg.installation_id)
+        {
+            let encoding_key = shared_encoding_key
+                .as_ref()
+                .expect("shared encoding key loaded when default installation_id is set")
+                .clone();
             AuthMode::App {
                 app_id,
                 installation_id,
                 encoding_key,
                 cached: Mutex::new(None),
             }
-        } else {
+        } else if cfg.token_env.is_some() || cfg.token_file.is_some() || org_auths.is_empty() {
             let token = load_static_token(cfg.token_env.as_deref(), cfg.token_file.as_deref())?;
             AuthMode::StaticToken(token)
+        } else {
+            AuthMode::Unconfigured
         };
 
         Ok(Arc::new(Self {
             http,
             api_url: cfg.api_url.trim_end_matches('/').to_string(),
             auth,
+            org_auths,
             runner_group_id: cfg.runner_group_id,
             runner_name_prefix: cfg.runner_name_prefix.clone(),
             etags: Mutex::new(HashMap::new()),
             run_trust_cache: Mutex::new(HashMap::new()),
             rate_limit: Mutex::new(RateLimitState::default()),
         }))
+    }
+
+    fn resolve_org(&self, org: Option<&str>) -> (&AuthMode, u64) {
+        if let Some(o) = org {
+            if let Some(entry) = self.org_auths.get(&o.to_ascii_lowercase()) {
+                return (&entry.auth, entry.runner_group_id);
+            }
+        }
+        (&self.auth, self.runner_group_id)
     }
 
     /// Current GitHub API rate-limit status for `/health` and `/state`.
@@ -302,15 +371,16 @@ impl GitHubClient {
             "{}/orgs/{org}/actions/runners/generate-jitconfig",
             self.api_url
         );
+        let (_, runner_group_id) = self.resolve_org(Some(org));
         let body = JitRequest {
             name: runner_name,
-            runner_group_id: self.runner_group_id,
+            runner_group_id,
             labels,
             work_folder,
         };
 
         for attempt in 0..2 {
-            let token = self.bearer_token(attempt > 0).await?;
+            let token = self.bearer_token_for(Some(org), attempt > 0).await?;
             let resp = self
                 .http
                 .post(&url)
@@ -350,7 +420,7 @@ impl GitHubClient {
     pub async fn delete_runner_if_offline(&self, org: &str, runner_id: u64) -> Result<bool> {
         let url = format!("{}/orgs/{org}/actions/runners/{runner_id}", self.api_url);
         for attempt in 0..2 {
-            let token = self.bearer_token(attempt > 0).await?;
+            let token = self.bearer_token_for(Some(org), attempt > 0).await?;
             let get_resp = self
                 .http
                 .get(&url)
@@ -409,12 +479,13 @@ impl GitHubClient {
             );
         }
 
+        let org = repo_full_name.split('/').next();
         let url = format!(
             "{}/repos/{repo_full_name}/actions/runs/{run_id}",
             self.api_url
         );
         for attempt in 0..2 {
-            let token = self.bearer_token(attempt > 0).await?;
+            let token = self.bearer_token_for(org, attempt > 0).await?;
             let resp = self
                 .http
                 .get(&url)
@@ -472,6 +543,7 @@ impl GitHubClient {
         }
 
         for full_name in repos {
+            let org = full_name.split('/').next();
             let short = full_name.split('/').nth(1).unwrap_or(full_name).to_string();
             for status in ["queued", "in_progress"] {
                 if self.rate_limited_until(now_epoch_s()).await.is_some() {
@@ -482,7 +554,7 @@ impl GitHubClient {
                     self.api_url
                 );
                 let Some(runs) = self
-                    .get_conditional::<WorkflowRunsResponse>(&runs_url)
+                    .get_conditional::<WorkflowRunsResponse>(org, &runs_url)
                     .await?
                 else {
                     // 304 Not Modified — nothing changed for this repo/status.
@@ -515,7 +587,7 @@ impl GitHubClient {
                         self.api_url, run.id
                     );
                     let Some(jobs) = self
-                        .get_conditional::<WorkflowJobsResponse>(&jobs_url)
+                        .get_conditional::<WorkflowJobsResponse>(org, &jobs_url)
                         .await?
                     else {
                         continue;
@@ -542,13 +614,17 @@ impl GitHubClient {
         Ok(found)
     }
 
-    async fn get_conditional<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<Option<T>> {
+    async fn get_conditional<T: for<'de> Deserialize<'de>>(
+        &self,
+        org: Option<&str>,
+        url: &str,
+    ) -> Result<Option<T>> {
         if self.rate_limited_until(now_epoch_s()).await.is_some() {
             return Ok(None);
         }
         let prev_etag = self.etags.lock().await.get(url).cloned();
         for attempt in 0..2 {
-            let token = self.bearer_token(attempt > 0).await?;
+            let token = self.bearer_token_for(org, attempt > 0).await?;
             let mut req = self
                 .http
                 .get(url)
@@ -585,9 +661,16 @@ impl GitHubClient {
         Ok(None)
     }
 
-    async fn bearer_token(&self, force_refresh: bool) -> Result<String> {
-        match &self.auth {
+    async fn bearer_token_for(&self, org: Option<&str>, force_refresh: bool) -> Result<String> {
+        let (auth, _) = self.resolve_org(org);
+        match auth {
             AuthMode::StaticToken(t) => Ok(t.clone()),
+            AuthMode::Unconfigured => {
+                bail!(
+                    "no GitHub credentials configured for org '{}'",
+                    org.unwrap_or("<default>")
+                )
+            }
             AuthMode::App {
                 app_id,
                 installation_id,
@@ -785,6 +868,7 @@ mod tests {
             http: Client::new(),
             api_url: format!("http://{addr}"),
             auth: AuthMode::StaticToken("test-pat".to_string()),
+            org_auths: HashMap::new(),
             runner_group_id: 3,
             runner_name_prefix: "acme".to_string(),
             etags: Mutex::new(HashMap::new()),
@@ -883,6 +967,7 @@ mod tests {
             http: Client::new(),
             api_url: format!("http://{addr}"),
             auth: AuthMode::StaticToken("test-pat".to_string()),
+            org_auths: HashMap::new(),
             runner_group_id: 3,
             runner_name_prefix: "acme".to_string(),
             etags: Mutex::new(HashMap::new()),
@@ -965,6 +1050,7 @@ mod tests {
             http: Client::new(),
             api_url: format!("http://{addr}"),
             auth: AuthMode::StaticToken("test-pat".to_string()),
+            org_auths: HashMap::new(),
             runner_group_id: 3,
             runner_name_prefix: "acme".to_string(),
             etags: Mutex::new(HashMap::new()),
@@ -1006,6 +1092,93 @@ mod tests {
         let cached = client.get_run_trust("acme/app", 999).await.unwrap();
         assert!(cached.same_repo);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn selects_per_org_auth_and_runner_group_id() {
+        let app = Router::new()
+            .route(
+                "/orgs/Brainwires/actions/runners/generate-jitconfig",
+                post(
+                    |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                        assert_eq!(
+                            headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()),
+                            Some("Bearer tok-brainwires")
+                        );
+                        assert_eq!(body["runner_group_id"], 3);
+                        Json(serde_json::json!({
+                            "runner": { "id": 11, "name": body["name"] },
+                            "encoded_jit_config": "JIT_BW"
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/orgs/rtci-dev/actions/runners/generate-jitconfig",
+                post(
+                    |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                        assert_eq!(
+                            headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()),
+                            Some("Bearer tok-rtci")
+                        );
+                        assert_eq!(body["runner_group_id"], 7);
+                        Json(serde_json::json!({
+                            "runner": { "id": 22, "name": body["name"] },
+                            "encoded_jit_config": "JIT_RTCI"
+                        }))
+                    },
+                ),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut org_auths = HashMap::new();
+        org_auths.insert(
+            "rtci-dev".to_string(),
+            OrgAuthEntry {
+                auth: AuthMode::StaticToken("tok-rtci".to_string()),
+                runner_group_id: 7,
+            },
+        );
+        let client = GitHubClient {
+            http: Client::new(),
+            api_url: format!("http://{addr}"),
+            auth: AuthMode::StaticToken("tok-brainwires".to_string()),
+            org_auths,
+            runner_group_id: 3,
+            runner_name_prefix: "denext".to_string(),
+            etags: Mutex::new(HashMap::new()),
+            run_trust_cache: Mutex::new(HashMap::new()),
+            rate_limit: Mutex::new(RateLimitState::default()),
+        };
+
+        let bw = client
+            .generate_jit_config(
+                "Brainwires",
+                "denext-mac-1-1",
+                &["self-hosted".into()],
+                "_work",
+            )
+            .await
+            .unwrap();
+        assert_eq!(bw.runner_id, 11);
+
+        let rtci = client
+            .generate_jit_config(
+                "rtci-dev",
+                "denext-mac-1-2",
+                &["self-hosted".into()],
+                "_work",
+            )
+            .await
+            .unwrap();
+        assert_eq!(rtci.runner_id, 22);
 
         srv.abort();
     }

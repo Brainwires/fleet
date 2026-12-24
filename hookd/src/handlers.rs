@@ -692,6 +692,16 @@ pub fn spawn_claimed_job(state: AppState, claimed: ClaimedJob) {
         vars.insert("SLOT".to_string(), claimed.slot.to_string());
         vars.insert("JOB_ID".to_string(), claimed.job.job_id.to_string());
         vars.insert("RUN_ID".to_string(), claimed.job.run_id.to_string());
+        let repo_org = claimed
+            .job
+            .repo_full_name
+            .split('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| state.config.runner.org.clone())
+            .unwrap_or_default();
+        vars.insert("REPO_ORG".to_string(), repo_org.clone());
         vars.insert("REPO_NAME".to_string(), claimed.job.repo_name.clone());
         vars.insert(
             "REPO_FULL_NAME".to_string(),
@@ -724,15 +734,7 @@ pub fn spawn_claimed_job(state: AppState, claimed: ClaimedJob) {
                 }
                 return;
             };
-            let org = state.config.runner.org.clone().unwrap_or_else(|| {
-                claimed
-                    .job
-                    .repo_full_name
-                    .split('/')
-                    .next()
-                    .unwrap_or("")
-                    .to_string()
-            });
+            let org = repo_org.clone();
             let minted_id = Arc::new(Mutex::new(None::<u64>));
             let minted_id_for_cb = minted_id.clone();
             let state_for_cb = state.clone();
@@ -773,6 +775,7 @@ pub fn spawn_claimed_job(state: AppState, claimed: ClaimedJob) {
                     info!(
                         pool = %pool_for_cb.name,
                         slot = slot_for_cb,
+                        org = %org_for_cb,
                         runner = %reg.runner_name,
                         runner_id = reg.runner_id,
                         "minted ephemeral JIT runner"

@@ -86,6 +86,13 @@ impl WebhookConfig {
                     keys.push(k.clone());
                 }
             }
+            for org_cfg in &gh.orgs {
+                if let Some(k) = &org_cfg.token_env {
+                    if !k.trim().is_empty() && !keys.iter().any(|existing| existing == k) {
+                        keys.push(k.clone());
+                    }
+                }
+            }
         }
         keys
     }
@@ -130,6 +137,25 @@ fn default_spool_max_bytes() -> u64 {
     20 * 1024 * 1024
 }
 
+/// Per-organization GitHub authentication and runner group override.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitHubOrgConfig {
+    /// GitHub organization/owner login (matched case-insensitively).
+    pub org: String,
+    /// GitHub App installation ID for this org (uses `[github].app_id` and private key).
+    #[serde(default)]
+    pub installation_id: Option<u64>,
+    /// Optional environment variable holding a token for this org.
+    #[serde(default)]
+    pub token_env: Option<String>,
+    /// Optional file holding a token for this org.
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    /// Organization runner group id for JIT runner registration (falls back to `[github].runner_group_id`).
+    #[serde(default)]
+    pub runner_group_id: Option<u64>,
+}
+
 /// GitHub API authentication (GitHub App installation token preferred; PAT fallback)
 /// and safety-net reconciliation settings.
 #[derive(Debug, Clone, Deserialize)]
@@ -140,7 +166,7 @@ pub struct GitHubConfig {
     /// GitHub App ID (paired with `installation_id` and private key).
     #[serde(default)]
     pub app_id: Option<u64>,
-    /// GitHub App installation ID for the target organization.
+    /// GitHub App installation ID for the default organization.
     #[serde(default)]
     pub installation_id: Option<u64>,
     /// Environment variable holding the GitHub App private key (PEM or single-line base64 PEM).
@@ -167,6 +193,9 @@ pub struct GitHubConfig {
     /// Repositories (`owner/name`) scanned during startup & periodic reconciliation.
     #[serde(default)]
     pub reconcile_repos: Vec<String>,
+    /// Optional per-organization auth & runner group overrides for multi-org hosts.
+    #[serde(default)]
+    pub orgs: Vec<GitHubOrgConfig>,
 }
 
 fn default_github_api_url() -> String {
@@ -191,9 +220,12 @@ pub struct RunnerConfig {
     /// Human-readable host identifier reported by `/health` and `/state`.
     #[serde(default = "default_host_id")]
     pub host_id: String,
-    /// Optional GitHub organization/owner restriction (case-insensitive). Empty = any owner.
+    /// Optional GitHub organization/owner restriction (case-insensitive). Empty = any owner (unless `orgs` is set).
     #[serde(default)]
     pub org: Option<String>,
+    /// Optional list of allowed GitHub organizations/owners (case-insensitive, combined with `org`).
+    #[serde(default)]
+    pub orgs: Vec<String>,
     /// Shared RAM budget across all pools on this host (GiB; 0 = unlimited).
     #[serde(default)]
     pub max_ram_gb: u32,
@@ -257,6 +289,7 @@ impl Default for RunnerConfig {
         Self {
             host_id: default_host_id(),
             org: None,
+            orgs: Vec::new(),
             max_ram_gb: 0,
             max_vms: 0,
             warm_hold_seconds: default_warm_hold_seconds(),
@@ -272,9 +305,14 @@ impl Default for RunnerConfig {
 impl RunnerConfig {
     /// Check organization and repository allowlist without evaluating branch rules.
     pub fn allows_org_and_repo(&self, repo_full_name: &str) -> bool {
-        if let Some(org) = &self.org {
+        if self.org.is_some() || !self.orgs.is_empty() {
             let owner = repo_full_name.split('/').next().unwrap_or("");
-            if !owner.eq_ignore_ascii_case(org) {
+            let org_ok = self
+                .org
+                .as_deref()
+                .is_some_and(|o| owner.eq_ignore_ascii_case(o))
+                || self.orgs.iter().any(|o| owner.eq_ignore_ascii_case(o));
+            if !org_ok {
                 return false;
             }
         }
@@ -567,5 +605,38 @@ command = { cmd = "bash", args = ["launch.sh", "--slot", "${SLOT}", "--job", "${
         assert!(config
             .get_deployment("app", Some("acme/app"), "main", false)
             .is_none());
+    }
+
+    #[test]
+    fn parses_multi_org_config_and_allowlist() {
+        let toml_str = r#"
+[github]
+app_id = 12345
+installation_id = 67890
+runner_group_id = 3
+reconcile_repos = ["Brainwires/rtci", "rtci-dev/rtci"]
+
+[[github.orgs]]
+org = "rtci-dev"
+token_env = "RTCI_DEV_TOKEN"
+runner_group_id = 5
+
+[runner]
+host_id = "multi-org-host"
+org = "Brainwires"
+orgs = ["rtci-dev"]
+"#;
+        let config: WebhookConfig = toml::from_str(toml_str).unwrap();
+        let gh = config.github.as_ref().unwrap();
+        assert_eq!(gh.orgs.len(), 1);
+        assert_eq!(gh.orgs[0].org, "rtci-dev");
+        assert_eq!(gh.orgs[0].runner_group_id, Some(5));
+        assert!(config
+            .secret_env_vars()
+            .iter()
+            .any(|k| k == "RTCI_DEV_TOKEN"));
+        assert!(config.runner.allows_org_and_repo("Brainwires/deno"));
+        assert!(config.runner.allows_org_and_repo("RTCI-DEV/rtci"));
+        assert!(!config.runner.allows_org_and_repo("evil/rtci"));
     }
 }
