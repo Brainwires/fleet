@@ -8,6 +8,7 @@
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,9 +16,32 @@ use anyhow::Result;
 use serde::Serialize;
 use tokio::sync::Mutex;
 
+/// Explicit size-based spool rotation policy (replaces raw `0` sentinel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpoolRotation {
+    Disabled,
+    MaxBytes(NonZeroU64),
+}
+
+impl SpoolRotation {
+    pub fn from_raw(max_bytes: u64) -> Self {
+        match NonZeroU64::new(max_bytes) {
+            Some(n) => Self::MaxBytes(n),
+            None => Self::Disabled,
+        }
+    }
+}
+
+/// Explicit outcome of attempting to append a webhook delivery to the spool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpoolWriteResult {
+    Written,
+    Skipped(&'static str),
+}
+
 pub struct WebhookSpool {
     path: PathBuf,
-    max_bytes: u64,
+    rotation: SpoolRotation,
     lock: Mutex<()>,
 }
 
@@ -60,10 +84,10 @@ fn format_iso8601_utc(now: SystemTime) -> String {
 }
 
 impl WebhookSpool {
-    pub fn new(path: PathBuf, max_bytes: u64) -> Self {
+    pub fn new(path: PathBuf, rotation: SpoolRotation) -> Self {
         Self {
             path,
-            max_bytes,
+            rotation,
             lock: Mutex::new(()),
         }
     }
@@ -73,17 +97,20 @@ impl WebhookSpool {
         event: &str,
         delivery_id: Option<&str>,
         payload: serde_json::Value,
-    ) -> Result<()> {
+    ) -> Result<SpoolWriteResult> {
         // Normative v1 contract: only spool workflow_job / workflow_run object payloads
         // with a non-empty delivery ID (1..=100 chars).
         if event != "workflow_job" && event != "workflow_run" {
-            return Ok(());
+            return Ok(SpoolWriteResult::Skipped("non-workflow event"));
         }
         let Some(delivery) = delivery_id.map(str::trim) else {
-            return Ok(());
+            return Ok(SpoolWriteResult::Skipped("missing delivery id"));
         };
-        if delivery.is_empty() || delivery.len() > 100 || !payload.is_object() {
-            return Ok(());
+        if delivery.is_empty() || delivery.len() > 100 {
+            return Ok(SpoolWriteResult::Skipped("invalid delivery id length"));
+        }
+        if !payload.is_object() {
+            return Ok(SpoolWriteResult::Skipped("non-object payload"));
         }
 
         let _guard = self.lock.lock().await;
@@ -95,14 +122,14 @@ impl WebhookSpool {
         })?;
         let bytes = format!("{line}\n").into_bytes();
         let path = self.path.clone();
-        let max_bytes = self.max_bytes;
+        let rotation = self.rotation;
 
-        tokio::task::spawn_blocking(move || write_spool_line(&path, max_bytes, &bytes)).await??;
-        Ok(())
+        tokio::task::spawn_blocking(move || write_spool_line(&path, rotation, &bytes)).await??;
+        Ok(SpoolWriteResult::Written)
     }
 }
 
-fn write_spool_line(path: &PathBuf, max_bytes: u64, bytes: &[u8]) -> Result<()> {
+fn write_spool_line(path: &PathBuf, rotation: SpoolRotation, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         let mut builder = DirBuilder::new();
         builder.recursive(true);
@@ -121,13 +148,15 @@ fn write_spool_line(path: &PathBuf, max_bytes: u64, bytes: &[u8]) -> Result<()> 
                 path.display()
             );
         }
-        if max_bytes > 0 && meta.len() >= max_bytes {
-            let mut rotated = path.as_os_str().to_os_string();
-            rotated.push(".1");
-            let rotated_path = PathBuf::from(rotated);
-            #[cfg(windows)]
-            let _ = fs::remove_file(&rotated_path);
-            fs::rename(path, &rotated_path)?;
+        if let SpoolRotation::MaxBytes(max_bytes) = rotation {
+            if meta.len() >= max_bytes.get() {
+                let mut rotated = path.as_os_str().to_os_string();
+                rotated.push(".1");
+                let rotated_path = PathBuf::from(rotated);
+                #[cfg(windows)]
+                let _ = fs::remove_file(&rotated_path);
+                fs::rename(path, &rotated_path)?;
+            }
         }
     }
 
@@ -167,27 +196,43 @@ mod tests {
                 .as_nanos()
         ));
         let path = dir.join("events.jsonl");
-        let spool = WebhookSpool::new(path.clone(), 200);
+        let spool = WebhookSpool::new(path.clone(), SpoolRotation::from_raw(200));
 
         // Non-workflow events and missing delivery IDs are skipped per v1 contract.
-        spool
-            .append("ping", Some("d-ping"), serde_json::json!({"zen": "hi"}))
-            .await
-            .unwrap();
-        spool
-            .append("workflow_job", None, serde_json::json!({"a": 1}))
-            .await
-            .unwrap();
+        assert_eq!(
+            spool
+                .append("ping", Some("d-ping"), serde_json::json!({"zen": "hi"}))
+                .await
+                .unwrap(),
+            SpoolWriteResult::Skipped("non-workflow event")
+        );
+        assert_eq!(
+            spool
+                .append("workflow_job", None, serde_json::json!({"a": 1}))
+                .await
+                .unwrap(),
+            SpoolWriteResult::Skipped("missing delivery id")
+        );
+        assert_eq!(
+            spool
+                .append("workflow_job", Some("d-1"), serde_json::json!([1, 2, 3]))
+                .await
+                .unwrap(),
+            SpoolWriteResult::Skipped("non-object payload")
+        );
         assert!(!path.exists());
 
-        spool
-            .append(
-                "workflow_job",
-                Some("11111111-2222-3333-4444-555555555555"),
-                serde_json::json!({"action": "queued", "pad": "x".repeat(160)}),
-            )
-            .await
-            .unwrap();
+        assert_eq!(
+            spool
+                .append(
+                    "workflow_job",
+                    Some("11111111-2222-3333-4444-555555555555"),
+                    serde_json::json!({"action": "queued", "pad": "x".repeat(160)}),
+                )
+                .await
+                .unwrap(),
+            SpoolWriteResult::Written
+        );
 
         let first = fs::read_to_string(&path).unwrap();
         assert!(first.starts_with("{\"received_at\":\""));
@@ -213,14 +258,17 @@ mod tests {
         }
 
         // Next write exceeds 200 bytes and rotates to .1
-        spool
-            .append(
-                "workflow_run",
-                Some("22222222-3333-4444-5555-666666666666"),
-                serde_json::json!({"action": "completed"}),
-            )
-            .await
-            .unwrap();
+        assert_eq!(
+            spool
+                .append(
+                    "workflow_run",
+                    Some("22222222-3333-4444-5555-666666666666"),
+                    serde_json::json!({"action": "completed"}),
+                )
+                .await
+                .unwrap(),
+            SpoolWriteResult::Written
+        );
 
         let rotated = dir.join("events.jsonl.1");
         assert!(rotated.exists());

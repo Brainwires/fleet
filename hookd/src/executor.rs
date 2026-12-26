@@ -9,31 +9,56 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
 use crate::config::{CommandConfig, DeploymentConfig};
+use crate::state::{ChildProcessState, DeploymentOutcome};
 
 /// Exit codes matching the disposable sandbox launcher protocol.
+const RC_SLOT_LOCK_BUSY: i32 = 5;
 const RC_NOT_CLEAN: i32 = 6;
 const RC_RUNNER_OUTDATED: i32 = 7;
 const RC_NO_FIREWALL: i32 = 11;
 
-/// Parsed outcome of a disposable sandbox launcher run.
-#[derive(Debug, Clone)]
-pub struct LauncherVerdict {
-    pub exit_code: Option<i32>,
-    pub clean: bool,
-    pub runner_outdated: bool,
-    pub reached_ready: bool,
-    pub aborted: bool,
+/// Why a JIT sandbox launcher aborted before completing normally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbortReason {
+    JobCancelledDuringBoot,
+    BootTimedOut,
+    JitMintFailed,
+    StdinWriteFailed,
+    StdoutReadFailed,
+}
+
+/// Explicit outcome of a disposable sandbox launcher run (replaces 4-bool `LauncherVerdict`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LauncherOutcome {
+    Clean {
+        exit_code: Option<i32>,
+    },
+    NotClean {
+        exit_code: Option<i32>,
+    },
+    RunnerOutdated {
+        exit_code: Option<i32>,
+    },
+    PreflightFailed {
+        exit_code: Option<i32>,
+    },
+    SlotLockBusy {
+        exit_code: Option<i32>,
+    },
+    Aborted {
+        reason: AbortReason,
+        reached_ready: bool,
+        exit_code: Option<i32>,
+    },
 }
 
 /// Default credential env vars that must never leak into spawned child processes.
@@ -57,13 +82,13 @@ fn scrub_secret_env(command: &mut Command, extra_secret_envs: &[String]) {
     }
 }
 
+/// Execute a push/tag deployment with atomic cancel-vs-spawn synchronization.
 pub async fn execute_deployment(
     config: DeploymentConfig,
     vars: HashMap<String, String>,
-    cancel: Arc<Mutex<bool>>,
-    pgid: Arc<AtomicI32>,
+    proc_state: Arc<StdMutex<ChildProcessState>>,
     extra_secret_envs: &[String],
-) -> Result<()> {
+) -> DeploymentOutcome {
     info!(
         "deployment starting in {:?} ({} command(s))",
         config.working_dir,
@@ -71,11 +96,6 @@ pub async fn execute_deployment(
     );
 
     for (i, cmd_config) in config.commands.iter().enumerate() {
-        if *cancel.lock().await {
-            info!("deployment cancelled before command {}", i + 1);
-            return Ok(());
-        }
-
         let cmd = cmd_config.interpolate(&vars);
         info!(
             "command {}/{}: {} {:?}",
@@ -94,22 +114,69 @@ pub async fn execute_deployment(
         #[cfg(unix)]
         command.process_group(0);
 
-        let mut child = command.spawn()?;
-        if let Some(id) = child.id() {
-            pgid.store(id as i32, Ordering::SeqCst);
-        }
-        let status = child.wait().await;
-        pgid.store(0, Ordering::SeqCst);
-        let status = status?;
+        // Hold `proc_state` across the synchronous `spawn()` syscall so `cancel_and_kill`
+        // can never interleave between checking `Cancelled` and recording `Running { pgid }`.
+        let mut child = {
+            let mut st = proc_state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*st, ChildProcessState::Cancelled) {
+                info!("deployment cancelled before command {}", i + 1);
+                return DeploymentOutcome::Cancelled;
+            }
+            match command.spawn() {
+                Ok(child) => {
+                    if let Some(id) = child.id() {
+                        *st = ChildProcessState::Running { pgid: id as i32 };
+                    }
+                    child
+                }
+                Err(e) => {
+                    return DeploymentOutcome::Failed(format!(
+                        "spawning command '{}': {e}",
+                        cmd.cmd
+                    ));
+                }
+            }
+        };
 
-        if !status.success() {
-            error!("command {:?} failed with {:?}", cmd.cmd, status.code());
-            bail!("command '{}' failed with exit {:?}", cmd.cmd, status.code());
+        let status = child.wait().await;
+
+        let was_cancelled = {
+            let mut st = proc_state.lock().unwrap_or_else(|e| e.into_inner());
+            match *st {
+                ChildProcessState::Cancelled => true,
+                ChildProcessState::Running { .. } | ChildProcessState::SpawningOrIdle => {
+                    *st = ChildProcessState::SpawningOrIdle;
+                    false
+                }
+            }
+        };
+
+        if was_cancelled {
+            info!("deployment cancelled during command {}", i + 1);
+            return DeploymentOutcome::Cancelled;
+        }
+
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                error!("command {:?} failed with {:?}", cmd.cmd, s.code());
+                return DeploymentOutcome::Failed(format!(
+                    "command '{}' failed with exit {:?}",
+                    cmd.cmd,
+                    s.code()
+                ));
+            }
+            Err(e) => {
+                return DeploymentOutcome::Failed(format!(
+                    "waiting for command '{}': {e}",
+                    cmd.cmd
+                ));
+            }
         }
     }
 
     info!("deployment completed successfully");
-    Ok(())
+    DeploymentOutcome::Succeeded
 }
 
 /// Execute a direct pool launcher command (when `pool.jit = false`).
@@ -119,6 +186,7 @@ pub async fn execute_pool_command(
     cmd_config: &CommandConfig,
     vars: &HashMap<String, String>,
     extra_secret_envs: &[String],
+    proc_state: Option<Arc<StdMutex<ChildProcessState>>>,
 ) -> Result<()> {
     let cmd = cmd_config.interpolate(vars);
     info!("pool launcher starting: {} {:?}", cmd.cmd, cmd.args);
@@ -135,7 +203,28 @@ pub async fn execute_pool_command(
     #[cfg(unix)]
     command.process_group(0);
 
-    let status = command.status().await?;
+    let mut child = if let Some(ref ps) = proc_state {
+        let mut st = ps.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*st, ChildProcessState::Cancelled) {
+            bail!("pool launcher cancelled before spawn");
+        }
+        let child = command.spawn()?;
+        if let Some(id) = child.id() {
+            *st = ChildProcessState::Running { pgid: id as i32 };
+        }
+        child
+    } else {
+        command.spawn()?
+    };
+
+    let status = child.wait().await;
+    if let Some(ref ps) = proc_state {
+        let mut st = ps.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*st, ChildProcessState::Cancelled) {
+            *st = ChildProcessState::SpawningOrIdle;
+        }
+    }
+    let status = status?;
     if !status.success() {
         bail!(
             "pool launcher '{}' exited with {:?}",
@@ -152,7 +241,9 @@ pub async fn execute_pool_command(
 /// 3. Calls `on_ready()` to mint the single-use JIT config (`Ok(Some(jit))`) or abort (`Ok(None)`).
 /// 4. Writes `<jit>\n` (or `ABORT\n`) to stdin and **keeps stdin open** until the launcher exits
 ///    (closing stdin early signals sandbox teardown).
-/// 5. Parses `VERDICT: NOT CLEAN` and exit codes `5/6/11` (not clean) or `7` (runner outdated).
+/// 5. On any I/O or boot-timeout error, always closes stdin, kills the process group, and reaps
+///    the child before returning an explicit `LauncherOutcome`.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_jit_launcher<F, Fut>(
     working_dir: &Path,
     cmd_config: &CommandConfig,
@@ -160,8 +251,9 @@ pub async fn execute_jit_launcher<F, Fut>(
     extra_secret_envs: &[String],
     ready_marker: &str,
     ready_timeout: Duration,
+    proc_state: Option<Arc<StdMutex<ChildProcessState>>>,
     on_ready: F,
-) -> Result<LauncherVerdict>
+) -> Result<LauncherOutcome>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<Option<String>>>,
@@ -184,16 +276,33 @@ where
     #[cfg(unix)]
     command.process_group(0);
 
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("spawning jit launcher '{}'", cmd.cmd))?;
-    let mut stdin = child.stdin.take().context("missing piped stdin")?;
+    let mut child = if let Some(ref ps) = proc_state {
+        let mut st = ps.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*st, ChildProcessState::Cancelled) {
+            bail!("jit launcher cancelled before spawn");
+        }
+        let child = command
+            .spawn()
+            .with_context(|| format!("spawning jit launcher '{}'", cmd.cmd))?;
+        if let Some(id) = child.id() {
+            *st = ChildProcessState::Running { pgid: id as i32 };
+        }
+        child
+    } else {
+        command
+            .spawn()
+            .with_context(|| format!("spawning jit launcher '{}'", cmd.cmd))?
+    };
+
+    let child_pid = child.id().map(|id| id as i32);
+    let mut stdin = Some(child.stdin.take().context("missing piped stdin")?);
     let stdout = child.stdout.take().context("missing piped stdout")?;
     let mut lines = BufReader::new(stdout).lines();
 
     let mut verdict_not_clean = false;
     let mut reached_ready = false;
-    let mut aborted = false;
+    let mut abort_reason: Option<AbortReason> = None;
+    let mut should_drain_stdout = true;
 
     // Phase 1: wait for ready_marker with a bounded boot timeout.
     let wait_res = tokio::time::timeout(ready_timeout, async {
@@ -217,66 +326,125 @@ where
             // Phase 2: sandbox is READY; mint JIT config or send ABORT.
             match on_ready().await {
                 Ok(Some(jit_config)) => {
-                    stdin
-                        .write_all(format!("{jit_config}\n").as_bytes())
-                        .await
-                        .context("writing JIT config to launcher stdin")?;
-                    stdin.flush().await?;
+                    let payload = format!("{jit_config}\n");
+                    let write_res = if let Some(ref mut s) = stdin {
+                        match s.write_all(payload.as_bytes()).await {
+                            Ok(()) => s.flush().await,
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "stdin closed",
+                        ))
+                    };
+                    if let Err(e) = write_res {
+                        warn!("failed writing JIT config to launcher stdin: {e}");
+                        abort_reason = Some(AbortReason::StdinWriteFailed);
+                        // Drop stdin, kill process tree, and reap child cleanly — never leak!
+                        stdin.take();
+                        if let Some(pid) = child_pid {
+                            kill_process_tree(pid);
+                        }
+                    }
                 }
                 Ok(None) => {
-                    aborted = true;
-                    let _ = stdin.write_all(b"ABORT\n").await;
-                    let _ = stdin.flush().await;
+                    abort_reason = Some(AbortReason::JobCancelledDuringBoot);
+                    if let Some(ref mut s) = stdin {
+                        let _ = s.write_all(b"ABORT\n").await;
+                        let _ = s.flush().await;
+                    }
                 }
                 Err(e) => {
-                    aborted = true;
+                    abort_reason = Some(AbortReason::JitMintFailed);
                     warn!("failed to mint JIT config after READY; aborting sandbox: {e}");
-                    let _ = stdin.write_all(b"ABORT\n").await;
-                    let _ = stdin.flush().await;
+                    if let Some(ref mut s) = stdin {
+                        let _ = s.write_all(b"ABORT\n").await;
+                        let _ = s.flush().await;
+                    }
                 }
             }
         }
         Ok(Ok(())) => {
             warn!("jit launcher exited before printing {ready_marker}");
+            // Drop stdin immediately so child cannot block if anything is still open.
+            stdin.take();
+            should_drain_stdout = false;
         }
         Ok(Err(e)) => {
-            warn!("error reading jit launcher stdout: {e}");
+            warn!("error reading jit launcher stdout before READY: {e}");
+            abort_reason = Some(AbortReason::StdoutReadFailed);
+            // Close stdin and kill process tree to prevent deadlock awaiting child.wait().
+            stdin.take();
+            should_drain_stdout = false;
+            if let Some(pid) = child_pid {
+                kill_process_tree(pid);
+            }
         }
         Err(_) => {
             warn!("jit launcher timed out waiting for {ready_marker}");
-            aborted = true;
-            let _ = stdin.write_all(b"ABORT\n").await;
-            let _ = stdin.flush().await;
-            if let Some(pid) = child.id() {
-                kill_process_tree(pid as i32);
+            abort_reason = Some(AbortReason::BootTimedOut);
+            if let Some(ref mut s) = stdin {
+                let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                    let _ = s.write_all(b"ABORT\n").await;
+                    let _ = s.flush().await;
+                })
+                .await;
+            }
+            stdin.take();
+            should_drain_stdout = false;
+            if let Some(pid) = child_pid {
+                kill_process_tree(pid);
             }
         }
     }
 
-    // Phase 3: drain remaining stdout while keeping `stdin` open until the launcher exits.
-    while let Ok(Some(line)) = lines.next_line().await {
-        let trimmed = line.trim();
-        if is_verdict_not_clean(trimmed) {
-            verdict_not_clean = true;
+    // Phase 3: drain remaining stdout while keeping `stdin` open (for active runs) until EOF.
+    if should_drain_stdout {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if is_verdict_not_clean(trimmed) {
+                verdict_not_clean = true;
+            }
+            info!(launcher = %cmd.cmd, "{trimmed}");
         }
-        info!(launcher = %cmd.cmd, "{trimmed}");
     }
 
     let status = child.wait().await?;
     drop(stdin);
 
-    let exit_code = status.code();
-    let runner_outdated = exit_code == Some(RC_RUNNER_OUTDATED);
-    let rc_not_clean = matches!(exit_code, Some(RC_NOT_CLEAN) | Some(RC_NO_FIREWALL));
-    let clean = !verdict_not_clean && !rc_not_clean;
+    if let Some(ref ps) = proc_state {
+        let mut st = ps.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*st, ChildProcessState::Cancelled) {
+            *st = ChildProcessState::SpawningOrIdle;
+        }
+    }
 
-    Ok(LauncherVerdict {
-        exit_code,
-        clean,
-        runner_outdated,
-        reached_ready,
-        aborted,
-    })
+    let exit_code = status.code();
+    let rc_not_clean = matches!(exit_code, Some(RC_NOT_CLEAN) | Some(RC_NO_FIREWALL));
+
+    // Security verdict (`NotClean`) always takes highest precedence.
+    if verdict_not_clean || rc_not_clean {
+        return Ok(LauncherOutcome::NotClean { exit_code });
+    }
+    if exit_code == Some(RC_RUNNER_OUTDATED) {
+        return Ok(LauncherOutcome::RunnerOutdated { exit_code });
+    }
+    if let Some(reason) = abort_reason {
+        return Ok(LauncherOutcome::Aborted {
+            reason,
+            reached_ready,
+            exit_code,
+        });
+    }
+    if !reached_ready {
+        if exit_code == Some(RC_SLOT_LOCK_BUSY) {
+            return Ok(LauncherOutcome::SlotLockBusy { exit_code });
+        }
+        return Ok(LauncherOutcome::PreflightFailed { exit_code });
+    }
+
+    Ok(LauncherOutcome::Clean { exit_code })
 }
 
 fn is_verdict_not_clean(line: &str) -> bool {
@@ -322,21 +490,16 @@ mod tests {
                 args: vec![],
             }],
         };
-        let cancel = Arc::new(Mutex::new(false));
-        assert!(execute_deployment(
-            config,
-            HashMap::new(),
-            cancel,
-            Arc::new(AtomicI32::new(0)),
-            &[],
-        )
-        .await
-        .is_ok());
+        let state = Arc::new(StdMutex::new(ChildProcessState::SpawningOrIdle));
+        assert_eq!(
+            execute_deployment(config, HashMap::new(), state, &[]).await,
+            DeploymentOutcome::Succeeded
+        );
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn pre_cancelled_is_ok_and_skips() {
+    async fn pre_cancelled_returns_cancelled_and_skips() {
         let config = DeploymentConfig {
             working_dir: PathBuf::from("/tmp"),
             commands: vec![CommandConfig {
@@ -344,21 +507,16 @@ mod tests {
                 args: vec![],
             }],
         };
-        let cancel = Arc::new(Mutex::new(true));
-        assert!(execute_deployment(
-            config,
-            HashMap::new(),
-            cancel,
-            Arc::new(AtomicI32::new(0)),
-            &[],
-        )
-        .await
-        .is_ok());
+        let state = Arc::new(StdMutex::new(ChildProcessState::Cancelled));
+        assert_eq!(
+            execute_deployment(config, HashMap::new(), state, &[]).await,
+            DeploymentOutcome::Cancelled
+        );
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn failing_command_errors() {
+    async fn failing_command_returns_failed() {
         let config = DeploymentConfig {
             working_dir: PathBuf::from("/tmp"),
             commands: vec![CommandConfig {
@@ -366,21 +524,53 @@ mod tests {
                 args: vec![],
             }],
         };
-        let cancel = Arc::new(Mutex::new(false));
-        assert!(execute_deployment(
-            config,
-            HashMap::new(),
-            cancel,
-            Arc::new(AtomicI32::new(0)),
-            &[],
-        )
-        .await
-        .is_err());
+        let state = Arc::new(StdMutex::new(ChildProcessState::SpawningOrIdle));
+        assert!(matches!(
+            execute_deployment(config, HashMap::new(), state, &[]).await,
+            DeploymentOutcome::Failed(_)
+        ));
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn jit_launcher_protocol_clean_and_not_clean() {
+    async fn atomic_cancel_kills_running_process_group_and_returns_cancelled() {
+        let config = DeploymentConfig {
+            working_dir: PathBuf::from("/tmp"),
+            commands: vec![CommandConfig {
+                cmd: "sh".to_string(),
+                args: vec!["-c".to_string(), "sleep 30".to_string()],
+            }],
+        };
+        let state = Arc::new(StdMutex::new(ChildProcessState::SpawningOrIdle));
+        let state_task = state.clone();
+        let handle = tokio::spawn(async move {
+            execute_deployment(config, HashMap::new(), state_task, &[]).await
+        });
+
+        // Wait until child is recorded Running { pgid }
+        let pgid = loop {
+            if let ChildProcessState::Running { pgid } = *state.lock().unwrap() {
+                break pgid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        // Atomically transition to Cancelled and kill the process tree
+        {
+            let mut st = state.lock().unwrap();
+            *st = ChildProcessState::Cancelled;
+        }
+        kill_process_tree(pgid);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("deployment should exit promptly after cancel")
+            .unwrap();
+        assert_eq!(outcome, DeploymentOutcome::Cancelled);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn jit_launcher_protocol_clean_not_clean_timeout_and_errors() {
         let clean_cmd = CommandConfig {
             cmd: "sh".to_string(),
             args: vec![
@@ -395,14 +585,12 @@ mod tests {
             &[],
             "DENEXT_RUNNER_READY",
             Duration::from_secs(5),
+            None,
             || async { Ok(Some("JIT_SECRET".to_string())) },
         )
         .await
         .unwrap();
-        assert!(v.reached_ready);
-        assert!(v.clean);
-        assert!(!v.aborted);
-        assert_eq!(v.exit_code, Some(0));
+        assert_eq!(v, LauncherOutcome::Clean { exit_code: Some(0) });
 
         let dirty_cmd = CommandConfig {
             cmd: "sh".to_string(),
@@ -418,13 +606,159 @@ mod tests {
             &[],
             "DENEXT_RUNNER_READY",
             Duration::from_secs(5),
+            None,
             || async { Ok(Some("JIT_SECRET".to_string())) },
         )
         .await
         .unwrap();
-        assert!(v2.reached_ready);
-        assert!(!v2.clean);
-        assert_eq!(v2.exit_code, Some(6));
+        assert_eq!(v2, LauncherOutcome::NotClean { exit_code: Some(6) });
+
+        // Boot timeout returns Aborted { reason: BootTimedOut, reached_ready: false } and kills child.
+        let timeout_cmd = CommandConfig {
+            cmd: "sh".to_string(),
+            args: vec!["-c".to_string(), "sleep 30".to_string()],
+        };
+        let v3 = execute_jit_launcher(
+            Path::new("/tmp"),
+            &timeout_cmd,
+            &HashMap::new(),
+            &[],
+            "DENEXT_RUNNER_READY",
+            Duration::from_millis(80),
+            None,
+            || async { Ok(Some("JIT_SECRET".to_string())) },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            v3,
+            LauncherOutcome::Aborted {
+                reason: AbortReason::BootTimedOut,
+                reached_ready: false,
+                ..
+            }
+        ));
+
+        // Post-READY mint failure returns Aborted { reason: JitMintFailed, reached_ready: true }.
+        let abort_cmd = CommandConfig {
+            cmd: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "echo DENEXT_RUNNER_READY; read line; test \"$line\" = \"ABORT\"".to_string(),
+            ],
+        };
+        let v4 = execute_jit_launcher(
+            Path::new("/tmp"),
+            &abort_cmd,
+            &HashMap::new(),
+            &[],
+            "DENEXT_RUNNER_READY",
+            Duration::from_secs(5),
+            None,
+            || async { anyhow::bail!("github 500") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            v4,
+            LauncherOutcome::Aborted {
+                reason: AbortReason::JitMintFailed,
+                reached_ready: true,
+                exit_code: Some(0),
+            }
+        );
+
+        // Stdin write failure (child closes stdin / exits right after READY) reaps child cleanly
+        // and returns Aborted { reason: StdinWriteFailed } instead of leaking child!
+        let broken_pipe_cmd = CommandConfig {
+            cmd: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "echo DENEXT_RUNNER_READY; exit 0".to_string(),
+            ],
+        };
+        let v5 = execute_jit_launcher(
+            Path::new("/tmp"),
+            &broken_pipe_cmd,
+            &HashMap::new(),
+            &[],
+            "DENEXT_RUNNER_READY",
+            Duration::from_secs(5),
+            None,
+            || async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(Some("X".repeat(256 * 1024)))
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            v5,
+            LauncherOutcome::Aborted {
+                reason: AbortReason::StdinWriteFailed,
+                reached_ready: true,
+                ..
+            }
+        ));
+
+        // Pre-READY exit 5 -> SlotLockBusy, exit 1 -> PreflightFailed, exit 7 -> RunnerOutdated.
+        let lock_cmd = CommandConfig {
+            cmd: "sh".to_string(),
+            args: vec!["-c".to_string(), "exit 5".to_string()],
+        };
+        assert_eq!(
+            execute_jit_launcher(
+                Path::new("/tmp"),
+                &lock_cmd,
+                &HashMap::new(),
+                &[],
+                "READY",
+                Duration::from_secs(5),
+                None,
+                || async { Ok(None) }
+            )
+            .await
+            .unwrap(),
+            LauncherOutcome::SlotLockBusy { exit_code: Some(5) }
+        );
+        let preflight_cmd = CommandConfig {
+            cmd: "sh".to_string(),
+            args: vec!["-c".to_string(), "exit 1".to_string()],
+        };
+        assert_eq!(
+            execute_jit_launcher(
+                Path::new("/tmp"),
+                &preflight_cmd,
+                &HashMap::new(),
+                &[],
+                "READY",
+                Duration::from_secs(5),
+                None,
+                || async { Ok(None) }
+            )
+            .await
+            .unwrap(),
+            LauncherOutcome::PreflightFailed { exit_code: Some(1) }
+        );
+        let outdated_cmd = CommandConfig {
+            cmd: "sh".to_string(),
+            args: vec!["-c".to_string(), "exit 7".to_string()],
+        };
+        assert_eq!(
+            execute_jit_launcher(
+                Path::new("/tmp"),
+                &outdated_cmd,
+                &HashMap::new(),
+                &[],
+                "READY",
+                Duration::from_secs(5),
+                None,
+                || async { Ok(None) }
+            )
+            .await
+            .unwrap(),
+            LauncherOutcome::RunnerOutdated { exit_code: Some(7) }
+        );
     }
 
     #[cfg(unix)]
@@ -445,21 +779,22 @@ mod tests {
                 args: vec!["-c".to_string(), check_script.to_string()],
             }],
         };
-        execute_deployment(
-            dep_cfg,
-            HashMap::new(),
-            Arc::new(Mutex::new(false)),
-            Arc::new(AtomicI32::new(0)),
-            &extra,
-        )
-        .await
-        .expect("deployment child should not inherit hookd secret env vars");
+        assert_eq!(
+            execute_deployment(
+                dep_cfg,
+                HashMap::new(),
+                Arc::new(StdMutex::new(ChildProcessState::SpawningOrIdle)),
+                &extra,
+            )
+            .await,
+            DeploymentOutcome::Succeeded
+        );
 
         let pool_cmd = CommandConfig {
             cmd: "sh".to_string(),
             args: vec!["-c".to_string(), check_script.to_string()],
         };
-        execute_pool_command(Path::new("/tmp"), &pool_cmd, &HashMap::new(), &extra)
+        execute_pool_command(Path::new("/tmp"), &pool_cmd, &HashMap::new(), &extra, None)
             .await
             .expect("pool launcher child should not inherit hookd secret env vars");
 
@@ -477,12 +812,12 @@ mod tests {
             &extra,
             "READY",
             Duration::from_secs(5),
+            None,
             || async { Ok(Some("JIT".to_string())) },
         )
         .await
         .expect("jit launcher should succeed");
-        assert!(v.clean);
-        assert_eq!(v.exit_code, Some(0));
+        assert_eq!(v, LauncherOutcome::Clean { exit_code: Some(0) });
 
         std::env::remove_var("FLEET_HOOKD_SECRET");
         std::env::remove_var("FLEET_HOOKD_ADMIN_TOKEN");
