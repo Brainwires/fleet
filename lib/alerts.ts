@@ -167,9 +167,10 @@ export const ALERT_FORGET_MS = 24 * 3600_000;
 /**
  * The OS notifications the alerts call for that `seen` hasn't had: one when an alert fires and one
  * when it resolves, keyed by alert id and state, so a reconnect's fresh document (the same alerts)
- * repeats nothing. Marked seen without a notice: the past (before Fleet started), a silenced or
- * flapping alert (the hub holds its notices too), and every alert while `on` is false (turning the
- * setting back on doesn't replay them).
+ * repeats nothing. Marked seen without a notice: the past (before Fleet started), and every alert
+ * while `on` is false (turning the setting back on doesn't replay them). Silenced or flapping
+ * alerts are NOT marked seen while suppressed — if the silence expires or flapping settles while
+ * the alert is still firing, the desktop notification fires then.
  */
 export function alertNotifications(
   alerts: readonly MonitorAlert[],
@@ -187,9 +188,14 @@ export function alertNotifications(
   for (const a of alerts) {
     const key = `monitor:${a.id}:${a.state}`;
     if (seen.has(key)) continue;
-    seen.set(key, now);
     const at = a.state === "firing" ? a.startedAt : a.resolvedAt ?? a.startedAt;
-    if (!on || a.silenced || a.flapping || at < startedAt - ALERT_NEWS_MS) continue;
+    if (!on || at < startedAt - ALERT_NEWS_MS) {
+      seen.set(key, now);
+      continue;
+    }
+    // Temporarily suppressed: leave out of `seen` so expiry / un-flapping notifies while firing.
+    if (a.silenced || a.flapping) continue;
+    seen.set(key, now);
     const where = a.key === a.host ? a.host : a.key;
     out.push(
       a.state === "firing"

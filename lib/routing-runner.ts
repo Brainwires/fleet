@@ -155,13 +155,12 @@ export async function runRoutingApply(deps: RoutingDeps, raw: unknown): Promise<
   ], body);
   const pj = obj(plan.json);
   if (plan.code !== 0) {
-    return {
-      ok: false,
-      refused: plan.code === 2 || plan.code === 3,
-      message: `${routingExitText(plan.code)}${
-        firstMessage(plan) ? `: ${firstMessage(plan)}` : ""
-      }`,
-    };
+    const message = `${routingExitText(plan.code)}${
+      firstMessage(plan) ? `: ${firstMessage(plan)}` : ""
+    }`;
+    return plan.code === 2 || plan.code === 3
+      ? { ok: false, refused: true, message }
+      : { ok: false, message };
   }
   if (pj.changed === false) {
     return { ok: true, message: "Nothing to change: the rules are already these." };

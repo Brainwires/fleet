@@ -50,6 +50,11 @@ export interface MachinesStream {
   history(host: string, range: unknown): Promise<MachineSeries | { error: string }>;
   /** A request to the hub's admin API with the integration's token (a monitor hub only). */
   admin(req: HubRequest): Promise<HubAnswer>;
+  /**
+   * Re-read the integration settings immediately: aborts any active SSE stream / backoff sleep
+   * and clears stale telemetry when the integration was disabled or pointed at another service.
+   */
+  reload?(): void;
   stop(): void;
 }
 
@@ -82,31 +87,86 @@ function failure(status: number): string {
   return `The machines service answered ${status}.`;
 }
 
+/** Key identifying the configured machines integration (URL + token file). */
+function integrationKey(i: MachinesIntegration | null): string {
+  return i ? JSON.stringify([i.url, i.tokenFile]) : "";
+}
+
 /** Start the stream: it runs until `stop()`, reconnecting by itself. */
 export function startMachinesStream(d: MachinesDeps): MachinesStream {
   const state = new MachinesState();
   const stop = new AbortController();
   let lastEmit = 0;
-  const emit = (force = false) => {
-    // The page redraws at most once a second (frames arrive in bursts of one per machine).
-    const now = d.now();
-    if (!force && now - lastEmit < 1000) return;
-    lastEmit = now;
+  let emitTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeKey = integrationKey(d.integration());
+  let connAc: AbortController | null = null;
+  let wakeAc: AbortController | null = null;
+
+  const clearEmitTimer = () => {
+    if (emitTimer !== null) {
+      clearTimeout(emitTimer);
+      emitTimer = null;
+    }
+  };
+
+  const emitNow = () => {
+    clearEmitTimer();
+    if (stop.signal.aborted) return;
+    lastEmit = d.now();
     d.onChange(state.view(d.integration() !== null));
   };
+
+  const emit = (force = false) => {
+    if (stop.signal.aborted) return;
+    // The page redraws at most once a second (frames arrive in bursts of one per machine), with a
+    // trailing-edge flush so the final update of a burst is never silently dropped.
+    const now = d.now();
+    const elapsed = now - lastEmit;
+    if (force || lastEmit === 0 || elapsed >= 1000) {
+      emitNow();
+      return;
+    }
+    if (emitTimer === null) {
+      emitTimer = setTimeout(() => {
+        emitTimer = null;
+        emitNow();
+      }, Math.max(0, 1000 - elapsed));
+    }
+  };
+
   const fail = (why: string) => {
-    const changed = state.connected || state.error !== why;
-    state.connected = false;
-    state.error = why;
+    const prev = state.phase;
+    const changed = prev.status !== "disconnected" || prev.error !== why;
+    state.setPhase({ status: "disconnected", error: why });
     if (changed) emit(true);
   };
 
-  const once = async (i: MachinesIntegration): Promise<void> => {
+  const reload = () => {
+    if (stop.signal.aborted) return;
+    const next = d.integration();
+    const nextKey = integrationKey(next);
+    if (nextKey === activeKey) return;
+    activeKey = nextKey;
+    // Abort any active SSE connection or backoff sleep immediately.
+    connAc?.abort();
+    wakeAc?.abort();
+    // Clear stale doc/latest/trails/alerts from the previous or disabled endpoint.
+    state.reset(next ? { status: "connecting" } : { status: "unconfigured" });
+    emit(true);
+  };
+
+  const once = async (i: MachinesIntegration, expectedKey: string): Promise<boolean> => {
+    if (state.phase.status === "unconfigured") state.setPhase({ status: "connecting" });
     const t = await readToken(d, i);
-    if ("error" in t) return fail(t.error);
+    if (stop.signal.aborted || activeKey !== expectedKey) return false;
+    if ("error" in t) {
+      fail(t.error);
+      return true;
+    }
     // What a reconnect missed; on the first connection the last minutes, so the sparklines start drawn.
     const since = state.newest() || d.now() - TRAIL_MS;
     const ac = new AbortController();
+    connAc = ac;
     const onStop = () => ac.abort();
     stop.signal.addEventListener("abort", onStop, { once: true });
     // A stream that says nothing for 45 s is dead (the service sends the machines every 10 s).
@@ -117,17 +177,25 @@ export function startMachinesStream(d: MachinesDeps): MachinesStream {
         signal: ac.signal,
         redirect: "error",
       });
+      if (stop.signal.aborted || activeKey !== expectedKey) {
+        await res.body?.cancel().catch(() => {});
+        return false;
+      }
       if (!res.ok || !res.body) {
         await res.body?.cancel().catch(() => {});
-        return fail(failure(res.status));
+        fail(failure(res.status));
+        return true;
       }
-      state.connected = true;
-      state.error = "";
+      state.setPhase({ status: "connected" });
       let buf = "";
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
+        if (stop.signal.aborted || activeKey !== expectedKey) {
+          await reader.cancel().catch(() => {});
+          return false;
+        }
         clearTimeout(idle);
         idle = setTimeout(() => ac.abort(), 45_000);
         const { frames, rest } = sseFrames(buf + value);
@@ -141,9 +209,11 @@ export function startMachinesStream(d: MachinesDeps): MachinesStream {
         }
         if (changed) emit(alerts);
       }
+      if (stop.signal.aborted || activeKey !== expectedKey) return false;
       fail("The machines service closed the stream; reconnecting.");
+      return true;
     } catch (err) {
-      if (stop.signal.aborted) return;
+      if (stop.signal.aborted || activeKey !== expectedKey) return false;
       const name = err instanceof Error ? err.name : "";
       fail(
         name === "AbortError"
@@ -152,8 +222,23 @@ export function startMachinesStream(d: MachinesDeps): MachinesStream {
           ? "This build of Fleet may not connect to the machines service (an internal build bakes its address)."
           : "The machines service can't be reached (is it running?).",
       );
+      return true;
     } finally {
       clearTimeout(idle);
+      if (connAc === ac) connAc = null;
+      stop.signal.removeEventListener("abort", onStop);
+    }
+  };
+
+  const sleepCancellable = async (ms: number): Promise<void> => {
+    const ac = new AbortController();
+    wakeAc = ac;
+    const onStop = () => ac.abort();
+    stop.signal.addEventListener("abort", onStop, { once: true });
+    try {
+      if (!stop.signal.aborted) await d.sleep(ms, ac.signal);
+    } finally {
+      if (wakeAc === ac) wakeAc = null;
       stop.signal.removeEventListener("abort", onStop);
     }
   };
@@ -162,25 +247,36 @@ export function startMachinesStream(d: MachinesDeps): MachinesStream {
     let backoff = 2_000;
     while (!stop.signal.aborted) {
       const i = d.integration();
+      const key = integrationKey(i);
+      if (key !== activeKey) {
+        activeKey = key;
+        state.reset(i ? { status: "connecting" } : { status: "unconfigured" });
+        emit(true);
+      }
       if (!i) {
-        if (state.connected || state.error) {
-          state.connected = false;
-          state.error = "";
+        if (state.phase.status !== "unconfigured") {
+          state.reset({ status: "unconfigured" });
           emit(true);
         }
-        await d.sleep(5_000, stop.signal);
+        backoff = 2_000;
+        await sleepCancellable(5_000);
         continue;
       }
       const began = d.now();
-      await once(i);
+      const shouldBackoff = await once(i, key);
       if (stop.signal.aborted) return;
+      if (!shouldBackoff) {
+        backoff = 2_000;
+        continue;
+      }
       backoff = d.now() - began > 60_000 ? 2_000 : Math.min(backoff * 2, 30_000);
-      await d.sleep(backoff, stop.signal);
+      await sleepCancellable(backoff);
     }
   })();
 
   return {
     view: () => state.view(d.integration() !== null),
+    reload,
     async history(host, range) {
       const i = d.integration();
       if (!i) return { error: "The machines integration isn't set up." };
@@ -257,6 +353,11 @@ export function startMachinesStream(d: MachinesDeps): MachinesStream {
         };
       }
     },
-    stop: () => stop.abort(),
+    stop: () => {
+      clearEmitTimer();
+      stop.abort();
+      connAc?.abort();
+      wakeAc?.abort();
+    },
   };
 }

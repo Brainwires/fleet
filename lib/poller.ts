@@ -152,6 +152,12 @@ async function pool<T, R>(items: readonly T[], n: number, fn: (t: T) => Promise<
   return out;
 }
 
+/** Explicit poll health state: eliminates false-green before the first poll completes. */
+export type PollStatus =
+  | { readonly state: "never-polled" }
+  | { readonly state: "ok"; readonly lastSuccessAt: number }
+  | { readonly state: "failing"; readonly message: string; readonly lastSuccessAt: number | null };
+
 /** The poller. */
 export class Poller {
   readonly #client: GitHubClient;
@@ -179,9 +185,8 @@ export class Poller {
   #polledAt = new Map<string, number>();
   /** Each active run's `updated_at` when its jobs were last read. */
   #runUpdated = new Map<number, string>();
-  #lastOk: number | null = null;
-  #lastError = "";
-  #ok = true;
+  #pollStatus: PollStatus = { state: "never-polled" };
+  #pollGen = 0;
   #intervalMs = 15_000;
   #hooksLive = false;
   #rounds = 0;
@@ -238,12 +243,24 @@ export class Poller {
     return d && d.length >= MIN_SAMPLES ? median(d) : null;
   };
 
+  /** Explicit poll health state (`never-polled | ok | failing`). */
+  get pollStatus(): PollStatus {
+    return this.#pollStatus;
+  }
+
+  #lastSuccessAt(): number | null {
+    return this.#pollStatus.state === "never-polled" ? null : this.#pollStatus.lastSuccessAt;
+  }
+
   /** One GET, a 403 permission refusal remembered so it isn't retried every round. */
-  async #get<T>(path: string): Promise<{ body: T; next: string | null } | null> {
+  async #get<T>(
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<{ body: T; next: string | null } | null> {
     const refused = this.#forbidden.get(path);
     if (refused !== undefined && this.#now() - refused.at < FORBIDDEN_RETRY_MS) return null;
     try {
-      const r = await this.#client.get<T>(path);
+      const r = await this.#client.get<T>(path, signal ? { signal } : undefined);
       this.#forbidden.delete(path);
       return r;
     } catch (err) {
@@ -257,11 +274,14 @@ export class Poller {
   }
 
   /** Every page of a repo list (at most 10). */
-  async #repoPages(first: string): Promise<GhRepo[] | null> {
+  async #repoPages(first: string, signal?: AbortSignal): Promise<GhRepo[] | null> {
     const all: GhRepo[] = [];
     let url: string | null = first;
     for (let page = 0; url && page < 10; page++) {
-      const r: { body: GhRepo[]; next: string | null } | null = await this.#get<GhRepo[]>(url);
+      const r: { body: GhRepo[]; next: string | null } | null = await this.#get<GhRepo[]>(
+        url,
+        signal,
+      );
       if (!r) return page === 0 ? null : all;
       all.push(...r.body);
       url = r.next;
@@ -270,30 +290,32 @@ export class Poller {
   }
 
   /** One owner's repos: an org's list, or a user's (their own repos, private ones included). */
-  async #ownerRepos(login: string, kind: "org" | "user"): Promise<GhRepo[]> {
+  async #ownerRepos(login: string, kind: "org" | "user", signal?: AbortSignal): Promise<GhRepo[]> {
     if (kind === "org") {
-      return await this.#repoPages(`/orgs/${login}/repos?per_page=100&type=all`)
+      return await this.#repoPages(`/orgs/${login}/repos?per_page=100&type=all`, signal)
         .catch((err) => {
           if (err instanceof GitHubError && err.kind === "not-found") return null;
           throw err;
         }) ?? [];
     }
     const lower = login.toLowerCase();
-    const mine = (await this.#repoPages("/user/repos?per_page=100&affiliation=owner") ?? [])
+    const mine = (await this.#repoPages("/user/repos?per_page=100&affiliation=owner", signal) ?? [])
       .filter((r) => r.full_name.toLowerCase().startsWith(`${lower}/`));
     if (mine.length) return mine;
     // Another user (or a token that can't list its own): their public repos.
-    return await this.#repoPages(`/users/${login}/repos?per_page=100&type=owner`).catch((err) => {
-      if (err instanceof GitHubError && err.kind === "not-found") return null;
-      throw err;
-    }) ?? [];
+    return await this.#repoPages(`/users/${login}/repos?per_page=100&type=owner`, signal)
+      .catch((err) => {
+        if (err instanceof GitHubError && err.kind === "not-found") return null;
+        throw err;
+      }) ?? [];
   }
 
-  async #refreshRepos(): Promise<boolean> {
+  async #refreshRepos(signal?: AbortSignal): Promise<boolean> {
     if (this.#publicOnly) return false;
     if (this.#now() - this.#reposAt < REPOS_REFRESH_MS) return false;
     const all: GhRepo[] = [];
-    for (const o of settings().owners) all.push(...await this.#ownerRepos(o.login, o.kind));
+    for (const o of settings().owners) all.push(...await this.#ownerRepos(o.login, o.kind, signal));
+    if (signal?.aborted) return false;
     rememberDefaultBranches(
       all.flatMap((r) => (r.default_branch ? [[r.full_name, r.default_branch] as const] : [])),
     );
@@ -335,19 +357,24 @@ export class Poller {
     }
   }
 
-  async #activeRuns(repos: readonly string[]): Promise<ActiveRun[]> {
+  async #activeRuns(repos: readonly string[], signal?: AbortSignal): Promise<ActiveRun[]> {
     const lists = await pool(
       repos.flatMap((repo) => ACTIVE_STATUSES.map((status) => ({ repo, status }))),
       CONCURRENCY,
       async ({ repo, status }) => {
         const r = await this.#get<GhRunList>(
           `/repos/${repo}/actions/runs?status=${status}&per_page=100`,
+          signal,
         )
           .catch((err) => {
             if (err instanceof GitHubError && err.kind === "not-found") return null;
             throw err;
           });
-        return (r?.body.workflow_runs ?? []).map((run) => ({ repo, run }));
+        return (r?.body.workflow_runs ?? []).map((run) => ({
+          repo,
+          run,
+          origin: "hydrated" as const,
+        }));
       },
     );
     const byId = new Map<number, ActiveRun>();
@@ -355,11 +382,14 @@ export class Poller {
     return [...byId.values()];
   }
 
-  async #jobsOf(repo: string, runId: number): Promise<GhJob[]> {
+  async #jobsOf(repo: string, runId: number, signal?: AbortSignal): Promise<GhJob[]> {
     const jobs: GhJob[] = [];
     let url: string | null = `/repos/${repo}/actions/runs/${runId}/jobs?per_page=100`;
     for (let page = 0; url && page < MAX_JOB_PAGES; page++) {
-      const r: { body: GhJobList; next: string | null } | null = await this.#get<GhJobList>(url);
+      const r: { body: GhJobList; next: string | null } | null = await this.#get<GhJobList>(
+        url,
+        signal,
+      );
       if (!r) break;
       jobs.push(...r.body.jobs);
       url = r.next;
@@ -368,10 +398,15 @@ export class Poller {
   }
 
   /** Record completed jobs: recently finished, and successful lengths for the usual length. */
-  #recordCompleted(repo: string, run: GhRun, jobs: readonly GhJob[]): void {
+  #recordCompleted(
+    repo: string,
+    run: GhRun,
+    jobs: readonly GhJob[],
+    synthetic = false,
+  ): void {
     const now = this.#ghNow();
     const branch = run.head_branch ?? "";
-    const prov = runProvenance(repo, run);
+    const prov = runProvenance(repo, run, undefined, synthetic);
     for (const j of jobs) {
       if (j.status !== "completed") continue;
       const done = time(j.completed_at);
@@ -411,59 +446,66 @@ export class Poller {
   }
 
   /** The variable's health into `#variable` (the round merges the local file over it). */
-  async #readHealth(): Promise<void> {
+  async #readHealth(signal?: AbortSignal): Promise<HealthState> {
     const hv = settings().pools.healthVariable;
     if (!hv) {
       // No pool-health variable configured: pools and their state come from the runners.
-      this.#variable = { state: "unavailable", message: "" };
-      return;
+      return { state: "unavailable", message: "" };
     }
     if (this.#publicOnly) {
-      this.#variable = { state: "unavailable", message: "pool health needs a token" };
-      return;
+      return { state: "unavailable", message: "pool health needs a token" };
     }
     try {
-      const r = await this.#get<GhVariable>(`/orgs/${hv.org}/actions/variables/${hv.name}`);
-      this.#variable = r
+      const r = await this.#get<GhVariable>(
+        `/orgs/${hv.org}/actions/variables/${hv.name}`,
+        signal,
+      );
+      return r
         ? parsePoolHealth(typeof r.body.value === "string" ? r.body.value : "", this.#now())
         : { state: "unavailable", message: "pool health unavailable (no access)" };
     } catch (err) {
       if (err instanceof GitHubError && err.kind === "not-found") {
-        this.#variable = parsePoolHealth(null, this.#now());
-      } else throw err;
+        return parsePoolHealth(null, this.#now());
+      }
+      throw err;
     }
   }
 
   /** The orgs' self-hosted runners (users' repo-level runners aren't listed). */
-  async #readRunners(): Promise<void> {
-    if (this.#publicOnly) return;
+  async #readRunners(signal?: AbortSignal): Promise<GhRunner[] | null> {
+    if (this.#publicOnly) return null;
     const orgs = settings().owners.filter((o) => o.kind === "org");
-    if (orgs.length === 0) {
-      this.#runners = null;
-      return;
-    }
+    if (orgs.length === 0) return null;
     const lists = await Promise.all(
       orgs.map((o) =>
-        this.#get<GhRunnerList>(`/orgs/${o.login}/actions/runners?per_page=100`).catch((err) => {
-          if (err instanceof GitHubError && err.kind === "not-found") return null;
-          throw err;
-        })
+        this.#get<GhRunnerList>(`/orgs/${o.login}/actions/runners?per_page=100`, signal).catch(
+          (err) => {
+            if (err instanceof GitHubError && err.kind === "not-found") return null;
+            throw err;
+          },
+        )
       ),
     );
     const got = lists.filter((r) => r !== null);
-    if (got.length) this.#runners = got.flatMap((r) => r.body.runners);
+    // Clear stale runners even when the configured orgs return empty or 403/404.
+    return got.length ? got.flatMap((r) => r.body.runners) : null;
   }
 
   /**
    * One round. Never throws: a failure is kept for the status line and the last good data stays.
-   * An auth failure (401) is reported through the returned value.
+   * An auth failure (401) is reported through the returned value. Passing `signal` aborts in-flight
+   * requests and isolates the poller generation so a dropped stuck poll never mutates state.
    */
-  async poll(): Promise<{ ok: boolean; authFailed: boolean }> {
+  async poll(signal?: AbortSignal): Promise<{ ok: boolean; authFailed: boolean }> {
+    const gen = ++this.#pollGen;
+    const stale = () => signal?.aborted === true || gen !== this.#pollGen;
     this.#rounds++;
     try {
-      const sweep = await this.#refreshRepos();
+      const sweep = await this.#refreshRepos(signal);
+      if (stale()) return { ok: false, authFailed: false };
       const repos = this.#reposToPoll(sweep);
-      const polled = await this.#activeRuns(repos);
+      const polled = await this.#activeRuns(repos, signal);
+      if (stale()) return { ok: false, authFailed: false };
       this.#notePolled(repos, polled);
       // Runs of repos not polled this round stay as they were.
       const polledSet = new Set(repos);
@@ -473,52 +515,74 @@ export class Poller {
       );
       const active = [...polled, ...kept];
       const activeIds = new Set(active.map((a) => a.run.id));
-      // Runs that finished since the last round: one last jobs read.
       // Runs that finished since the last round: their final state and one last jobs read.
       const gone = [...this.#runs.values()].filter((a) => !activeIds.has(a.run.id));
       const finished: ObservedRun[] = [];
       await pool(gone, CONCURRENCY, async (a) => {
-        const jobs = await this.#jobsOf(a.repo, a.run.id).catch(() => []);
-        const run = await this.#get<GhRun>(`/repos/${a.repo}/actions/runs/${a.run.id}`)
+        if (stale()) return;
+        const jobs = await this.#jobsOf(a.repo, a.run.id, signal).catch(() => []);
+        if (stale()) return;
+        const run = await this.#get<GhRun>(`/repos/${a.repo}/actions/runs/${a.run.id}`, signal)
           .then((r) => r?.body ?? a.run)
           .catch(() => a.run);
+        if (stale()) return;
         this.#recordCompleted(a.repo, run, jobs);
         this.#remember(a.repo, run, jobs);
         this.#jobs.delete(a.run.id);
         this.#runUpdated.delete(a.run.id);
         finished.push({ repo: a.repo, run, jobs });
       });
+      if (stale()) return { ok: false, authFailed: false };
       this.#finishedRuns = [...this.#finishedRuns, ...finished];
       this.#runs = new Map(active.map((a) => [a.run.id, a]));
       await pool(active, CONCURRENCY, async (a) => {
+        if (stale()) return;
         // Jobs only for runs that changed (`updated_at`), or that had no jobs listed yet.
         const cached = this.#jobs.get(a.run.id);
         const updated = a.run.updated_at ?? "";
         if (cached && cached.length > 0 && updated && this.#runUpdated.get(a.run.id) === updated) {
           return;
         }
-        const jobs = await this.#jobsOf(a.repo, a.run.id);
+        const jobs = await this.#jobsOf(a.repo, a.run.id, signal);
+        if (stale()) return;
         this.#jobs.set(a.run.id, jobs);
         this.#runUpdated.set(a.run.id, updated);
-        this.#recordCompleted(a.repo, a.run, jobs);
+        this.#recordCompleted(a.repo, a.run, jobs, a.origin === "synthetic-from-job");
       });
-      await Promise.all([this.#readRunners(), this.#readHealth(), this.#readAnnotations()]);
-      this.#health = this.#variable;
+      if (stale()) return { ok: false, authFailed: false };
+      const [runners, variable] = await Promise.all([
+        this.#readRunners(signal),
+        this.#readHealth(signal),
+        this.#readAnnotations(signal),
+      ]);
+      if (stale()) return { ok: false, authFailed: false };
+      this.#runners = runners;
+      this.#variable = variable;
+      let nextHealth = this.#variable;
       if (this.#localHealth) {
-        this.#health = await this.#localHealth(this.#variable).catch(() => this.#health);
+        nextHealth = await this.#localHealth(this.#variable).catch(() => nextHealth);
+        if (stale()) return { ok: false, authFailed: false };
       }
+      this.#health = nextHealth;
       this.#applyPools();
       this.#prune();
-      this.#ok = true;
-      this.#lastError = "";
-      this.#lastOk = this.#now();
+      this.#pollStatus = { state: "ok", lastSuccessAt: this.#now() };
       return { ok: true, authFailed: false };
     } catch (err) {
-      this.#ok = false;
-      this.#lastError = err instanceof GitHubError ? err.message : "unexpected error";
+      if (stale()) return { ok: false, authFailed: false };
+      this.#pollStatus = {
+        state: "failing",
+        message: err instanceof GitHubError ? err.message : "unexpected error",
+        lastSuccessAt: this.#lastSuccessAt(),
+      };
       this.#prune();
       return { ok: false, authFailed: err instanceof GitHubError && err.kind === "auth" };
     }
+  }
+
+  /** Re-apply pool definitions & runner index from the poller's current state (after settings change). */
+  reapplyPools(): void {
+    this.#applyPools();
   }
 
   /**
@@ -552,7 +616,7 @@ export class Poller {
    * The first failure annotation of each newly failed job, and of each hosted macOS job cancelled
    * before it had a runner (one request per job, once).
    */
-  async #readAnnotations(): Promise<void> {
+  async #readAnnotations(signal?: AbortSignal): Promise<void> {
     const failed: { repo: string; id: number }[] = [];
     const all = [
       ...[...this.#runs.values()].map((a) => ({
@@ -575,9 +639,12 @@ export class Poller {
       }
     }
     await pool(failed.slice(0, 20), CONCURRENCY, async ({ repo, id }) => {
+      if (signal?.aborted) return;
       const r = await this.#get<GhAnnotation[]>(
         `/repos/${repo}/check-runs/${id}/annotations?per_page=10`,
+        signal,
       ).catch(() => null);
+      if (signal?.aborted) return;
       const a = r?.body.find((x) => x.annotation_level === "failure") ?? r?.body[0];
       if (a?.message) this.#annotations.set(id, a.message.split("\n")[0].slice(0, 300));
     });
@@ -594,8 +661,12 @@ export class Poller {
       const run = asRun(d.payload.workflow_run);
       if (!run) return false;
       // An older state than the one held (a late or replayed delivery) is dropped.
-      const held = this.#runs.get(run.id)?.run ?? this.#recent.get(run.id)?.run;
-      if (held && !runIsNewer(run, held)) return false;
+      // A real `workflow_run` always hydrates a synthetic placeholder created from `workflow_job`.
+      const heldEntry = this.#runs.get(run.id);
+      const held = heldEntry?.run ?? this.#recent.get(run.id)?.run;
+      if (held && heldEntry?.origin !== "synthetic-from-job" && !runIsNewer(run, held)) {
+        return false;
+      }
       if (run.status === "completed") {
         const jobs = this.#jobs.get(run.id) ?? [];
         this.#runs.delete(run.id);
@@ -605,7 +676,7 @@ export class Poller {
         this.#remember(repo, run, jobs);
         this.#finishedRuns = [...this.#finishedRuns, { repo, run, jobs }];
       } else {
-        this.#runs.set(run.id, { repo, run });
+        this.#runs.set(run.id, { repo, run, origin: "hydrated" });
         if (!this.#jobs.has(run.id)) this.#jobs.set(run.id, []);
       }
       return true;
@@ -630,6 +701,7 @@ export class Poller {
       if (job.status === "completed") return false; // a run we never saw: the next poll has it
       active = {
         repo,
+        origin: "synthetic-from-job",
         run: {
           id: job.run_id,
           name: job.workflow_name ?? "workflow",
@@ -651,7 +723,9 @@ export class Poller {
     if (i === -1) jobs.push(job);
     else jobs[i] = job;
     this.#jobs.set(job.run_id, jobs);
-    if (job.status === "completed") this.#recordCompleted(repo, active.run, [job]);
+    if (job.status === "completed") {
+      this.#recordCompleted(repo, active.run, [job], active.origin === "synthetic-from-job");
+    }
     return true;
   }
 
@@ -713,12 +787,26 @@ export class Poller {
     return [...new Set([...this.#fixedRepos(), ...this.#repos.map((r) => r.full_name)])];
   }
 
-  /** Forget the repo list, so the next poll re-reads it (the owners changed). */
+  /**
+   * Forget watched repos, runs, jobs, runners, health and forbidden cache so the next poll starts
+   * cleanly for the new owners / repos (prevents stale state from removed orgs).
+   */
   resetRepos(): void {
     this.#reposAt = -Infinity;
     this.#repos = [];
     this.#idle.clear();
     this.#polledAt.clear();
+    this.#runs.clear();
+    this.#jobs.clear();
+    this.#runUpdated.clear();
+    this.#runners = null;
+    this.#variable = { state: "unavailable", message: "pool health not read yet" };
+    this.#health = { state: "unavailable", message: "pool health not read yet" };
+    this.#forbidden.clear();
+    this.#finished.clear();
+    this.#finishedRuns = [];
+    this.#recent.clear();
+    indexRunners(null, currentPools());
   }
 
   /** Forget the finished runs once the event log has seen them. */
@@ -787,10 +875,12 @@ export class Poller {
    * or with webhooks live over {@linkcode POLL_STALE_INTERVALS} poll intervals.
    */
   #stale(): boolean {
+    if (this.#pollStatus.state !== "failing") return false;
     const limit = this.#hooksLive
       ? Math.max(POLL_STALE_MS, POLL_STALE_INTERVALS * this.#intervalMs)
       : POLL_STALE_MS;
-    return !this.#ok && (this.#lastOk === null || this.#now() - this.#lastOk > limit);
+    const lastOk = this.#pollStatus.lastSuccessAt;
+    return lastOk === null || this.#now() - lastOk > limit;
   }
 
   /** Drop a run's URLs from the client's ETag cache. */
@@ -819,9 +909,10 @@ export class Poller {
       clockOffsetMs: this.#client.clockOffset(),
       auth: this.#auth,
       poll: {
-        ok: this.#ok,
-        message: this.#lastError,
-        lastSuccessAt: this.#lastOk,
+        ok: this.#pollStatus.state === "ok",
+        status: this.#pollStatus.state,
+        message: this.#pollStatus.state === "failing" ? this.#pollStatus.message : "",
+        lastSuccessAt: this.#lastSuccessAt(),
         intervalMs: this.#intervalMs,
         backoffUntil: this.#client.backoffUntil(),
         slow: this.slow,

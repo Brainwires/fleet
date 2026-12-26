@@ -318,21 +318,25 @@ export async function tailSpool(
   } catch {
     return null;
   }
+  type TailState =
+    | { readonly state: "idle" }
+    | { readonly state: "reading"; readonly rerun: boolean }
+    | { readonly state: "stopped" };
   const cursor: SpoolCursor = { offset: size, partial: "", seen: new Set(seen) };
-  let busy = false;
-  /** A change arrived while a read ran: read again when it ends (no append is left unread). */
-  let again = false;
+  let tailState: TailState = { state: "idle" };
   const tick = async (): Promise<void> => {
-    if (busy) {
-      again = true;
+    if (tailState.state === "stopped") return;
+    if (tailState.state === "reading") {
+      tailState = { state: "reading", rerun: true };
       return;
     }
-    busy = true;
-    again = false;
+    tailState = { state: "reading", rerun: false };
     try {
       const st = await Deno.stat(path);
+      if (tailState.state !== "reading") return;
       const f = await Deno.open(path, { read: true });
       try {
+        if (tailState.state !== "reading") return;
         const deliveries = readSpool(cursor, st.size, (from) => {
           const len = Math.min(st.size - from, 4 * 1024 * 1024);
           const buf = new Uint8Array(len);
@@ -345,16 +349,20 @@ export async function tailSpool(
           }
           return buf.subarray(0, n);
         });
-        for (const d of deliveries) onDelivery(d);
+        for (const d of deliveries) {
+          if (tailState.state !== "reading") break;
+          onDelivery(d);
+        }
       } finally {
         f.close();
       }
     } catch {
       // Mid-rotation or briefly missing: the next tick reads it.
-    } finally {
-      busy = false;
     }
-    if (again) return tick();
+    if (tailState.state !== "reading") return;
+    const rerun = tailState.rerun;
+    tailState = { state: "idle" };
+    if (rerun) return tick();
   };
   const lastDeliveryAt = await lastSpoolDeliveryAt(dir);
   const watcher = opts.watch === false ? null : watchState({
@@ -371,6 +379,7 @@ export async function tailSpool(
   );
   return {
     stop: () => {
+      tailState = { state: "stopped" };
       clearInterval(id);
       watcher?.stop();
     },

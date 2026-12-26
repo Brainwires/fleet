@@ -200,7 +200,13 @@ export function summarize(
   queued: readonly JobRow[],
   pools: readonly PoolCard[],
   now: number,
-  extra: { pollOk: boolean; healthStale: boolean; pollStale?: boolean; forbidden?: number },
+  extra: {
+    pollOk: boolean;
+    pollStatus?: "never-polled" | "ok" | "failing";
+    healthStale: boolean;
+    pollStale?: boolean;
+    forbidden?: number;
+  },
 ): Summary {
   const reasons: string[] = [];
   let severity: Severity = "ok";
@@ -253,7 +259,10 @@ export function summarize(
     raise("warn");
     reasons.push("pool health is stale");
   }
-  if (!extra.pollOk) {
+  const pollFailing = extra.pollStatus !== undefined
+    ? extra.pollStatus === "failing"
+    : !extra.pollOk;
+  if (pollFailing) {
     raise("warn");
     reasons.push(
       extra.pollStale ? "GitHub poll failing: pools and queue are stale" : "GitHub poll failing",
@@ -293,6 +302,7 @@ export function buildSnapshot(input: SnapshotInput): Snapshot {
   const alerts: AlertRow[] = doc ? doc.alerts.map((a) => ({ ...a })) : [];
   const summary = summarize(runRows, qRows, pools, ghNow, {
     pollOk: input.poll.ok,
+    pollStatus: input.poll.status,
     healthStale: h.state === "stale",
     pollStale: input.poll.stale === true,
     forbidden: input.poll.forbidden?.length ?? 0,

@@ -116,14 +116,15 @@ export function parsePoolHealth(raw: string | null, now: number): HealthState {
   if (isObj(data.pools)) {
     for (const [label, p] of Object.entries(data.pools)) {
       if (!isObj(p) || typeof p.ok !== "boolean") continue;
+      const paused = p.paused === true;
       pools[label] = {
         ok: p.ok,
         reason: str(p.reason),
         since: ms(num(p.since)),
         slots: num(p.slots),
         busy: num(p.busy),
-        paused: p.paused === true,
-        degraded: p.degraded === true,
+        paused,
+        degraded: p.ok && !paused && p.degraded === true,
       };
     }
   }
@@ -133,14 +134,15 @@ export function parsePoolHealth(raw: string | null, now: number): HealthState {
       if (!isObj(p) || typeof p.ok !== "boolean") continue;
       const label = str(p.label) || null;
       const extraLabels = parseExtraLabels(p.labels, p.extra_labels, label);
+      const paused = p.paused === true;
       hosts[id] = {
         ok: p.ok,
         reason: str(p.reason),
         since: ms(num(p.since)),
         slots: num(p.slots),
         busy: num(p.busy),
-        paused: p.paused === true,
-        degraded: p.degraded === true,
+        paused,
+        degraded: p.ok && !paused && p.degraded === true,
         label,
         ...(extraLabels.length ? { extraLabels } : {}),
         runnerPrefix: str(p.runner_prefix) || null,

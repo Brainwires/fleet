@@ -48,9 +48,12 @@ export function statusFreshness(
   const pollBehind = !poll.ok || poll.backoffUntil !== null ||
     now - poll.lastSuccessAt > 2 * poll.intervalMs + POLL_GRACE_MS;
   // Quiet webhooks with jobs active are behind until the gap poll has reconciled after the last
-  // delivery (a queue that isn't moving sends nothing; the poll confirms it).
+  // delivery (a queue that isn't moving sends nothing; the poll confirms it). On cold boot with no
+  // delivery yet, a fresh poll within HOOK_GAP_MS confirms the active jobs.
   const hooksBehind = hooks.state === "stale" && active &&
-    (hooks.lastDeliveryAt === null || poll.lastSuccessAt < hooks.lastDeliveryAt + HOOK_GAP_MS);
+    (hooks.lastDeliveryAt !== null
+      ? poll.lastSuccessAt < hooks.lastDeliveryAt + HOOK_GAP_MS
+      : now - poll.lastSuccessAt > HOOK_GAP_MS);
   const state = pollBehind || hooksBehind ? "behind" : hooks.state === "live" ? "live" : "current";
   return { state, updatedAt, hooksQuiet };
 }

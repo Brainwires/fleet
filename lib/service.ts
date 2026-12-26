@@ -53,6 +53,7 @@ import {
   type TokenInfo,
   tokenKind,
 } from "./discover.ts";
+import { clearWorkflowCache } from "./control-runner.ts";
 /** A page that hasn't said it's visible for this long counts as hidden (it may be suspended). */
 export const VISIBLE_TTL_MS = 30_000;
 /** The secure-store key of a pasted token. */
@@ -150,6 +151,38 @@ const CI_FRESH_MS = 60 * 60_000;
 /** A token's check result. */
 export type TokenCheck = { ok: true } | { ok: false; message: string };
 
+/** Explicit service lifecycle state. */
+export type ServiceLifecycle = "unstarted" | "starting" | "running" | "stopped";
+
+/** Explicit authentication state: `client` and `poller` exist ONLY while `ready`. */
+export type ServiceAuth =
+  | { readonly state: "pending" }
+  | { readonly state: "needs-token" }
+  | { readonly state: "invalid" }
+  | {
+    readonly state: "ready";
+    readonly mode: "gh" | "stored" | "public";
+    readonly client: GitHubClient;
+    readonly poller: Poller;
+    readonly kind: ReturnType<typeof tokenKind>;
+  };
+
+/** Explicit poll execution state with an `AbortController` so stuck recovery never runs two polls concurrently. */
+export type PollExec =
+  | { readonly state: "idle" }
+  | {
+    readonly state: "in-flight";
+    readonly gen: number;
+    readonly startedAt: number;
+    readonly abort: AbortController;
+    readonly poller: Poller;
+    readonly promise: Promise<void>;
+    readonly watchdog: number | null;
+  };
+
+/** Who initiated a settings save (lets listeners like login-item sync avoid echo loops without a shared boolean). */
+export type SettingsChangeOrigin = "ui" | "tray" | "startup";
+
 /** The service. */
 export interface FleetService {
   /** Find a token and start polling. */
@@ -209,9 +242,14 @@ export interface FleetService {
    * Validate, save and apply new settings; the watched repos are re-read and a poll follows.
    * Resolves the problems instead when they don't validate (nothing changes then).
    */
-  saveSettings(raw: unknown): Promise<SettingsResult>;
-  /** Called after settings were applied (`previous`: what was in force before). */
-  onSettings(fn: (s: FleetSettings, previous: FleetSettings) => void): () => void;
+  saveSettings(
+    raw: unknown,
+    opts?: { readonly origin?: SettingsChangeOrigin },
+  ): Promise<SettingsResult>;
+  /** Called after settings were applied (`previous`: what was in force before, `origin`: who saved). */
+  onSettings(
+    fn: (s: FleetSettings, previous: FleetSettings, origin: SettingsChangeOrigin) => void,
+  ): () => void;
   /** Ask the window for the Settings view (the tray's Settings…); `settingsShown` clears it. */
   requestSettings(): void;
   settingsShown(): void;
@@ -257,21 +295,16 @@ export function createFleetService(deps: ServiceDeps): FleetService {
   const listeners = new Set<(s: Snapshot) => void>();
   let seen: SeenKeys = new Map();
   let durations: Record<string, number[]> = {};
-  let poller: Poller | null = null;
-  let client: GitHubClient | null = null;
-  let auth: AuthState = "pending";
+  let lifecycle: ServiceLifecycle = "unstarted";
+  let auth: ServiceAuth = { state: "pending" };
+  let pollExec: PollExec = { state: "idle" };
+  let pollGen = 0;
   let timer: number | null = null;
   let lastPoll = -Infinity;
   /** Failed polls in a row (a good poll resets it): the retry's backoff. */
   let failedPolls = 0;
-  let polling: Promise<void> | null = null;
-  /** When the poll in flight started, and its generation (a dropped stuck poll's result is ignored). */
-  let pollingSince = 0;
-  let pollGen = 0;
-  let pollWatchdog: number | null = null;
   const warn = deps.warn ?? ((m: string) => console.warn(m));
   let visibleUntil = -Infinity;
-  let stopped = false;
   let loading: Promise<void> | null = null;
   /** The log's newest line's time as loaded (before this start): the back-fill starts after it. */
   let logEndAt: number | null = null;
@@ -280,9 +313,10 @@ export function createFleetService(deps: ServiceDeps): FleetService {
   let tracker: TrackerState = restoreTracker(null, now());
   let prefs: FleetPrefs = {};
   let hooksEnabled = false;
+  let hooksEnabledAt: number | null = null;
   let hooksVia: "listener" | "spool" = "listener";
   let lastDelivery: number | null = null;
-  const hooks = () => hooksState(hooksEnabled, lastDelivery, now());
+  const hooks = () => hooksState(hooksEnabled, lastDelivery, now(), hooksEnabledAt);
   /** The agents' snapshot: when its data last changed, and from what. */
   let dataAt: number | null = null;
   let dataSource: "poll" | "hook" | "watch" = "poll";
@@ -294,14 +328,14 @@ export function createFleetService(deps: ServiceDeps): FleetService {
   let heartbeat: number | null = null;
   let journalChain: Promise<void> = Promise.resolve();
   const paused = () => prefs.notificationsPaused === true;
-  /** The token in use's kind (never the token): for the wizard's scope check. */
-  let currentKind = tokenKind(null);
   let settingsRequested = false;
   /** Run id → who dispatched it through the `ci` server (the run card's owner chip). */
   let ciOwners = new Map<number, CiOwnership>();
   let ciTimer: number | null = null;
   let ciFirst = true;
-  const settingsListeners = new Set<(s: FleetSettings, previous: FleetSettings) => void>();
+  const settingsListeners = new Set<
+    (s: FleetSettings, previous: FleetSettings, origin: SettingsChangeOrigin) => void
+  >();
   let settingsLoaded: Promise<void> | null = null;
   const localHealth = () => deps.localHealth ?? deps.localHealthFor?.(activeSettings());
   let history = new HistoryStore();
@@ -309,26 +343,31 @@ export function createFleetService(deps: ServiceDeps): FleetService {
   let historyTimer: number | null = null;
   let historyWriting: Promise<void> = Promise.resolve();
 
+  const isStopped = () => lifecycle === "stopped";
+  const authState = (): AuthState => (auth.state === "ready" ? auth.mode : auth.state);
+  const activeClient = (): GitHubClient | null => (auth.state === "ready" ? auth.client : null);
+  const activePoller = (): Poller | null => (auth.state === "ready" ? auth.poller : null);
   const visible = () => now() < visibleUntil;
   /** Now on GitHub's clock (the API's Date headers), for comparisons with GitHub's timestamps. */
-  const ghNow = () => now() + (client?.clockOffset() ?? 0);
+  const ghNow = () => now() + (activeClient()?.clockOffset() ?? 0);
   const plan = () =>
     pollPlan({
-      rate: client?.rate() ?? null,
+      rate: activeClient()?.rate() ?? null,
       visible: visible(),
-      publicOnly: auth === "public",
-      spentLastHour: client?.spentLastHour() ?? 0,
+      publicOnly: authState() === "public",
+      spentLastHour: activeClient()?.spentLastHour() ?? 0,
       now: now(),
       hooks: hooks(),
-      activeRuns: poller?.activeRuns ?? 0,
+      activeRuns: activePoller()?.activeRuns ?? 0,
     });
   const interval = () => plan().intervalMs;
 
   const emptySnapshot = (): Snapshot => ({
     at: now(),
-    auth,
+    auth: authState(),
     poll: {
-      ok: true,
+      ok: false,
+      status: "never-polled",
       message: "",
       lastSuccessAt: null,
       intervalMs: interval(),
@@ -357,13 +396,14 @@ export function createFleetService(deps: ServiceDeps): FleetService {
     watching === null ? {} : { watch: { on: watching, lastChangeAt: watchChangeAt } };
 
   const snapshot = (): Snapshot => {
-    if (!poller) return emptySnapshot();
+    const p = activePoller();
+    if (!p) return emptySnapshot();
     const pl = plan();
-    poller.intervalMs = pl.intervalMs;
-    poller.hooksLive = hooks() === "live";
-    poller.slow = pl.slow;
-    poller.auth = auth;
-    const base = poller.snapshot();
+    p.intervalMs = pl.intervalMs;
+    p.hooksLive = hooks() === "live";
+    p.slow = pl.slow;
+    p.auth = authState();
+    const base = p.snapshot();
     return {
       ...base,
       ...(ciOwners.size ? { running: withCi(base.running), queued: withCi(base.queued) } : {}),
@@ -396,13 +436,14 @@ export function createFleetService(deps: ServiceDeps): FleetService {
   /** Read the `ci` ledger: new records become events; ownership follows. */
   const readCi = async () => {
     const read = deps.readCiLedger;
-    if (!read || stopped) return;
+    if (!read || isStopped()) return;
     let recs: CiRecord[];
     try {
       recs = await read();
     } catch {
       recs = [];
     }
+    if (isStopped()) return;
     const first = ciFirst;
     ciFirst = false;
     if (recs.length) {
@@ -420,12 +461,12 @@ export function createFleetService(deps: ServiceDeps): FleetService {
       }
       emit();
     }
-    if (!stopped) ciTimer = setT(() => void readCi(), deps.ciLedgerPollMs ?? CI_LEDGER_POLL_MS);
+    if (!isStopped()) ciTimer = setT(() => void readCi(), deps.ciLedgerPollMs ?? CI_LEDGER_POLL_MS);
   };
 
   /** Sample the pool cards into the history (each series at most every 10 s). */
   const sampleHistory = (s: Snapshot) => {
-    if (!poller || s.poll.lastSuccessAt === null) return;
+    if (!activePoller() || s.poll.lastSuccessAt === null) return;
     try {
       history.sample(
         now(),
@@ -448,15 +489,21 @@ export function createFleetService(deps: ServiceDeps): FleetService {
     historyTimer = null;
     if (!deps.saveHistory || !history.dirty) return historyWriting;
     const save = deps.saveHistory;
+    const rev = history.saveRevision;
     const doc = history.toJSON(now());
-    historyWriting = historyWriting.then(() => save(doc)).catch(() => {
-      history.dirty = true; // try again at the next save
-    });
+    historyWriting = historyWriting
+      .then(() => save(doc))
+      .then(() => {
+        history.markSaved(rev);
+      })
+      .catch(() => {
+        // Unmarked: history.dirty stays true so the next save retries.
+      });
     return historyWriting;
   };
 
   const scheduleHistorySave = () => {
-    if (!deps.saveHistory || historyTimer !== null || stopped || !history.dirty) return;
+    if (!deps.saveHistory || historyTimer !== null || isStopped() || !history.dirty) return;
     historyTimer = setT(() => {
       historyTimer = null;
       void flushHistory();
@@ -490,6 +537,7 @@ export function createFleetService(deps: ServiceDeps): FleetService {
     })();
 
   const emit = () => {
+    if (isStopped()) return;
     const s = snapshot();
     sampleHistory(s);
     for (const fn of listeners) {
@@ -504,7 +552,7 @@ export function createFleetService(deps: ServiceDeps): FleetService {
   const persist = async () => {
     try {
       await deps.save({
-        durations: poller?.durations() ?? durations,
+        durations: activePoller()?.durations() ?? durations,
         notified: Object.fromEntries(seen),
         prefs,
       });
@@ -513,17 +561,26 @@ export function createFleetService(deps: ServiceDeps): FleetService {
     }
   };
 
-  const use = (token: string | null, state: AuthState) => {
-    client = createGitHubClient({
+  const abortInFlightPoll = () => {
+    if (pollExec.state !== "in-flight") return;
+    if (pollExec.watchdog !== null) clearT(pollExec.watchdog);
+    pollExec.abort.abort();
+    pollExec = { state: "idle" };
+  };
+
+  const use = (token: string | null, mode: "gh" | "stored" | "public") => {
+    abortInFlightPoll();
+    const prevPoller = activePoller();
+    if (prevPoller) durations = prevPoller.durations();
+    const nextClient = createGitHubClient({
       token,
       fetch: deps.fetch,
       now,
       ...(deps.requestTimeoutMs ? { timeoutMs: deps.requestTimeoutMs } : {}),
     });
-    if (poller) durations = poller.durations();
-    poller = new Poller({
-      client,
-      auth: state,
+    const nextPoller = new Poller({
+      client: nextClient,
+      auth: mode,
       now,
       durations,
       publicOnly: token === null,
@@ -536,9 +593,16 @@ export function createFleetService(deps: ServiceDeps): FleetService {
       // `history` is replaced once the file loads: read it on each lookup.
       estimates: () => estimatesOf(history),
     });
-    currentKind = tokenKind(token);
-    auth = state;
+    auth = {
+      state: "ready",
+      mode,
+      client: nextClient,
+      poller: nextPoller,
+      kind: tokenKind(token),
+    };
+    clearWorkflowCache();
     lastPoll = -Infinity;
+    failedPolls = 0;
   };
 
   /**
@@ -553,11 +617,11 @@ export function createFleetService(deps: ServiceDeps): FleetService {
   };
 
   const schedule = () => {
-    if (stopped) return;
+    if (isStopped()) return;
     if (timer !== null) clearT(timer);
     timer = null;
-    if (!poller) return;
-    const backoff = client?.backoffUntil() ?? null;
+    if (!activePoller()) return;
+    const backoff = activeClient()?.backoffUntil() ?? null;
     const pl = plan();
     const retryAt = failedPolls > 0
       ? lastPoll + Math.min(pl.intervalMs, POLL_RETRY_MS * 2 ** (failedPolls - 1))
@@ -587,9 +651,9 @@ export function createFleetService(deps: ServiceDeps): FleetService {
       updatedAt: dataAt ?? startedAt,
       source: dataSource,
       snapshot: snapshot(),
-      hosts: poller?.hosts() ?? {},
-      runs: poller?.knownRuns() ?? [],
-      annotations: poller?.annotations ?? new Map(),
+      hosts: activePoller()?.hosts() ?? {},
+      runs: activePoller()?.knownRuns() ?? [],
+      annotations: activePoller()?.annotations ?? new Map(),
       ciOwners,
     });
 
@@ -617,7 +681,7 @@ export function createFleetService(deps: ServiceDeps): FleetService {
 
   /** Re-arm the heartbeat: the file is rewritten (`written_at`) at least once a minute. */
   const beat = () => {
-    if (!deps.saveAgentSnapshot || stopped) return;
+    if (!deps.saveAgentSnapshot || isStopped()) return;
     if (heartbeat !== null) clearT(heartbeat);
     heartbeat = setT(() => {
       heartbeat = null;
@@ -628,23 +692,25 @@ export function createFleetService(deps: ServiceDeps): FleetService {
   /** Write the agents' snapshot; writes asked for meanwhile coalesce into one more. */
   const writeAgent = (): Promise<void> => {
     const save = deps.saveAgentSnapshot;
-    if (!save) return Promise.resolve();
+    if (!save || isStopped()) return Promise.resolve();
     if (agentWriting) {
       agentDirty = true;
       return agentWriting;
     }
     agentWriting = (async () => {
       do {
+        if (isStopped()) break;
         agentDirty = false;
         try {
           const a = agentSnapshot();
           // A health line logged now moves the log's seq: the file then says so.
           const logged = await recordHealth(a).catch(() => false);
+          if (isStopped()) break;
           await save(logged ? agentSnapshot() : a);
         } catch {
           // Best effort: the next update or heartbeat writes again.
         }
-      } while (agentDirty);
+      } while (agentDirty && !isStopped());
     })().finally(() => {
       agentWriting = null;
       beat();
@@ -681,16 +747,17 @@ export function createFleetService(deps: ServiceDeps): FleetService {
   let hookChain: Promise<void> = Promise.resolve();
 
   const pollNow = (): Promise<void> => {
-    if (polling) {
-      if (now() - pollingSince < POLL_STUCK_MS) return polling;
+    if (isStopped()) return Promise.resolve();
+    if (pollExec.state === "in-flight") {
+      if (now() - pollExec.startedAt < POLL_STUCK_MS) return pollExec.promise;
       warn(
         `fleet: a poll ran over ${POLL_STUCK_MS / 60_000} min; dropped it and polling again`,
       );
-      polling = null;
+      // Abort the stuck poll so two concurrent polls NEVER mutate the same Poller state.
+      abortInFlightPoll();
     }
-    if (pollWatchdog !== null) clearT(pollWatchdog);
-    pollWatchdog = null;
-    if (!poller) return Promise.resolve();
+    const p = activePoller();
+    if (!p) return Promise.resolve();
     // Under the rate floor nothing polls until the reset (the runner scheduler needs the budget).
     const nb = plan().notBefore;
     if (nb !== null && now() < nb) {
@@ -698,41 +765,54 @@ export function createFleetService(deps: ServiceDeps): FleetService {
       schedule();
       return Promise.resolve();
     }
-    const p = poller;
     const gen = ++pollGen;
-    pollingSince = now();
+    const abort = new AbortController();
     // Belt and braces: if this poll never settles, the watchdog drops it and polls again.
-    pollWatchdog = stopped ? null : setT(() => {
-      pollWatchdog = null;
+    const watchdog = isStopped() ? null : setT(() => {
+      if (pollExec.state === "in-flight" && pollExec.gen === gen) {
+        pollExec = { ...pollExec, watchdog: null };
+      }
       void pollNow();
     }, POLL_STUCK_MS + 1000);
     const current = (async () => {
       lastPoll = now();
-      const r = await p.poll();
-      if (gen !== pollGen) return; // dropped as stuck: a newer poll owns the state
-      if (p !== poller) return; // the token changed meanwhile
+      const r = await p.poll(abort.signal);
+      if (isStopped() || abort.signal.aborted || gen !== pollGen) return;
+      if (p !== activePoller()) return; // the token changed meanwhile
       failedPolls = r.ok || r.authFailed ? 0 : failedPolls + 1;
       if (r.authFailed) {
-        auth = "invalid";
-        poller = null;
+        // Transition auth out of "ready": clears BOTH poller AND client so the revoked token
+        // is never reused by tokenInfo() or ownerRepos().
+        auth = { state: "invalid" };
+        clearWorkflowCache();
       } else {
         if (r.ok) {
           await recordEvents(p);
+          if (isStopped() || p !== activePoller()) return;
           dataAt = now();
           dataSource = "poll";
         }
         await notifyAndPersist();
       }
+      if (isStopped()) return;
       await writeAgent();
       emit();
     })().finally(() => {
-      if (gen !== pollGen) return;
-      if (pollWatchdog !== null) clearT(pollWatchdog);
-      pollWatchdog = null;
-      polling = null;
-      schedule();
+      if (pollExec.state === "in-flight" && pollExec.gen === gen) {
+        if (pollExec.watchdog !== null) clearT(pollExec.watchdog);
+        pollExec = { state: "idle" };
+        schedule();
+      }
     });
-    polling = current;
+    pollExec = {
+      state: "in-flight",
+      gen,
+      startedAt: now(),
+      abort,
+      poller: p,
+      promise: current,
+      watchdog,
+    };
     return current;
   };
 
@@ -800,7 +880,7 @@ export function createFleetService(deps: ServiceDeps): FleetService {
 
   const tryGh = async (): Promise<boolean> => {
     const t = await deps.ghToken().catch(() => null);
-    if (!t) return false;
+    if (!t || isStopped()) return false;
     use(t, "gh");
     return true;
   };
@@ -829,23 +909,34 @@ export function createFleetService(deps: ServiceDeps): FleetService {
 
   return {
     async start() {
+      if (lifecycle !== "unstarted") return;
+      lifecycle = "starting";
       await loadSettings();
+      if (isStopped()) return;
       await loadState();
+      if (isStopped()) return;
       await backfill();
+      if (isStopped()) return;
       await readCi();
+      if (isStopped()) return;
       // In the background: a first-run back-fill reads the whole spool.
       void loadHistory();
       if (!(await tryGh())) {
+        if (isStopped()) return;
         const stored = await deps.secrets.get(TOKEN_KEY).catch(() => null);
+        if (isStopped()) return;
         if (stored) use(stored, "stored");
-        else auth = "needs-token";
+        else auth = { state: "needs-token" };
       }
+      if (isStopped()) return;
+      lifecycle = "running";
       emit();
-      if (poller) await pollNow();
+      if (activePoller()) await pollNow();
       else await writeAgent();
     },
     snapshot,
     visibility(v) {
+      if (isStopped()) return;
       const wasVisible = visible();
       visibleUntil = v ? now() + VISIBLE_TTL_MS : -Infinity;
       if (v && !wasVisible) {
@@ -855,34 +946,43 @@ export function createFleetService(deps: ServiceDeps): FleetService {
     },
     refresh: () => pollNow(),
     async setToken(raw) {
+      if (isStopped()) return { ok: false, message: "Fleet is stopped." };
       const token = cleanToken(raw);
       if (!token) return { ok: false, message: "That doesn't look like a GitHub token." };
       const r = await check(token);
       if (!r.ok) return r;
+      if (isStopped()) return { ok: false, message: "Fleet is stopped." };
       await deps.secrets.set(TOKEN_KEY, token);
+      if (isStopped()) return { ok: false, message: "Fleet is stopped." };
       use(token, "stored");
       emit();
       void pollNow();
       return { ok: true };
     },
     async retryGh() {
+      if (isStopped()) return false;
       const ok = await tryGh();
+      if (isStopped()) return false;
       emit();
       if (ok) void pollNow();
       return ok;
     },
     async clearToken() {
+      if (isStopped()) return;
       await deps.secrets.delete(TOKEN_KEY).catch(() => {});
-      if (auth === "stored" || auth === "invalid") {
-        poller = null;
-        client = null;
-        auth = "needs-token";
+      if (isStopped()) return;
+      const st = authState();
+      if (st === "stored" || st === "invalid") {
+        abortInFlightPoll();
+        auth = { state: "needs-token" };
+        clearWorkflowCache();
         if (timer !== null) clearT(timer);
         timer = null;
       }
       emit();
     },
     async usePublic() {
+      if (isStopped()) return;
       use(null, "public");
       emit();
       await pollNow();
@@ -892,7 +992,9 @@ export function createFleetService(deps: ServiceDeps): FleetService {
       return () => listeners.delete(fn);
     },
     setHooksEnabled(on, how = "listener") {
+      if (isStopped()) return;
       hooksEnabled = on;
+      hooksEnabledAt = on ? (hooksEnabledAt ?? now()) : null;
       hooksVia = how;
       emit();
       schedule();
@@ -902,12 +1004,14 @@ export function createFleetService(deps: ServiceDeps): FleetService {
     },
     applyHook(d) {
       hookChain = hookChain.then(async () => {
+        if (isStopped()) return;
         lastDelivery = Math.max(lastDelivery ?? 0, d.receivedAt);
         // A replay (its newest timestamp over 10 min old on GitHub's clock) changes nothing.
         if (isStaleDelivery(d.event, d.payload, ghNow())) return;
-        const p = poller;
+        const p = activePoller();
         if (!p || !p.applyHook(d)) return;
         await recordEvents(p);
+        if (isStopped() || p !== activePoller()) return;
         dataAt = now();
         dataSource = "hook";
         await notifyAndPersist();
@@ -922,11 +1026,12 @@ export function createFleetService(deps: ServiceDeps): FleetService {
     localStateChanged() {
       // On the hooks' chain: the poller's state is changed by one thing at a time.
       hookChain = hookChain.then(async () => {
-        const p = poller;
-        if (!p || stopped) return;
+        const p = activePoller();
+        if (!p || isStopped()) return;
         if (!(await p.refreshLocal())) return;
-        if (p !== poller) return; // the token changed meanwhile
+        if (isStopped() || p !== activePoller()) return; // the token changed meanwhile
         await recordEvents(p);
+        if (isStopped() || p !== activePoller()) return;
         dataAt = now();
         dataSource = "watch";
         watchChangeAt = dataAt;
@@ -937,19 +1042,21 @@ export function createFleetService(deps: ServiceDeps): FleetService {
       return hookChain;
     },
     setWatching(on) {
-      if (watching === on) return;
+      if (isStopped() || watching === on) return;
       watching = on;
       emit();
     },
     backfill,
     events: (seq) => ({ events: log.after(seq), lastSeq: log.lastSeq }),
     async logAction(e) {
+      if (isStopped()) return;
       const added = log.append([{ ...e, at: now(), user: true }]);
       await saveLog();
       await journal(added);
       emit();
     },
     async setNotificationsPaused(v) {
+      if (isStopped()) return;
       prefs = { ...prefs, notificationsPaused: v };
       await persist();
       emit();
@@ -959,13 +1066,18 @@ export function createFleetService(deps: ServiceDeps): FleetService {
     },
     prefs: () => prefs,
     async setPrefs(p) {
+      if (isStopped()) return;
       prefs = { ...prefs, ...p };
       await persist();
     },
-    github: () => (client && poller ? { client, poller, canWrite: auth !== "public" } : null),
+    github: () =>
+      auth.state === "ready"
+        ? { client: auth.client, poller: auth.poller, canWrite: auth.mode !== "public" }
+        : null,
     settings: () => activeSettings(),
     settingsReady: () => loadSettings(),
-    async saveSettings(raw) {
+    async saveSettings(raw, opts) {
+      if (isStopped()) return { ok: false, errors: ["Fleet is stopped."] };
       const r = validateSettings(raw);
       if (!r.ok) return r;
       const previous = activeSettings();
@@ -974,18 +1086,27 @@ export function createFleetService(deps: ServiceDeps): FleetService {
       } catch {
         return { ok: false, errors: ["the settings file couldn't be written"] };
       }
+      if (isStopped()) return { ok: false, errors: ["Fleet is stopped."] };
+      const origin: SettingsChangeOrigin = opts?.origin ?? "ui";
       applySettings(r.settings);
       const watched = (s: FleetSettings) => JSON.stringify([s.owners, s.repos]);
-      if (watched(previous) !== watched(r.settings)) poller?.resetRepos();
+      const p = activePoller();
+      if (watched(previous) !== watched(r.settings)) {
+        p?.resetRepos();
+      } else {
+        // Keep pool definitions and runnerIndex coherent with still-live jobs when only pool /
+        // scheduler / unrelated settings changed.
+        p?.reapplyPools();
+      }
       for (const fn of settingsListeners) {
         try {
-          fn(r.settings, previous);
+          fn(r.settings, previous, origin);
         } catch {
           // A listener's failure is its own.
         }
       }
       emit();
-      if (poller) void pollNow();
+      if (activePoller()) void pollNow();
       return r;
     },
     onSettings(fn) {
@@ -993,19 +1114,23 @@ export function createFleetService(deps: ServiceDeps): FleetService {
       return () => settingsListeners.delete(fn);
     },
     requestSettings() {
+      if (isStopped()) return;
       settingsRequested = true;
       emit();
     },
     settingsShown() {
-      if (!settingsRequested) return;
+      if (isStopped() || !settingsRequested) return;
       settingsRequested = false;
       emit();
     },
     tokenInfo: () =>
-      discoverToken(auth === "public" ? null : client, auth === "public" ? "none" : currentKind),
+      auth.state === "ready" && auth.mode !== "public"
+        ? discoverToken(auth.client, auth.kind)
+        : discoverToken(null, "none"),
     async ownerRepos(owner, kind) {
-      if (!client) return [];
-      return await listOwnerRepos(client, owner, kind).catch(() => []);
+      const c = activeClient();
+      if (!c) return [];
+      return await listOwnerRepos(c, owner, kind).catch(() => []);
     },
     poolDetail: (pool, range) =>
       poolDetail({
@@ -1020,15 +1145,14 @@ export function createFleetService(deps: ServiceDeps): FleetService {
     historyReady: () => loadHistory(),
     flushHistory,
     stop() {
-      stopped = true;
+      lifecycle = "stopped";
+      abortInFlightPoll();
       if (historyTimer !== null) clearT(historyTimer);
       historyTimer = null;
       if (timer !== null) clearT(timer);
       timer = null;
       if (heartbeat !== null) clearT(heartbeat);
       heartbeat = null;
-      if (pollWatchdog !== null) clearT(pollWatchdog);
-      pollWatchdog = null;
       if (ciTimer !== null) clearT(ciTimer);
       ciTimer = null;
     },

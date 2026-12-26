@@ -163,6 +163,12 @@ export interface StateWatch {
   stop(): void;
 }
 
+/** Explicit per-directory watch state: a folder is watching, waiting to retry, or stopped. */
+type DirWatchState =
+  | { readonly state: "watching"; readonly watch: FolderWatch }
+  | { readonly state: "retrying"; readonly timer: number }
+  | { readonly state: "stopped" };
+
 /**
  * Watch the targets' folders. Targets on one folder share a watch. The watches open synchronously
  * (so a folder that exists is watched when this returns); a failed one is retried every `retryMs`,
@@ -182,24 +188,36 @@ export function watchState(opts: StateWatchOptions): StateWatch {
     maxWaitMs: opts.maxWaitMs ?? WATCH_MAX_WAIT_MS,
     timers,
   });
-  const open = new Map<string, FolderWatch>();
-  const retries = new Map<string, number>();
+  const dirs = new Map<string, DirWatchState>();
   let stopped = false;
-  const report = () => opts.onWatching?.(open.size, byDir.size);
+  const watchingCount = (): number => {
+    let n = 0;
+    for (const s of dirs.values()) if (s.state === "watching") n++;
+    return n;
+  };
+  const report = () => opts.onWatching?.(watchingCount(), byDir.size);
 
   const retry = (dir: string) => {
-    if (stopped || retries.has(dir)) return;
-    retries.set(
-      dir,
-      timers.setTimeout(() => {
-        retries.delete(dir);
-        if (arm(dir)) debounce.trigger();
-      }, retryMs),
-    );
+    if (stopped) return;
+    const cur = dirs.get(dir);
+    if (cur?.state === "retrying" || cur?.state === "watching") return;
+    const timer = timers.setTimeout(() => {
+      const nowState = dirs.get(dir);
+      if (stopped || nowState?.state !== "retrying" || nowState.timer !== timer) return;
+      dirs.delete(dir);
+      if (arm(dir)) debounce.trigger();
+    }, retryMs);
+    dirs.set(dir, { state: "retrying", timer });
   };
 
   const arm = (dir: string): boolean => {
-    if (stopped || open.has(dir)) return false;
+    if (stopped) return false;
+    const cur = dirs.get(dir);
+    if (cur?.state === "watching") return false;
+    if (cur?.state === "retrying") {
+      timers.clearTimeout(cur.timer);
+      dirs.delete(dir);
+    }
     let w: FolderWatch;
     try {
       w = watch(dir);
@@ -207,20 +225,22 @@ export function watchState(opts: StateWatchOptions): StateWatch {
       retry(dir);
       return false;
     }
-    open.set(dir, w);
+    dirs.set(dir, { state: "watching", watch: w });
     report();
     const targets = byDir.get(dir) ?? [];
     void (async () => {
       try {
         for await (const ev of w) {
+          if (stopped) break;
           const names = targets.flatMap((t) => matchedNames(ev, t));
           if (names.length) debounce.trigger(names);
         }
       } catch {
         // The folder went away, or the watch was closed.
       } finally {
-        if (open.get(dir) === w) {
-          open.delete(dir);
+        const s = dirs.get(dir);
+        if (s?.state === "watching" && s.watch === w) {
+          dirs.delete(dir);
           report();
           retry(dir);
         }
@@ -233,17 +253,19 @@ export function watchState(opts: StateWatchOptions): StateWatch {
 
   return {
     get watching() {
-      return open.size;
+      return watchingCount();
     },
     stop() {
       if (stopped) return;
       stopped = true;
       debounce.cancel();
-      for (const id of retries.values()) timers.clearTimeout(id);
-      retries.clear();
-      const all = [...open.values()];
-      open.clear();
-      for (const w of all) {
+      const openWatches: FolderWatch[] = [];
+      for (const [dir, s] of dirs) {
+        if (s.state === "retrying") timers.clearTimeout(s.timer);
+        else if (s.state === "watching") openWatches.push(s.watch);
+        dirs.set(dir, { state: "stopped" });
+      }
+      for (const w of openWatches) {
         try {
           w.close();
         } catch {

@@ -166,7 +166,11 @@ Deno.test("history: the file round-trips; garbage and a newer version give an em
   h.sample(T0, [{ key: "p", busy: 2, slots: 4, queued: 1, waitMs: 5000, paused: true }]);
   h.jobDone(rec(7), T0);
   h.backfilledAt = T0;
+  const rev = h.saveRevision;
   const doc = JSON.parse(JSON.stringify(h.toJSON(T0)));
+  // toJSON() does not clear dirty before the async disk write succeeds; markSaved(rev) does.
+  assert(h.dirty);
+  h.markSaved(rev);
   assertFalse(h.dirty);
   // Zero fields are left out of the file.
   assertEquals(Object.keys(doc.series.p.fine[0]).includes("unhealthy"), false);

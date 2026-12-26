@@ -175,7 +175,10 @@ Deno.test("hooks: constant-time compare and the state badge", () => {
   assertFalse(safeEqual("abc", "abd"));
   assertFalse(safeEqual("abc", "abcd"));
   assertEquals(hooksState(false, NOW, NOW), "off");
-  assertEquals(hooksState(true, null, NOW), "stale");
+  // Cold boot: enabled with no delivery yet is live within the grace window, stale after HOOKS_STALE_MS.
+  assertEquals(hooksState(true, null, NOW), "live");
+  assertEquals(hooksState(true, null, NOW + 60_000, NOW), "live");
+  assertEquals(hooksState(true, null, NOW + HOOKS_STALE_MS, NOW), "stale");
   assertEquals(hooksState(true, NOW - 60_000, NOW), "live");
   assertEquals(hooksState(true, NOW - HOOKS_STALE_MS - 1, NOW), "stale");
 });
@@ -211,7 +214,8 @@ Deno.test("hooks: deliveries feed the state and the event log; the timer follows
   await svc.start(); // seeds the log
   svc.setHooksEnabled(true);
   svc.visibility(true);
-  assertEquals(svc.snapshot().hooks.state, "stale");
+  // Cold boot with webhooks freshly enabled: live during the grace window (not false stale).
+  assertEquals(svc.snapshot().hooks.state, "live");
   const queued = svc.snapshot().summary.queued;
   t += 5000;
   const d = (id: string, job: Record<string, unknown>): HookDelivery => ({

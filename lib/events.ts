@@ -127,15 +127,29 @@ export interface TrackerState {
   healthSeeded?: boolean;
 }
 
+/** Explicit recovery-hold state for a logged health problem. */
+export type HealthProblemState =
+  | { readonly phase: "active" }
+  | {
+    readonly phase: "clearing";
+    /** When the problem was first seen gone (for `lasted_ms`). */
+    readonly clearedAt: number;
+    /** Accumulated unblind milliseconds observed clear so far (blind time never counts). */
+    readonly unblindClearMs: number;
+    /** Timestamp of the previous unblind check while clearing (`null` while blind). */
+    readonly lastCheckedAt: number | null;
+  };
+
 /** A health problem as last logged: what it was, and since when. */
 export interface HealthMemo {
   readonly sig: string;
   readonly sev: "warn" | "bad";
   readonly text: string;
   readonly since: number;
-  /** When it was first seen gone (epoch ms): it is RECOVERED only once it stays gone for
-   * {@linkcode HEALTH_RECOVER_HOLD_MS}, so a pool that flips back within seconds reports nothing. */
+  /** When it was first seen gone (epoch ms): kept for backwards compatibility with older logs. */
   readonly clearedAt?: number;
+  /** Explicit hold state: tracks unblind clear time so blind periods never trigger recovery. */
+  readonly hold?: HealthProblemState;
 }
 
 /** How long a health problem must stay gone before its RECOVERED event (a host's VM limit can flip
@@ -147,7 +161,17 @@ export const ALERT_REPEAT_MS = 24 * 60 * 60_000;
 
 /** A fresh tracker. */
 export function newTracker(): TrackerState {
-  return { v: 1, savedAt: 0, seeded: false, jobs: {}, runs: {}, pools: {}, alerts: [] };
+  return {
+    v: 1,
+    savedAt: 0,
+    seeded: false,
+    healthSeeded: false,
+    jobs: {},
+    runs: {},
+    pools: {},
+    alerts: [],
+    health: {},
+  };
 }
 
 /**
@@ -472,30 +496,61 @@ function healthEvents(state: TrackerState, obs: Observation, seeding: boolean): 
   const h = obs.health;
   if (h.state !== "ok") return [];
   const out: NewEvent[] = [];
-  const pool = (label: string, sev: EventSeverity, text: string): NewEvent => ({
+  const pool = (id: string, sev: EventSeverity, text: string): NewEvent => ({
     at: obs.now,
     sev,
     kind: "pool-health",
     repo: "",
-    workflow: `pool ${poolIdOfLabel(label)}`,
+    workflow: `pool ${id}`,
     job: null,
     text,
     url: null,
   });
-  for (const [label, p] of Object.entries(h.doc.pools)) {
-    const prev = state.pools[label];
-    if (prev && !seeding) {
-      const id = poolIdOfLabel(label);
-      // A pause is reported as not healthy too: only a failure is "unhealthy" (lib/pool-status.ts).
-      const paused = healthIsPaused(p);
-      if (prev.ok && !p.ok && !paused) {
-        out.push(pool(label, "bad", `${id} unhealthy${p.reason ? `: ${p.reason}` : ""}`));
-      }
-      if (!prev.ok && !prev.paused && p.ok) out.push(pool(label, "ok", `${id} healthy again`));
-      if (!prev.paused && paused) out.push(pool(label, "warn", `${id} paused`));
-      if (prev.paused && !paused) out.push(pool(label, "info", `${id} resumed`));
+  // Key `state.pools` consistently by pool id (matching lib/health-watch.ts): prefer per-pool
+  // `hosts` when present, else map `pools` labels via `poolIdOfLabel`.
+  const hostEntries = Object.entries(h.doc.hosts ?? {});
+  const poolEntries: {
+    id: string;
+    legacyKey: string | null;
+    ok: boolean;
+    paused: boolean;
+    reason: string;
+  }[] = hostEntries.length > 0
+    ? hostEntries.map(([id, p]) => ({
+      id,
+      legacyKey: p.label,
+      ok: p.ok,
+      paused: healthIsPaused(p),
+      reason: p.reason,
+    }))
+    : Object.entries(h.doc.pools).map(([label, p]) => ({
+      id: poolIdOfLabel(label),
+      legacyKey: label,
+      ok: p.ok,
+      paused: healthIsPaused(p),
+      reason: p.reason,
+    }));
+  for (const entry of poolEntries) {
+    const prev = state.pools[entry.id] ??
+      (entry.legacyKey && entry.legacyKey !== entry.id ? state.pools[entry.legacyKey] : undefined);
+    if (entry.legacyKey && entry.legacyKey !== entry.id && entry.legacyKey in state.pools) {
+      delete state.pools[entry.legacyKey];
     }
-    state.pools[label] = { ok: p.ok, paused: healthIsPaused(p) };
+    if (prev && !seeding) {
+      // A pause is reported as not healthy too: only a failure is "unhealthy" (lib/pool-status.ts).
+      const paused = entry.paused;
+      if (prev.ok && !entry.ok && !paused) {
+        out.push(
+          pool(entry.id, "bad", `${entry.id} unhealthy${entry.reason ? `: ${entry.reason}` : ""}`),
+        );
+      }
+      if (!prev.ok && !prev.paused && entry.ok) {
+        out.push(pool(entry.id, "ok", `${entry.id} healthy again`));
+      }
+      if (!prev.paused && paused) out.push(pool(entry.id, "warn", `${entry.id} paused`));
+      if (prev.paused && !paused) out.push(pool(entry.id, "info", `${entry.id} resumed`));
+    }
+    state.pools[entry.id] = { ok: entry.ok, paused: entry.paused };
   }
   const known = new Set(state.alerts);
   const raised = state.raised ??= {};

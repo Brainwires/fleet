@@ -183,9 +183,12 @@ export class ZoomController {
   #level = ZOOM_DEFAULT;
   #listeners = new Set<(pct: number) => void>();
   #last: { action: ZoomAction; source: "page" | "menu"; at: number } | null = null;
-  /** This page's saves still unanswered, and the newest one's number. */
+  /** This page's saves still unanswered, their target levels, and the newest one's number. */
   #inFlight = 0;
   #seq = 0;
+  #inFlightTargets = new Map<number, number>();
+  /** Latest external backend push received while our own saves were in flight. */
+  #pendingExternal: number | null = null;
 
   constructor(deps: ZoomControllerDeps) {
     this.#deps = deps;
@@ -202,11 +205,21 @@ export class ZoomController {
   }
 
   /**
-   * A level from the backend (the saved one, another window's change). Ignored while this page's
-   * own saves are unanswered: their events would step a quick run of presses back and forth.
+   * A level from the backend (the saved one, another window's change). While this page's own saves
+   * are unanswered, echoes of those in-flight saves are ignored so a quick run of presses never
+   * steps back, while external pushes are held and reconciled once all saves settle.
    */
   set(pct: unknown): void {
-    if (this.#inFlight === 0) this.#show(pct);
+    const z = clampZoom(pct);
+    if (this.#inFlight === 0) {
+      this.#show(z);
+      return;
+    }
+    // If an external push was already buffered, any subsequent push updates it; otherwise ignore
+    // echoes matching one of our own in-flight save targets.
+    if (this.#pendingExternal !== null || ![...this.#inFlightTargets.values()].includes(z)) {
+      this.#pendingExternal = z;
+    }
   }
 
   #show(pct: unknown): void {
@@ -229,6 +242,8 @@ export class ZoomController {
     this.#show(next);
     const seq = ++this.#seq;
     this.#inFlight++;
+    this.#inFlightTargets.set(seq, next);
+    this.#pendingExternal = null;
     let saved: Promise<number>;
     try {
       saved = this.#deps.save(next);
@@ -237,11 +252,24 @@ export class ZoomController {
     }
     void saved.then((kept) => {
       this.#inFlight--;
-      // The newest save's answer is the level (the backend clamps it); older ones are passed.
-      if (seq === this.#seq) this.#show(kept);
+      this.#inFlightTargets.delete(seq);
+      if (this.#inFlight === 0) {
+        const ext = this.#pendingExternal;
+        this.#pendingExternal = null;
+        if (ext !== null) this.#show(ext);
+        else if (seq === this.#seq) this.#show(kept);
+      } else if (seq === this.#seq) {
+        this.#show(kept);
+      }
     }, () => {
       // Off desktop (`denext task dev`): the level holds for this page only.
       this.#inFlight--;
+      this.#inFlightTargets.delete(seq);
+      if (this.#inFlight === 0 && this.#pendingExternal !== null) {
+        const ext = this.#pendingExternal;
+        this.#pendingExternal = null;
+        this.#show(ext);
+      }
     });
   }
 }
