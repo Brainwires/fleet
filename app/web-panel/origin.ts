@@ -76,15 +76,24 @@ export interface OriginTarget {
 
 /**
  * Restore `origin`'s screen now and its scroll offsets once that screen has laid out again
- * (`afterLayout`: two animation frames in the page).
+ * (`afterLayout`: two animation frames in the page). Returns a cancel function that aborts any
+ * pending scroll restore on re-trigger or unmount.
  */
 export function restoreOrigin(
   origin: PanelOrigin,
   target: OriginTarget,
-  afterLayout: (fn: () => void) => void,
-): void {
+  afterLayout: (fn: () => void) => (() => void) | void,
+): () => void {
   target.setTab(origin.tab);
   target.setRange(origin.range);
   target.setPool(origin.pool);
-  if (origin.scroll.length > 0) afterLayout(() => restoreScroll(origin.scroll));
+  if (origin.scroll.length === 0) return () => {};
+  let cancelled = false;
+  const cancelScheduled = afterLayout(() => {
+    if (!cancelled) restoreScroll(origin.scroll);
+  });
+  return () => {
+    cancelled = true;
+    cancelScheduled?.();
+  };
 }

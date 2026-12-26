@@ -21,6 +21,10 @@ export interface LogViewerProps {
   readonly onClose: () => void;
   /** Load the lines before the first one (a truncated runner log). */
   readonly onEarlier?: () => void;
+  /** Whether an earlier-lines fetch is currently in flight. */
+  readonly loadingEarlier?: boolean;
+  /** Last error from loading earlier lines, if any. */
+  readonly earlierError?: string | null;
   /** Follow a live log: new lines scroll into view. */
   readonly follow?: boolean;
   readonly onFollow?: (on: boolean) => void;
@@ -36,6 +40,19 @@ export function visibleLines(view: LogView, collapsed: ReadonlySet<number>): num
     const grp = groups[g];
     if (grp && collapsed.has(grp.start) && i > grp.start && i <= grp.end) continue;
     out.push(i);
+  }
+  return out;
+}
+
+/** Stable content-based key for each group so folding survives prepends / truncation shifts. */
+export function groupKeys(view: LogView): Map<number, string> {
+  const counts = new Map<string, number>();
+  const out = new Map<number, string>();
+  for (const g of view.groups ?? []) {
+    const base = view.lines[g.start] ?? g.title;
+    const n = counts.get(base) ?? 0;
+    counts.set(base, n + 1);
+    out.set(g.start, `${base}\0${n}`);
   }
   return out;
 }
@@ -82,33 +99,82 @@ export function LogViewer(props: LogViewerProps) {
   const [height, setHeight] = useState(0);
   const [query, setQuery] = useState("");
   const [hit, setHit] = useState(0);
-  const [collapsed, setCollapsed] = useState<Set<number>>(() => new Set());
+  const [collapsedKeys, setCollapsedKeys] = useState<Set<string>>(() => new Set());
   const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const alive = useRef(true);
+  const programmaticScroll = useRef(false);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      if (copyTimer.current !== null) {
+        clearTimeout(copyTimer.current);
+        copyTimer.current = null;
+      }
+    };
+  }, []);
+
   const groupStarts = useMemo(
     () => new Map((view.groups ?? []).map((g) => [g.start, g])),
     [view.groups],
   );
-  const rows = useMemo(() => visibleLines(view, collapsed), [view, collapsed]);
+  const keyByStart = useMemo(() => groupKeys(view), [view]);
+  const collapsedStarts = useMemo(() => {
+    const out = new Set<number>();
+    for (const [start, key] of keyByStart) {
+      if (collapsedKeys.has(key)) out.add(start);
+    }
+    return out;
+  }, [keyByStart, collapsedKeys]);
+
+  const rows = useMemo(() => visibleLines(view, collapsedStarts), [view, collapsedStarts]);
   const matches = useMemo(() => searchRows(view, rows, query), [view, rows, query]);
 
-  // Follow: stay at the bottom as lines arrive.
+  // Follow: stay at the bottom as lines arrive, without triggering a false manual-scroll unfollow.
   useEffect(() => {
     const el = box.current;
     if (!props.follow || !el) return;
+    programmaticScroll.current = true;
     el.scrollTop = el.scrollHeight;
+    const clear = () => {
+      programmaticScroll.current = false;
+    };
+    if (typeof requestAnimationFrame === "function") {
+      const id = requestAnimationFrame(clear);
+      return () => cancelAnimationFrame(id);
+    }
+    queueMicrotask(clear);
   }, [props.follow, view.lines.length]);
 
   useEffect(() => {
     const el = box.current;
-    if (el) setHeight(el.clientHeight || 0);
+    if (!el) return;
+    setHeight(el.clientHeight || 0);
+    if (typeof ResizeObserver !== "function") return;
+    const ro = new ResizeObserver(() => {
+      if (box.current) setHeight(box.current.clientHeight || 0);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
   }, []);
+
+  const safeHit = matches.length ? Math.min(hit, matches.length - 1) : 0;
+  const current = matches.length ? matches[safeHit] : -1;
 
   const jump = (k: number) => {
     if (matches.length === 0) return;
     const i = ((k % matches.length) + matches.length) % matches.length;
     setHit(i);
     const el = box.current;
-    if (el) el.scrollTop = Math.max(0, matches[i] * ROW_PX - (el.clientHeight || 0) / 2);
+    if (el) {
+      programmaticScroll.current = true;
+      el.scrollTop = Math.max(0, matches[i] * ROW_PX - (el.clientHeight || 0) / 2);
+      queueMicrotask(() => {
+        programmaticScroll.current = false;
+      });
+    }
     props.onFollow?.(false);
   };
 
@@ -116,16 +182,23 @@ export function LogViewer(props: LogViewerProps) {
   const last = height > 0
     ? Math.min(rows.length, Math.ceil((scroll + height) / ROW_PX) + OVERSCAN)
     : Math.min(rows.length, FIRST_ROWS);
-  const current = matches.length ? matches[Math.min(hit, matches.length - 1)] : -1;
 
   const copy = async () => {
     const text = view.lines.map(stripAnsi).join("\n");
+    if (copyTimer.current !== null) {
+      clearTimeout(copyTimer.current);
+      copyTimer.current = null;
+    }
     try {
       await navigator.clipboard.writeText(text);
+      if (!alive.current) return;
       setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      copyTimer.current = setTimeout(() => {
+        copyTimer.current = null;
+        if (alive.current) setCopied(false);
+      }, 1500);
     } catch {
-      setCopied(false);
+      if (alive.current) setCopied(false);
     }
   };
 
@@ -150,7 +223,7 @@ export function LogViewer(props: LogViewerProps) {
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
-                jump(e.shiftKey ? hit - 1 : hit + 1);
+                jump(e.shiftKey ? safeHit - 1 : safeHit + 1);
               } else if (e.key === "Escape" && query) {
                 e.stopPropagation();
                 setQuery("");
@@ -158,12 +231,12 @@ export function LogViewer(props: LogViewerProps) {
             }}
           />
           <span class="muted small num" aria-live="polite">
-            {query.trim() ? `${matches.length ? hit + 1 : 0}/${matches.length}` : ""}
+            {query.trim() ? `${matches.length ? safeHit + 1 : 0}/${matches.length}` : ""}
           </span>
           <button
             type="button"
             class="ctl"
-            onClick={() => jump(hit - 1)}
+            onClick={() => jump(safeHit - 1)}
             disabled={!matches.length}
           >
             Previous
@@ -171,7 +244,7 @@ export function LogViewer(props: LogViewerProps) {
           <button
             type="button"
             class="ctl"
-            onClick={() => jump(hit + 1)}
+            onClick={() => jump(safeHit + 1)}
             disabled={!matches.length}
           >
             Next
@@ -182,11 +255,11 @@ export function LogViewer(props: LogViewerProps) {
                 <button
                   type="button"
                   class="ctl"
-                  onClick={() => setCollapsed(new Set(view.groups!.map((g) => g.start)))}
+                  onClick={() => setCollapsedKeys(new Set(keyByStart.values()))}
                 >
                   Fold all
                 </button>
-                <button type="button" class="ctl" onClick={() => setCollapsed(new Set())}>
+                <button type="button" class="ctl" onClick={() => setCollapsedKeys(new Set())}>
                   Unfold all
                 </button>
               </>
@@ -210,15 +283,28 @@ export function LogViewer(props: LogViewerProps) {
           <button type="button" class="ctl" onClick={props.onClose}>Close</button>
         </div>
       </header>
-      {view.note || view.truncated
+      {view.note || view.truncated || props.earlierError
         ? (
           <p class="logview-note muted small">
-            {view.note ?? "Showing the end of the log."}
+            {view.note ?? (view.truncated ? "Showing the end of the log." : "")}
             {view.truncated && props.onEarlier
               ? (
-                <button type="button" class="link-btn" onClick={props.onEarlier}>
-                  Load earlier lines
+                <button
+                  type="button"
+                  class="link-btn"
+                  disabled={props.loadingEarlier === true}
+                  onClick={props.onEarlier}
+                >
+                  {props.loadingEarlier ? "Loading earlier…" : "Load earlier lines"}
                 </button>
+              )
+              : null}
+            {props.earlierError
+              ? (
+                <>
+                  {" "}
+                  <span class="text-bad" role="alert">{props.earlierError}</span>
+                </>
               )
               : null}
           </p>
@@ -234,6 +320,10 @@ export function LogViewer(props: LogViewerProps) {
           const el = e.target as HTMLDivElement;
           setScroll(el.scrollTop);
           if (el.clientHeight !== height) setHeight(el.clientHeight);
+          if (programmaticScroll.current) {
+            programmaticScroll.current = false;
+            return;
+          }
           if (props.follow && el.scrollHeight - el.scrollTop - el.clientHeight > ROW_PX * 3) {
             props.onFollow?.(false);
           }
@@ -246,6 +336,8 @@ export function LogViewer(props: LogViewerProps) {
               {rows.slice(first, last).map((li, k) => {
                 const r = first + k;
                 const g = groupStarts.get(li);
+                const gKey = g ? keyByStart.get(li) : undefined;
+                const isFolded = gKey !== undefined && collapsedKeys.has(gKey);
                 const raw = view.lines[li];
                 const shown = view.kind === "github" ? raw.replace(GH_STAMP, "") : raw;
                 return (
@@ -255,20 +347,20 @@ export function LogViewer(props: LogViewerProps) {
                     style={{ top: `${r * ROW_PX}px` }}
                   >
                     <span class="logline-no num" aria-hidden="true">{li + 1}</span>
-                    {g
+                    {g && gKey !== undefined
                       ? (
                         <button
                           type="button"
                           class="fold"
-                          aria-expanded={!collapsed.has(li)}
+                          aria-expanded={!isFolded}
                           onClick={() => {
-                            const next = new Set(collapsed);
-                            if (next.has(li)) next.delete(li);
-                            else next.add(li);
-                            setCollapsed(next);
+                            const next = new Set(collapsedKeys);
+                            if (next.has(gKey)) next.delete(gKey);
+                            else next.add(gKey);
+                            setCollapsedKeys(next);
                           }}
                         >
-                          {collapsed.has(li) ? "▸" : "▾"} {g.title}
+                          {isFolded ? "▸" : "▾"} {g.title}
                         </button>
                       )
                       : (

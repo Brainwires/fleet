@@ -613,6 +613,7 @@ Deno.test("web panel menu: set on first open; Back/Forward accelerators follow t
   assertEquals(f.view.calls.filter((c) => c === "back").length, 1);
   // Home: the items go disabled, so the keys reach whichever page has the keyboard.
   browser.home();
+  await tick();
   items = goItems(m.menus.at(-1)!);
   assert(items[MENU_BACK].disabled && items[MENU_FORWARD].disabled);
   stop();
@@ -630,18 +631,25 @@ Deno.test("web panel menu: keeps the editing roles and never takes Esc", () => {
   }
 });
 
-Deno.test("web panel: covered by loading, the wizard, the token screen and Settings only", () => {
+Deno.test("web panel: covered by loading, the wizard, the token screen, Settings and Machines only", () => {
   const ok = { auth: "gh", setupComplete: true } as const;
-  assert(panelCovered(null, "main", null), "loading");
-  assert(panelCovered({ ...ok, setupComplete: false }, "main", null), "first run");
-  assert(panelCovered(ok, "wizard", null));
+  const dash = { kind: "dashboard" } as const;
+  const pool = {
+    kind: "pool",
+    pool: "mac-pool",
+    range: "24h",
+    tab: "usage",
+  } as const;
+  assert(panelCovered(null, dash), "loading");
+  assert(panelCovered({ ...ok, setupComplete: false }, dash), "first run");
+  assert(panelCovered(ok, { kind: "wizard" }));
   for (const auth of ["pending", "needs-token", "invalid"] as const) {
-    assert(panelCovered({ ...ok, auth }, "main", null), auth);
+    assert(panelCovered({ ...ok, auth }, dash), auth);
   }
-  assert(panelCovered(ok, "settings", null));
-  assertFalse(panelCovered(ok, "settings", "mac-pool"), "a pool screen over Settings shows it");
-  assertFalse(panelCovered(ok, "main", null));
-  assertFalse(panelCovered(ok, "main", "mac-pool"));
+  assert(panelCovered(ok, { kind: "settings" }));
+  assert(panelCovered(ok, { kind: "machines" }));
+  assertFalse(panelCovered(ok, dash));
+  assertFalse(panelCovered(ok, pool));
 });
 
 // --- never blank ----------------------------------------------------------------------------

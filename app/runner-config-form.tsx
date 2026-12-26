@@ -36,11 +36,49 @@ export interface ConfigApi {
 /** States after which the helper is done with a change. */
 const FINAL = new Set(["applied", "rolled-back", "rollback-failed", "failed"]);
 const POLL_MS = 2000;
+/** Consecutive `configStatus` polling failures before exiting verification with an error. */
+const MAX_VERIFY_ERRORS = 3;
 
 const errText = (e: unknown): string =>
   typeof (e as { message?: unknown })?.message === "string"
     ? (e as { message: string }).message
     : String(e);
+
+/** Active operation on a loaded runner-config form. */
+export type RunnerConfigOp =
+  | { readonly kind: "idle" }
+  | { readonly kind: "checking" }
+  | { readonly kind: "applying" }
+  | { readonly kind: "reverting"; readonly id: string }
+  | { readonly kind: "verifying"; readonly id: string; readonly status: ChangeRecord | null }
+  | { readonly kind: "reloading" };
+
+interface CheckOutcome {
+  readonly key: string;
+  readonly ok: boolean;
+  readonly errors: string[];
+  readonly warnings: string[];
+}
+
+interface Note {
+  readonly ok: boolean;
+  readonly text: string;
+}
+
+/** Explicit discriminated state machine for {@linkcode RunnerConfigForm}. */
+export type RunnerConfigState =
+  | { readonly phase: "loading" }
+  | { readonly phase: "load-error"; readonly message: string }
+  | {
+    readonly phase: "ready";
+    readonly schema: ConfigSchema;
+    readonly show: ConfigShow;
+    readonly history: ChangeRecord[];
+    readonly draft: Record<string, string>;
+    readonly op: RunnerConfigOp;
+    readonly check: CheckOutcome | null;
+    readonly note: Note | null;
+  };
 
 /** One knob's widget: a number field (range, unit) or an on / off switch. */
 function KnobField(
@@ -119,28 +157,37 @@ function changeSummary(schema: ConfigSchema, c: ChangeRecord): string {
 /** The runner settings form; `pool` limits it to that pool's own settings. */
 export function RunnerConfigForm(props: { api: ConfigApi; pool?: string }) {
   const { api } = props;
-  const [load, setLoad] = useState<ConfigLoad | null>(null);
-  const [draft, setDraft] = useState<Record<string, string>>({});
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
-  const [check, setCheck] = useState<
-    { key: string; ok: boolean; errors: string[]; warnings: string[] } | null
-  >(null);
-  const [status, setStatus] = useState<ChangeRecord | null>(null);
-  const [watching, setWatching] = useState<string | null>(null);
+  const [state, setState] = useState<RunnerConfigState>({ phase: "loading" });
   const alive = useRef(true);
 
-  const reload = async () => {
+  const reload = async (preserveNote: Note | null = null) => {
+    setState((cur) =>
+      cur.phase === "ready"
+        ? { ...cur, op: { kind: "reloading" }, note: preserveNote }
+        : { phase: "loading" }
+    );
     try {
       const r = await api.configLoad();
       if (!alive.current) return;
-      setLoad(r);
-      if (r.ok) setDraft({ ...(r.show.values ?? {}) });
-      setCheck(null);
+      if (!r.ok) {
+        setState({ phase: "load-error", message: r.message });
+        return;
+      }
+      setState({
+        phase: "ready",
+        schema: r.schema,
+        show: r.show,
+        history: r.history,
+        draft: { ...(r.show.values ?? {}) },
+        op: { kind: "idle" },
+        check: null,
+        note: preserveNote,
+      });
     } catch (e) {
-      if (alive.current) setLoad({ ok: false, message: errText(e) });
+      if (alive.current) setState({ phase: "load-error", message: errText(e) });
     }
   };
+
   useEffect(() => {
     alive.current = true;
     void reload();
@@ -149,27 +196,53 @@ export function RunnerConfigForm(props: { api: ConfigApi; pool?: string }) {
     };
   }, []);
 
-  // Follow a change the helper is verifying, every 2 s, until it is final; then reload the values.
+  const verifyingId = state.phase === "ready" && state.op.kind === "verifying" ? state.op.id : null;
+
+  // Follow a change the helper is verifying, every 2 s, single-flight with a retry cap on errors.
   useEffect(() => {
-    if (!watching) return;
+    if (!verifyingId) return;
     let stop = false;
+    let inFlight = false;
+    let failures = 0;
+
     const tick = async () => {
+      if (stop || inFlight) return;
+      inFlight = true;
       try {
-        const s = await api.configStatus({ id: watching });
+        const s = await api.configStatus({ id: verifyingId });
         if (stop || !alive.current) return;
-        if (s) setStatus(s);
+        failures = 0;
         if (s && FINAL.has(s.state)) {
-          setWatching(null);
-          setNote({
+          stop = true;
+          const finalNote: Note = {
             ok: s.state === "applied",
             text: s.state === "applied"
               ? `${s.id}: applied — the scheduler picked it up.`
               : `${s.id}: ${s.state}. ${s.result}`,
-          });
-          await reload();
+          };
+          await reload(finalNote);
+          return;
+        }
+        if (s) {
+          setState((cur) =>
+            cur.phase === "ready" && cur.op.kind === "verifying" && cur.op.id === verifyingId
+              ? { ...cur, op: { kind: "verifying", id: verifyingId, status: s } }
+              : cur
+          );
         }
       } catch (e) {
-        if (!stop) setNote({ ok: false, text: errText(e) });
+        if (stop || !alive.current) return;
+        failures++;
+        if (failures >= MAX_VERIFY_ERRORS) {
+          stop = true;
+          setState((cur) =>
+            cur.phase === "ready" && cur.op.kind === "verifying" && cur.op.id === verifyingId
+              ? { ...cur, op: { kind: "idle" }, note: { ok: false, text: errText(e) } }
+              : cur
+          );
+        }
+      } finally {
+        inFlight = false;
       }
     };
     void tick();
@@ -178,22 +251,21 @@ export function RunnerConfigForm(props: { api: ConfigApi; pool?: string }) {
       stop = true;
       clearInterval(t);
     };
-  }, [watching]);
+  }, [verifyingId]);
 
-  if (!load) return <p class="set-status">Loading the runner settings…</p>;
-  if (!load.ok) {
+  if (state.phase === "loading") {
+    return <p class="set-status" aria-busy="true">Loading the runner settings…</p>;
+  }
+  if (state.phase === "load-error") {
     return (
       <div class="set-errors" role="alert">
-        <p>{load.message}</p>
+        <p>{state.message}</p>
         <button type="button" class="btn" onClick={() => void reload()}>Try again</button>
       </div>
     );
   }
-  const { schema, show, history } = load as {
-    schema: ConfigSchema;
-    show: ConfigShow;
-    history: ChangeRecord[];
-  };
+
+  const { schema, show, history, draft, op, check, note } = state;
   const live = show.values ?? {};
   const knobs = schema.knobs.filter((k) =>
     props.pool ? k.scope === "pool" && k.pool === props.pool : true
@@ -201,7 +273,8 @@ export function RunnerConfigForm(props: { api: ConfigApi; pool?: string }) {
   if (props.pool && knobs.length === 0) {
     return <p class="set-hint">This pool has no settings of its own here.</p>;
   }
-  const readOnly = show.values === null || busy || watching !== null;
+  const busy = op.kind !== "idle";
+  const readOnly = show.values === null || busy;
   const changes = diffConfig(schema, live, draft).filter((c) => knobs.some((k) => k.key === c.key));
   const full = { ...live, ...Object.fromEntries(changes.map((c) => [c.key, c.to])) };
   const local = checkDraft(schema, full);
@@ -216,47 +289,99 @@ export function RunnerConfigForm(props: { api: ConfigApi; pool?: string }) {
   const canRevert = newestApplied && newestApplied.generationAfter === show.generation;
 
   const doCheck = async () => {
-    setBusy(true);
-    setNote(null);
+    if (busy) return;
+    setState((cur) =>
+      cur.phase === "ready" ? { ...cur, op: { kind: "checking" }, note: null } : cur
+    );
     try {
       const r = await api.configCheck({ changes });
-      setCheck({ key: diffKey, ...r });
+      if (!alive.current) return;
+      setState((cur) =>
+        cur.phase === "ready"
+          ? { ...cur, op: { kind: "idle" }, check: { key: diffKey, ...r } }
+          : cur
+      );
     } catch (e) {
-      setNote({ ok: false, text: errText(e) });
-    } finally {
-      setBusy(false);
+      if (!alive.current) return;
+      setState((cur) =>
+        cur.phase === "ready"
+          ? { ...cur, op: { kind: "idle" }, note: { ok: false, text: errText(e) } }
+          : cur
+      );
     }
   };
+
   const doApply = async () => {
-    setBusy(true);
-    setNote(null);
+    if (busy) return;
+    setState((cur) =>
+      cur.phase === "ready" ? { ...cur, op: { kind: "applying" }, note: null } : cur
+    );
     try {
       const r = await api.configApply({ generation: show.generation, changes });
-      setNote({ ok: r.ok, text: r.message });
+      if (!alive.current) return;
       if (r.ok && r.id) {
-        setStatus(null);
-        setWatching(r.id);
-      } else if (r.ok) await reload();
-    } catch (e) {
-      setNote({ ok: false, text: errText(e) });
-    } finally {
-      setBusy(false);
-    }
-  };
-  const doRevert = async (id: string) => {
-    setBusy(true);
-    setNote(null);
-    try {
-      const r = await api.configRevert({ id, generation: show.generation });
-      setNote({ ok: r.ok, text: r.message });
-      if (r.ok && r.id) {
-        setStatus(null);
-        setWatching(r.id);
+        setState((cur) =>
+          cur.phase === "ready"
+            ? {
+              ...cur,
+              op: { kind: "verifying", id: r.id!, status: null },
+              note: null,
+            }
+            : cur
+        );
+      } else if (r.ok) {
+        await reload({ ok: true, text: r.message });
+      } else {
+        setState((cur) =>
+          cur.phase === "ready"
+            ? { ...cur, op: { kind: "idle" }, note: { ok: false, text: r.message } }
+            : cur
+        );
       }
     } catch (e) {
-      setNote({ ok: false, text: errText(e) });
-    } finally {
-      setBusy(false);
+      if (!alive.current) return;
+      setState((cur) =>
+        cur.phase === "ready"
+          ? { ...cur, op: { kind: "idle" }, note: { ok: false, text: errText(e) } }
+          : cur
+      );
+    }
+  };
+
+  const doRevert = async (id: string) => {
+    if (busy) return;
+    setState((cur) =>
+      cur.phase === "ready" ? { ...cur, op: { kind: "reverting", id }, note: null } : cur
+    );
+    try {
+      const r = await api.configRevert({ id, generation: show.generation });
+      if (!alive.current) return;
+      if (r.ok && r.id) {
+        setState((cur) =>
+          cur.phase === "ready"
+            ? {
+              ...cur,
+              op: { kind: "verifying", id: r.id!, status: null },
+              note: null,
+            }
+            : cur
+        );
+      } else if (r.ok) {
+        await reload({ ok: true, text: r.message });
+      } else {
+        setState((cur) =>
+          cur.phase === "ready"
+            ? { ...cur, op: { kind: "idle" }, note: { ok: false, text: r.message } }
+            : cur
+        );
+      }
+    } catch (e) {
+      if (!alive.current) return;
+      setState((cur) =>
+        cur.phase === "ready"
+          ? { ...cur, op: { kind: "idle" }, note: { ok: false, text: errText(e) } }
+          : cur
+      );
     }
   };
 
@@ -282,7 +407,10 @@ export function RunnerConfigForm(props: { api: ConfigApi; pool?: string }) {
                 live={live[k.key] ?? ""}
                 error={local.fields[k.key]}
                 disabled={readOnly}
-                onChange={(v) => setDraft((d) => ({ ...d, [k.key]: v }))}
+                onChange={(v) =>
+                  setState((cur) =>
+                    cur.phase === "ready" ? { ...cur, draft: { ...cur.draft, [k.key]: v } } : cur
+                  )}
               />
             ))}
           </div>
@@ -352,7 +480,10 @@ export function RunnerConfigForm(props: { api: ConfigApi; pool?: string }) {
             type="button"
             class="btn"
             disabled={busy || changes.length === 0}
-            onClick={() => setDraft({ ...live })}
+            onClick={() =>
+              setState((cur) =>
+                cur.phase === "ready" ? { ...cur, draft: { ...live }, check: null } : cur
+              )}
           >
             Discard
           </button>
@@ -360,15 +491,14 @@ export function RunnerConfigForm(props: { api: ConfigApi; pool?: string }) {
             Reload
           </button>
         </div>
-        {watching
+        {op.kind === "verifying"
           ? (
             <p class="set-status" role="status" aria-live="polite">
-              {status ? `${status.id}: ${status.state}…` : `${watching}: verifying…`}{" "}
+              {op.status ? `${op.status.id}: ${op.status.state}…` : `${op.id}: verifying…`}{" "}
               Fleet checks that the scheduler picked it up (up to two ticks).
             </p>
           )
-          : null}
-        {note
+          : note
           ? <p class={note.ok ? "set-saved" : "set-errors"} role="status">{note.text}</p>
           : null}
       </section>

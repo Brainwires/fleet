@@ -8,73 +8,88 @@
 // waits for its new load to start first, so a late "complete" of the page it was on doesn't count.
 // A fallback timer opens the gate if no load event comes (a same-document link fires none).
 
-/** What the gate waits for (`null`: open, or closed by a failed load). */
-type Phase = "start" | "commit" | null;
+/** Explicit lifecycle of the reveal gate. */
+export type GateState =
+  | { readonly phase: "idle" }
+  | { readonly phase: "waiting-start" }
+  | { readonly phase: "waiting-commit" }
+  | { readonly phase: "failed" }
+  | { readonly phase: "open" };
+
+/** Why the gate revealed the view. */
+export type RevealReason = "load" | "fallback";
 
 export interface RevealGateDeps {
   /** The gate opened: show the view. */
-  onReveal(): void;
+  onReveal(reason: RevealReason): void;
   /** How long to wait at most before showing the view anyway (0: never). */
   fallbackMs: number;
 }
 
 export class RevealGate {
   #deps: RevealGateDeps;
-  #phase: Phase = null;
-  #open = false;
+  #state: GateState = { phase: "idle" };
   #timer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(deps: RevealGateDeps) {
     this.#deps = deps;
   }
 
+  /** The gate's current phase. */
+  get phase(): GateState["phase"] {
+    return this.#state.phase;
+  }
+
   /** The view may show. */
   get open(): boolean {
-    return this.#open;
+    return this.#state.phase === "open";
   }
 
   /** The view is hidden and waiting for its page. */
   get waiting(): boolean {
-    return this.#phase !== null;
+    return this.#state.phase === "waiting-start" || this.#state.phase === "waiting-commit";
   }
 
   /** Close the gate until the next load: `fresh` for a new view (its load already started). */
   close(fresh: boolean): void {
-    this.#open = false;
-    this.#phase = fresh ? "commit" : "start";
+    this.#state = { phase: fresh ? "waiting-commit" : "waiting-start" };
     this.#arm();
   }
 
   /** A main-frame load event. Returns whether it opened the gate. */
   load(state: "loading" | "interactive" | "complete" | "failed"): boolean {
-    if (this.#phase === null) return false;
+    if (!this.waiting) return false;
     if (state === "loading") {
-      this.#phase = "commit";
+      this.#state = { phase: "waiting-commit" };
       return false;
     }
     if (state === "failed") {
-      // Hidden: the panel shows the error in its own UI; Reload closes the gate again.
-      this.#phase = null;
-      this.#disarm();
+      this.fail();
       return false;
     }
-    if (this.#phase !== "commit") return false;
-    this.#reveal();
+    if (this.#state.phase !== "waiting-commit") return false;
+    this.#reveal("load");
     return true;
+  }
+
+  /** Mark the pending reveal as failed: stays hidden with no fallback timer armed. */
+  fail(): void {
+    this.#disarm();
+    if (this.#state.phase !== "idle") {
+      this.#state = { phase: "failed" };
+    }
   }
 
   /** Stop waiting (the panel closed, or the view did). */
   cancel(): void {
-    this.#phase = null;
-    this.#open = false;
     this.#disarm();
+    this.#state = { phase: "idle" };
   }
 
-  #reveal(): void {
-    this.#phase = null;
-    this.#open = true;
+  #reveal(reason: RevealReason): void {
     this.#disarm();
-    this.#deps.onReveal();
+    this.#state = { phase: "open" };
+    this.#deps.onReveal(reason);
   }
 
   #arm(): void {
@@ -82,10 +97,11 @@ export class RevealGate {
     if (this.#deps.fallbackMs > 0) {
       this.#timer = setTimeout(() => {
         this.#timer = undefined;
-        if (this.#phase === null) return;
+        if (!this.waiting) return;
+        const waited = this.#state.phase === "waiting-start" ? "start" : "commit";
         // Diagnostics: the runtime reported no load for the link's page in time.
-        console.warn(`fleet: web view shown without a load event (waited for ${this.#phase})`);
-        this.#reveal();
+        console.warn(`fleet: web view shown without a load event (waited for ${waited})`);
+        this.#reveal("fallback");
       }, this.#deps.fallbackMs);
     }
   }

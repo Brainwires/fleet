@@ -103,9 +103,15 @@ function Hint({ text }: { text?: string }) {
 
 /** An ordered list of pools ("github" kept last): most preferred first. */
 function OrderWidget(
-  props: { value: readonly string[]; onChange: (v: string[]) => void; ctx: Ctx; label: string },
+  props: {
+    value: readonly string[];
+    onChange: (v: string[]) => void;
+    ctx: Ctx;
+    label: string;
+    disabled?: boolean;
+  },
 ) {
-  const { value, onChange, ctx } = props;
+  const { value, onChange, ctx, disabled } = props;
   const pools = value.filter((v) => v !== GITHUB);
   const github = value.includes(GITHUB);
   const emit = (ps: string[], gh: boolean) => onChange(gh ? [...ps, GITHUB] : ps);
@@ -128,7 +134,7 @@ function OrderWidget(
               <button
                 type="button"
                 class="btn rf-mini"
-                disabled={i === 0}
+                disabled={disabled || i === 0}
                 onClick={() => emit(move(pools, i, -1), github)}
                 aria-label={`Move ${p} up`}
               >
@@ -137,7 +143,7 @@ function OrderWidget(
               <button
                 type="button"
                 class="btn rf-mini"
-                disabled={i === pools.length - 1}
+                disabled={disabled || i === pools.length - 1}
                 onClick={() => emit(move(pools, i, 1), github)}
                 aria-label={`Move ${p} down`}
               >
@@ -146,6 +152,7 @@ function OrderWidget(
               <button
                 type="button"
                 class="btn rf-mini"
+                disabled={disabled}
                 onClick={() => emit(pools.filter((x) => x !== p), github)}
                 aria-label={`Remove ${p}`}
               >
@@ -166,6 +173,7 @@ function OrderWidget(
       <div class="rf-order-add">
         <select
           aria-label={`Add a pool to ${props.label}`}
+          disabled={disabled}
           onChange={(e) => {
             const el = e.target as HTMLSelectElement;
             const v = el.value;
@@ -182,6 +190,7 @@ function OrderWidget(
           <input
             type="checkbox"
             checked={github}
+            disabled={disabled}
             onChange={(e) => emit(pools, (e.target as HTMLInputElement).checked)}
           />
           GitHub-hosted as the backup
@@ -199,6 +208,7 @@ function PickWidget(
     onChange: (v: string[]) => void;
     label: string;
     exclude?: string;
+    disabled?: boolean;
   },
 ) {
   const all = [
@@ -215,6 +225,7 @@ function PickWidget(
           <input
             type="checkbox"
             checked={props.value.includes(c.value)}
+            disabled={props.disabled}
             onChange={(e) =>
               props.onChange(
                 (e.target as HTMLInputElement).checked
@@ -239,6 +250,7 @@ function TextListWidget(
     onChange: (v: string[]) => void;
     label: string;
     max?: number;
+    disabled?: boolean;
   },
 ) {
   return (
@@ -251,6 +263,7 @@ function TextListWidget(
               type="text"
               class={`rf-text rf-mono${bad ? " is-bad" : ""}`}
               value={v}
+              disabled={props.disabled}
               spellcheck={false}
               aria-label={`${props.label} ${i + 1}`}
               aria-invalid={bad ? "true" : undefined}
@@ -262,6 +275,7 @@ function TextListWidget(
             <button
               type="button"
               class="btn rf-mini"
+              disabled={props.disabled}
               onClick={() => props.onChange(props.value.filter((_, k) => k !== i))}
               aria-label={`Remove pattern ${i + 1}`}
             >
@@ -274,7 +288,7 @@ function TextListWidget(
       <button
         type="button"
         class="btn rf-add"
-        disabled={props.max !== undefined && props.value.length >= props.max}
+        disabled={props.disabled || (props.max !== undefined && props.value.length >= props.max)}
         onClick={() => props.onChange([...props.value, ""])}
       >
         Add a pattern
@@ -291,11 +305,12 @@ interface FieldProps {
   readonly name: string;
   /** The key of a map entry this field's value sits under (a pool's own name is left out of its pickers). */
   readonly self?: string;
+  readonly disabled?: boolean;
 }
 
 /** One field, by its schema node. */
 export function SchemaField(props: FieldProps): ReactNode {
-  const { ctx, onChange } = props;
+  const { ctx, onChange, disabled } = props;
   const n = resolve(props.node, ctx.root);
   const label = n.title ?? props.name;
   const widget = n["x-widget"];
@@ -306,7 +321,15 @@ export function SchemaField(props: FieldProps): ReactNode {
     const item = resolve(n.items, ctx.root);
     const strings = value.filter((v): v is string => typeof v === "string");
     if (widget === "order") {
-      return <OrderWidget value={strings} onChange={onChange} ctx={ctx} label={label} />;
+      return (
+        <OrderWidget
+          value={strings}
+          onChange={onChange}
+          ctx={ctx}
+          label={label}
+          disabled={disabled}
+        />
+      );
     }
     if (widget === "pools") {
       return (
@@ -316,6 +339,7 @@ export function SchemaField(props: FieldProps): ReactNode {
           onChange={onChange}
           label={label}
           exclude={props.self}
+          disabled={disabled}
         />
       );
     }
@@ -326,6 +350,7 @@ export function SchemaField(props: FieldProps): ReactNode {
           choices={ctx.labels.map((l) => ({ value: l }))}
           onChange={onChange}
           label={label}
+          disabled={disabled}
         />
       );
     }
@@ -337,6 +362,7 @@ export function SchemaField(props: FieldProps): ReactNode {
           onChange={onChange}
           label={label}
           max={n.maxItems}
+          disabled={disabled}
         />
       );
     }
@@ -354,7 +380,7 @@ export function SchemaField(props: FieldProps): ReactNode {
                 <button
                   type="button"
                   class="btn rf-mini"
-                  disabled={i === 0}
+                  disabled={disabled || i === 0}
                   onClick={() => onChange(move(value, i, -1))}
                   aria-label={`Move ${heading} up`}
                 >
@@ -363,7 +389,7 @@ export function SchemaField(props: FieldProps): ReactNode {
                 <button
                   type="button"
                   class="btn rf-mini"
-                  disabled={i === value.length - 1}
+                  disabled={disabled || i === value.length - 1}
                   onClick={() => onChange(move(value, i, 1))}
                   aria-label={`Move ${heading} down`}
                 >
@@ -372,6 +398,7 @@ export function SchemaField(props: FieldProps): ReactNode {
                 <button
                   type="button"
                   class="btn rf-mini"
+                  disabled={disabled}
                   onClick={() => onChange(value.filter((_, k) => k !== i))}
                   aria-label={`Remove ${heading}`}
                 >
@@ -384,6 +411,7 @@ export function SchemaField(props: FieldProps): ReactNode {
                 onChange={(nv) => onChange(value.map((x, k) => (k === i ? nv : x)))}
                 ctx={ctx}
                 name={heading}
+                disabled={disabled}
               />
             </fieldset>
           );
@@ -391,7 +419,7 @@ export function SchemaField(props: FieldProps): ReactNode {
         <button
           type="button"
           class="btn rf-add"
-          disabled={n.maxItems !== undefined && value.length >= n.maxItems}
+          disabled={disabled || (n.maxItems !== undefined && value.length >= n.maxItems)}
           onClick={() => onChange([...value, blank(item, ctx.root)])}
         >
           Add
@@ -432,6 +460,7 @@ export function SchemaField(props: FieldProps): ReactNode {
                     ctx={ctx}
                     name={c.title ?? key}
                     self={props.self}
+                    disabled={disabled}
                   />
                   <Hint text={c.description} />
                 </div>
@@ -456,6 +485,7 @@ export function SchemaField(props: FieldProps): ReactNode {
         poolKeys={poolKeys}
         free={free}
         keyNode={keyNode}
+        disabled={disabled}
       />
     );
   }
@@ -471,6 +501,7 @@ export function SchemaField(props: FieldProps): ReactNode {
         max={n.maximum}
         step={1}
         value={v}
+        disabled={disabled}
         onInput={(e) => {
           const t = (e.target as HTMLInputElement).value;
           const x = Number(t);
@@ -496,6 +527,7 @@ export function SchemaField(props: FieldProps): ReactNode {
         spellcheck={false}
         maxLength={n.maxLength}
         value={v}
+        disabled={disabled}
         onInput={(e) => onChange((e.target as HTMLInputElement).value)}
       />
       {bad ? <span class="rf-problem" role="alert">{bad}</span> : null}
@@ -513,9 +545,10 @@ function MapField(
     poolKeys: boolean;
     free: readonly PoolChoice[];
     keyNode: SchemaNode;
+    disabled?: boolean;
   },
 ) {
-  const { value, onChange, ctx } = props;
+  const { value, onChange, ctx, disabled } = props;
   const [key, setKey] = useState("");
   const bad = !props.poolKeys && key
     ? (textProblem(props.keyNode, key) || (key in value ? "already listed" : ""))
@@ -535,6 +568,7 @@ function MapField(
               type="button"
               class="btn rf-mini"
               aria-label={`Remove ${k}`}
+              disabled={disabled}
               onClick={() => {
                 const next = { ...value };
                 delete next[k];
@@ -551,6 +585,7 @@ function MapField(
             ctx={ctx}
             name={k}
             self={k}
+            disabled={disabled}
           />
         </fieldset>
       ))}
@@ -559,6 +594,7 @@ function MapField(
           ? (
             <select
               aria-label={`Add to ${props.label}`}
+              disabled={disabled}
               onChange={(e) => {
                 const el = e.target as HTMLSelectElement;
                 const v = el.value;
@@ -578,13 +614,14 @@ function MapField(
                 aria-label={`A new name for ${props.label}`}
                 placeholder="name"
                 value={key}
+                disabled={disabled}
                 spellcheck={false}
                 onInput={(e) => setKey((e.target as HTMLInputElement).value)}
               />
               <button
                 type="button"
                 class="btn rf-add"
-                disabled={!key || !!bad}
+                disabled={disabled || !key || !!bad}
                 onClick={() => add(key)}
               >
                 Add
@@ -598,7 +635,14 @@ function MapField(
 }
 
 /** "With these rules, the next <class> job goes to: <where>". */
-export function PreviewPanel({ preview, busy }: { preview: RoutingPreview | null; busy: boolean }) {
+export function PreviewPanel(
+  { preview, busy, error }: {
+    preview: RoutingPreview | null;
+    busy: boolean;
+    error?: string | null;
+  },
+) {
+  if (error) return <p class="m-error" role="alert">{error}</p>;
   if (!preview) return <p class="muted" aria-busy={busy}>Checking…</p>;
   return (
     <div class="rf-preview" aria-busy={busy}>
@@ -649,65 +693,200 @@ export function PreviewPanel({ preview, busy }: { preview: RoutingPreview | null
   );
 }
 
-export function RoutingForm({ api }: { api: RoutingApi }) {
-  const [load, setLoad] = useState<RoutingLoad | null>(null);
-  const [draft, setDraft] = useState<RoutingRules | null>(null);
-  const [preview, setPreview] = useState<RoutingPreview | null>(null);
-  const [checking, setChecking] = useState(false);
-  const [message, setMessage] = useState("");
-  const [saving, setSaving] = useState(false);
-  const seq = useRef(0);
+type RoutingLoaded = Extract<RoutingLoad, { ok: true }>;
 
-  const reload = useCallback(async () => {
-    setMessage("");
+/** Explicit edit / validation lifecycle for a loaded routing form. */
+export type RoutingEditState =
+  | { readonly kind: "clean"; readonly preview: RoutingPreview | null }
+  | {
+    readonly kind: "debouncing";
+    readonly seq: number;
+    readonly lastPreview: RoutingPreview | null;
+  }
+  | {
+    readonly kind: "checking";
+    readonly seq: number;
+    readonly lastPreview: RoutingPreview | null;
+  }
+  | { readonly kind: "checked"; readonly preview: RoutingPreview }
+  | { readonly kind: "check-error"; readonly message: string }
+  | { readonly kind: "saving"; readonly preview: RoutingPreview | null };
+
+/** Explicit discriminated state machine for {@linkcode RoutingForm}. */
+export type RoutingState =
+  | { readonly phase: "loading" }
+  | { readonly phase: "load-error"; readonly message: string }
+  | {
+    readonly phase: "ready";
+    readonly loaded: RoutingLoaded;
+    readonly savedJson: string;
+    readonly draft: RoutingRules | null;
+    readonly edit: RoutingEditState;
+    readonly message: string;
+  };
+
+function previewOf(edit: RoutingEditState): RoutingPreview | null {
+  if (edit.kind === "clean" || edit.kind === "checked" || edit.kind === "saving") {
+    return edit.preview;
+  }
+  if (edit.kind === "debouncing" || edit.kind === "checking") return edit.lastPreview;
+  return null;
+}
+
+export function RoutingForm({ api }: { api: RoutingApi }) {
+  const [state, setState] = useState<RoutingState>({ phase: "loading" });
+  const seq = useRef(0);
+  const alive = useRef(true);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  const reload = useCallback(async (keepMessage = "") => {
+    const req = ++seq.current;
     const l = await api.load().catch(() => ({
       ok: false as const,
       message: "The routing helper couldn't be run.",
     }));
-    setLoad(l);
-    if (l.ok) {
-      setDraft(l.show.rules ? structuredClone(l.show.rules) : null);
-      setPreview(l.preview);
+    if (!alive.current || seq.current !== req) return;
+    if (!l.ok) {
+      setState({ phase: "load-error", message: l.message });
+      return;
     }
+    setState({
+      phase: "ready",
+      loaded: l,
+      savedJson: JSON.stringify(l.show.rules),
+      draft: l.show.rules ? structuredClone(l.show.rules) : null,
+      edit: { kind: "clean", preview: l.preview },
+      message: keepMessage,
+    });
   }, [api]);
   useEffect(() => void reload(), [reload]);
 
-  const saved = load?.ok ? JSON.stringify(load.show.rules) : "";
-  const dirty = draft !== null && JSON.stringify(draft) !== saved;
+  const debounceSeq = state.phase === "ready" && state.edit.kind === "debouncing"
+    ? state.edit.seq
+    : null;
+  const draftToCheck = state.phase === "ready" ? state.draft : null;
 
   // Every edit is checked by the helper (debounced), which also previews it.
   useEffect(() => {
-    if (!draft || !dirty) return;
-    const mine = ++seq.current;
-    setChecking(true);
+    if (debounceSeq === null || !draftToCheck) return;
+    const mine = debounceSeq;
     const t = setTimeout(() => {
-      void api.check(draft).then((p) => {
-        if (seq.current === mine) setPreview(p);
-      }).catch(() => {}).finally(() => {
-        if (seq.current === mine) setChecking(false);
-      });
+      if (!alive.current || seq.current !== mine) return;
+      setState((cur) =>
+        cur.phase === "ready" && cur.edit.kind === "debouncing" && cur.edit.seq === mine
+          ? { ...cur, edit: { kind: "checking", seq: mine, lastPreview: cur.edit.lastPreview } }
+          : cur
+      );
+      void api.check(draftToCheck).then(
+        (p) => {
+          if (!alive.current || seq.current !== mine) return;
+          setState((cur) =>
+            cur.phase === "ready" && cur.edit.kind === "checking" && cur.edit.seq === mine
+              ? { ...cur, edit: { kind: "checked", preview: p } }
+              : cur
+          );
+        },
+        (err) => {
+          if (!alive.current || seq.current !== mine) return;
+          const msg = err instanceof Error && err.message
+            ? err.message
+            : "The routing helper couldn't check these rules.";
+          setState((cur) =>
+            cur.phase === "ready" && cur.edit.kind === "checking" && cur.edit.seq === mine
+              ? { ...cur, edit: { kind: "check-error", message: msg } }
+              : cur
+          );
+        },
+      );
     }, 400);
     return () => clearTimeout(t);
-  }, [draft, dirty, api]);
+  }, [debounceSeq, draftToCheck, api]);
 
-  if (!load) return <p class="muted" aria-busy="true">Loading the routing rules…</p>;
-  if (!load.ok) return <p class="m-error" role="alert">{load.message}</p>;
-  const { schema, show, history } = load;
+  if (state.phase === "loading") {
+    return <p class="muted" aria-busy="true">Loading the routing rules…</p>;
+  }
+  if (state.phase === "load-error") return <p class="m-error" role="alert">{state.message}</p>;
+
+  const { loaded, savedJson, draft, edit, message } = state;
+  const { schema, show, history } = loaded;
+  const dirty = draft !== null && JSON.stringify(draft) !== savedJson;
+  const saving = edit.kind === "saving";
+  const checking = edit.kind === "debouncing" || edit.kind === "checking";
+  const canSave = dirty && edit.kind === "checked" && edit.preview.ok;
   const ctx: Ctx = {
     root: schema.schema,
     pools: schema.pools,
     labels: [...new Set(schema.pools.flatMap((p) => p.labels))].sort(),
   };
+
+  const onEdit = (next: RoutingRules) => {
+    if (saving) return;
+    const mine = ++seq.current;
+    const isDirty = JSON.stringify(next) !== savedJson;
+    setState((cur) => {
+      if (cur.phase !== "ready" || cur.edit.kind === "saving") return cur;
+      if (!isDirty) {
+        return {
+          ...cur,
+          draft: next,
+          edit: { kind: "clean", preview: cur.loaded.preview },
+        };
+      }
+      return {
+        ...cur,
+        draft: next,
+        edit: { kind: "debouncing", seq: mine, lastPreview: previewOf(cur.edit) },
+      };
+    });
+  };
+
+  const onDiscard = () => {
+    if (saving) return;
+    seq.current++;
+    setState((cur) =>
+      cur.phase === "ready"
+        ? {
+          ...cur,
+          draft: cur.loaded.show.rules ? structuredClone(cur.loaded.show.rules) : null,
+          edit: { kind: "clean", preview: cur.loaded.preview },
+          message: "",
+        }
+        : cur
+    );
+  };
+
   const act = async (fn: () => Promise<RoutingResult>) => {
-    setSaving(true);
+    if (saving) return;
+    const prevEdit = edit;
+    seq.current++;
+    setState((cur) =>
+      cur.phase === "ready"
+        ? { ...cur, edit: { kind: "saving", preview: previewOf(cur.edit) } }
+        : cur
+    );
     try {
       const r = await fn();
-      if (r.ok) await reload();
-      setMessage(r.message);
+      if (!alive.current) return;
+      if (r.ok) {
+        await reload(r.message);
+      } else {
+        setState((cur) =>
+          cur.phase === "ready" ? { ...cur, edit: prevEdit, message: r.message } : cur
+        );
+      }
     } catch {
-      setMessage("The routing helper couldn't be run.");
-    } finally {
-      setSaving(false);
+      if (!alive.current) return;
+      setState((cur) =>
+        cur.phase === "ready"
+          ? { ...cur, edit: prevEdit, message: "The routing helper couldn't be run." }
+          : cur
+      );
     }
   };
   const newest = history[0];
@@ -731,18 +910,14 @@ export function RoutingForm({ api }: { api: RoutingApi }) {
             type="button"
             class="btn"
             disabled={!dirty || saving}
-            onClick={() => {
-              setDraft(show.rules ? structuredClone(show.rules) : null);
-              setPreview(load.preview);
-              setMessage("");
-            }}
+            onClick={onDiscard}
           >
             Discard changes
           </button>
           <button
             type="button"
             class="btn btn-primary"
-            disabled={!dirty || saving || checking || !preview?.ok}
+            disabled={!canSave}
             onClick={() => draft && void act(() => api.apply(show.generation, draft))}
           >
             Save…
@@ -765,16 +940,21 @@ export function RoutingForm({ api }: { api: RoutingApi }) {
               <SchemaField
                 node={schema.schema}
                 value={draft}
-                onChange={(v) => setDraft(v as RoutingRules)}
+                onChange={(v) => onEdit(v as RoutingRules)}
                 ctx={ctx}
                 name="Routing rules"
+                disabled={saving}
               />
             )
             : null}
         </div>
         <aside class="rf-side" aria-label="Preview">
           <h3 class="rf-side-title">{dirty ? "Preview of your changes" : "Right now"}</h3>
-          <PreviewPanel preview={preview} busy={checking} />
+          <PreviewPanel
+            preview={previewOf(edit)}
+            busy={checking}
+            error={edit.kind === "check-error" ? edit.message : null}
+          />
           <h3 class="rf-side-title">Changes</h3>
           {history.length === 0
             ? <p class="muted small">No change yet.</p>

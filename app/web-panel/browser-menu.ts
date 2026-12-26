@@ -33,6 +33,17 @@ export interface MenuZoom {
   zoom(action: ZoomAction, source: "page" | "menu"): void;
 }
 
+/** Explicit serialized menu-sync state machine. */
+type MenuSyncState =
+  | { readonly phase: "dormant" }
+  | { readonly phase: "synced"; readonly lastKey: string }
+  | {
+    readonly phase: "updating";
+    readonly activeKey: string;
+    readonly queued: { readonly key: string; readonly menu: AppMenuItem[] } | null;
+  }
+  | { readonly phase: "disposed" };
+
 /** The menu for `state` (with a View submenu at `zoom` percent when given). */
 export function browserMenu(
   state: Pick<BrowserState, "open" | "canGoBack" | "canGoForward" | "canReturn">,
@@ -76,7 +87,8 @@ export function browserMenu(
 /**
  * Keep the app menu in step with `browser`: set on the panel's first open (at once with `zoom`),
  * re-set when Back / Forward (or the zoom's bounds) change, their clicks and accelerators run the
- * browser's commands (and the zoom's). Returns the stop.
+ * browser's commands (and the zoom's). Serializes `setAppMenu()` calls so updates never apply out
+ * of order. Returns the stop.
  */
 export function connectBrowserMenu(
   browser: BrowserControls,
@@ -84,42 +96,79 @@ export function connectBrowserMenu(
   mac: boolean,
   zoom?: MenuZoom,
 ): () => void {
-  let installed = false;
-  let lastKey = "";
+  let state: MenuSyncState = { phase: "dormant" };
   let stopItems: (() => void) | null = null;
   type MenuState = Pick<BrowserState, "open" | "canGoBack" | "canGoForward" | "canReturn">;
   let current: MenuState = { open: false, canGoBack: false, canGoForward: false, canReturn: false };
-  const sync = (s: MenuState) => {
-    current = s;
-    if (!installed && !s.open && !zoom) return;
-    const menu = browserMenu(s, mac, zoom?.level);
-    const key = JSON.stringify(menu);
-    if (key === lastKey) return;
-    lastKey = key;
-    if (!installed) {
-      installed = true;
-      stopItems = api.onAppMenuItem((id) => {
-        const cmd: BrowserCommand | null = id === MENU_BACK
-          ? "back"
-          : id === MENU_FORWARD
-          ? "forward"
-          : null;
-        if (cmd) return browser.command(cmd, "menu");
-        const z = zoom ? zoomMenuAction(id) : null;
-        if (z) zoom!.zoom(z, "menu");
-      });
-    }
-    void api.setAppMenu(menu).catch((err) => {
-      lastKey = "";
-      console.error("fleet: app menu:", err instanceof Error ? err.message : String(err));
+
+  const installItems = () => {
+    if (stopItems) return;
+    stopItems = api.onAppMenuItem((id) => {
+      if (state.phase === "disposed") return;
+      const cmd: BrowserCommand | null = id === MENU_BACK
+        ? "back"
+        : id === MENU_FORWARD
+        ? "forward"
+        : null;
+      if (cmd) return browser.command(cmd, "menu");
+      const z = zoom ? zoomMenuAction(id) : null;
+      if (z) zoom!.zoom(z, "menu");
     });
   };
+
+  const apply = (key: string, menu: AppMenuItem[]) => {
+    state = { phase: "updating", activeKey: key, queued: null };
+    void api.setAppMenu(menu).then(
+      () => {
+        if (state.phase !== "updating") return;
+        const next = state.queued;
+        if (next) {
+          apply(next.key, next.menu);
+        } else {
+          state = { phase: "synced", lastKey: state.activeKey };
+        }
+      },
+      (err) => {
+        console.error("fleet: app menu:", err instanceof Error ? err.message : String(err));
+        if (state.phase !== "updating") return;
+        const next = state.queued;
+        if (next) {
+          apply(next.key, next.menu);
+        } else {
+          // Clear lastKey so the next sync retries.
+          state = { phase: "synced", lastKey: "" };
+        }
+      },
+    );
+  };
+
+  const sync = (s: MenuState) => {
+    if (state.phase === "disposed") return;
+    current = s;
+    if (state.phase === "dormant" && !s.open && !zoom) return;
+    const menu = browserMenu(s, mac, zoom?.level);
+    const key = JSON.stringify(menu);
+    if (state.phase === "synced" && key === state.lastKey) return;
+    if (state.phase === "updating") {
+      if (key === state.activeKey) {
+        state = { ...state, queued: null };
+      } else {
+        state = { ...state, queued: { key, menu } };
+      }
+      return;
+    }
+    installItems();
+    apply(key, menu);
+  };
+
   const unsubscribe = browser.subscribe(sync);
   const unsubscribeZoom = zoom?.subscribe(() => sync(current));
   if (zoom) sync(current);
   return () => {
+    state = { phase: "disposed" };
     unsubscribe();
     unsubscribeZoom?.();
     stopItems?.();
+    stopItems = null;
   };
 }

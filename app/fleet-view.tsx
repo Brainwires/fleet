@@ -4,7 +4,7 @@
 // data and the clock come in as props, links go out through `onOpen`, so the tests render it with
 // fixture data.
 
-import { type ReactNode, useState } from "denext";
+import { type ReactNode, useEffect, useState } from "denext";
 import { jobWarning, poolIsFull } from "../lib/classify.ts";
 import { RATE_LOW, RATE_SLOW, slowText } from "../lib/budget.ts";
 import type { FleetEvent } from "../lib/events.ts";
@@ -38,6 +38,8 @@ export interface FleetViewProps {
   readonly onOpen: (url: string) => void;
   readonly onRefresh: () => void;
   readonly refreshing?: boolean;
+  /** Visible error from a failed manual refresh or snapshot read while ready. */
+  readonly refreshError?: string | null;
   /** The event log, oldest first. */
   readonly events?: readonly FleetEvent[];
   /** Controls (cancel, re-run, dispatch; pools with the scheduler integration). Absent: none. */
@@ -197,7 +199,7 @@ function onControl(target: EventTarget | null): boolean {
 }
 
 function PoolCardView(
-  { pool, now, onPool, pending, runners, onOpen, onDetail, stale }: {
+  { pool, now, onPool, pending, controlBusy, runners, onOpen, onDetail, stale }: {
     pool: PoolCard;
     now: number;
     /** Polls are failing: the card is the last good poll's view, not current. */
@@ -205,12 +207,17 @@ function PoolCardView(
     onPool?: ControlHandlers["onPool"];
     /** In-flight pause / resume / drain transition for this pool. */
     pending?: PoolPendingState | null;
+    /** Whether another control is in flight (disables this pool's buttons). */
+    controlBusy?: boolean;
     runners: readonly RunnerEntry[];
     onOpen: (u: string) => void;
     onDetail?: () => void;
   },
 ) {
   const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (runners.length === 0 && open) setOpen(false);
+  }, [runners.length, open]);
   const github = pool.id === "github";
   const waited = pool.oldestQueuedSince === null ? null : now - pool.oldestQueuedSince;
   const lateQueue = waited !== null && waited > 15 * 60_000;
@@ -331,6 +338,7 @@ function PoolCardView(
             pool={pool.id}
             paused={pool.state === "paused"}
             pending={pending}
+            disabled={controlBusy === true && pending == null}
             onPool={onPool}
           />
         )
@@ -532,6 +540,7 @@ function FinishedLine(
             <button
               type="button"
               class="ctl"
+              disabled={controls.busy === true}
               onClick={() =>
                 controls.onControl({
                   kind: "rerun-job",
@@ -740,7 +749,12 @@ export function FleetView(props: FleetViewProps) {
           {s.auth === "public" ? <span class="chip chip-paused">public data only</span> : null}
           {props.controls?.onDispatch
             ? (
-              <button type="button" class="btn" onClick={props.controls.onDispatch}>
+              <button
+                type="button"
+                class="btn"
+                disabled={props.controls.busy === true}
+                onClick={props.controls.onDispatch}
+              >
                 Dispatch…
               </button>
             )
@@ -784,6 +798,7 @@ export function FleetView(props: FleetViewProps) {
                   now={now}
                   onPool={props.controls?.onPool}
                   pending={pending}
+                  controlBusy={props.controls?.busy}
                   runners={busy.get(p.id) ?? []}
                   onOpen={onOpen}
                   onDetail={props.onPoolDetail ? () => props.onPoolDetail!(p.id) : undefined}
@@ -810,6 +825,7 @@ export function FleetView(props: FleetViewProps) {
               props.controls.scheduler?.watchdog !== false)
           ? (() => {
             const schedPending = props.controls!.pendingScheduler ?? null;
+            const anyBusy = schedPending !== null || props.controls!.busy === true;
             return (
               <p class="pool-fleet">
                 <span class="muted small">Runner scheduler (this machine):</span>
@@ -818,7 +834,7 @@ export function FleetView(props: FleetViewProps) {
                     <button
                       type="button"
                       class="ctl"
-                      disabled={schedPending !== null}
+                      disabled={anyBusy}
                       aria-busy={schedPending === "restart-scheduler" || undefined}
                       onClick={() => props.controls!.onPool!({ kind: "restart-scheduler" })}
                     >
@@ -831,7 +847,7 @@ export function FleetView(props: FleetViewProps) {
                     <button
                       type="button"
                       class="ctl"
-                      disabled={schedPending !== null}
+                      disabled={anyBusy}
                       aria-busy={schedPending === "watchdog-pass" || undefined}
                       onClick={() => props.controls!.onPool!({ kind: "watchdog-pass" })}
                     >
@@ -855,6 +871,9 @@ export function FleetView(props: FleetViewProps) {
           : null}
       </section>
 
+      {props.refreshError
+        ? <p class="banner banner-warn" role="alert">{props.refreshError}</p>
+        : null}
       {props.controls?.message
         ? (
           <p
@@ -918,7 +937,15 @@ export function FleetView(props: FleetViewProps) {
               )
               : (
                 <ul class="alerts">
-                  {s.alerts.map((a, i) => <AlertLine key={`${a.at}-${i}`} a={a} />)}
+                  {(() => {
+                    const seen = new Map<string, number>();
+                    return s.alerts.map((a) => {
+                      const base = `${a.at}\0${a.pool}\0${a.msg}`;
+                      const occ = seen.get(base) ?? 0;
+                      seen.set(base, occ + 1);
+                      return <AlertLine key={`${base}\0${occ}`} a={a} />;
+                    });
+                  })()}
                 </ul>
               )}
           </section>

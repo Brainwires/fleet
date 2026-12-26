@@ -69,7 +69,29 @@ export interface PoolDetailProps {
   /** The runner settings (when the scheduler's configuration helper is here): a Settings tab. */
   readonly config?: ConfigApi | null;
   readonly error?: string;
+  /** Retry loading pool detail after an error. */
+  readonly onRetry?: () => void;
 }
+
+/** Explicit state machine for an opened log inside {@linkcode PoolDetailView} / {@linkcode LogsTab}. */
+export type OpenedLogState =
+  | { readonly status: "closed" }
+  | { readonly status: "loading"; readonly reqId: number }
+  | { readonly status: "error"; readonly message: string }
+  | {
+    readonly status: "open";
+    readonly reqId: number;
+    readonly view: LogView;
+    readonly follow: boolean;
+    readonly loadingEarlier: boolean;
+    readonly tailing: boolean;
+    readonly earlierError: string | null;
+  };
+
+type TabLoad<T> =
+  | { readonly status: "loading" }
+  | { readonly status: "ready"; readonly data: T }
+  | { readonly status: "error"; readonly message: string };
 
 const RANGE_TEXT: Record<HistoryRange, string> = {
   "1h": "1 h",
@@ -471,101 +493,227 @@ function EventsList({ d, onOpen }: { d: PoolDetail; onOpen: (u: string) => void 
 
 /** The Logs tab. */
 function LogsTab(
-  { pool, d, logs, jobs, opened, setOpened }: {
+  { pool, d, logs, jobs, opened, openLog, closeLog, setOpened }: {
     pool: string;
     d: PoolDetail | null;
     logs?: LogsApi;
     jobs: readonly JobRecord[];
-    opened: LogView | LogError | "loading" | null;
-    setOpened: (v: LogView | LogError | "loading" | null) => void;
+    opened: OpenedLogState;
+    openLog: (p: Promise<LogView | LogError>, fallbackError?: string) => void;
+    closeLog: () => void;
+    setOpened: (fn: (cur: OpenedLogState) => OpenedLogState) => void;
   },
 ) {
   const runner = d?.runnerLogs === true && !!logs;
-  const [list, setList] = useState<LauncherLog[] | null>(null);
-  const [lines, setLines] = useState<{ scheduler: string[]; alerts: string[] } | null>(null);
-  const [follow, setFollow] = useState(true);
+  const [listState, setListState] = useState<TabLoad<LauncherLog[]>>({ status: "loading" });
+  const [linesState, setLinesState] = useState<
+    TabLoad<{ scheduler: string[]; alerts: string[] }>
+  >({ status: "loading" });
   const openedRef = useRef(opened);
   openedRef.current = opened;
+  const alive = useRef(true);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  const loadList = useCallback(() => {
+    if (!runner || !logs) return;
+    void logs.runnerLogList(pool).then(
+      (r) => {
+        if (alive.current) setListState({ status: "ready", data: r.logs });
+      },
+      (err) => {
+        if (!alive.current) return;
+        const msg = err instanceof Error ? err.message : "Could not read launcher logs.";
+        setListState((cur) => (cur.status === "ready" ? cur : { status: "error", message: msg }));
+      },
+    );
+  }, [runner, logs, pool]);
+
+  const loadLines = useCallback(() => {
+    if (!runner || !logs) return;
+    void logs.poolLogLines(pool).then(
+      (r) => {
+        if (alive.current) setLinesState({ status: "ready", data: r });
+      },
+      (err) => {
+        if (!alive.current) return;
+        const msg = err instanceof Error ? err.message : "Could not read scheduler lines.";
+        setLinesState((cur) => (cur.status === "ready" ? cur : { status: "error", message: msg }));
+      },
+    );
+  }, [runner, logs, pool]);
 
   useEffect(() => {
     if (!runner || !logs) return;
-    let live = true;
-    const loadList = () =>
-      void logs.runnerLogList(pool).then((r) => live && setList(r.logs)).catch(() => {});
-    const loadLines = () =>
-      void logs.poolLogLines(pool).then((r) => live && setLines(r)).catch(() => {});
+    setListState({ status: "loading" });
+    setLinesState({ status: "loading" });
     loadList();
     loadLines();
     // While the tab shows: the scheduler / watchdog lines every 5 s, the log list every 30 s.
     const a = setInterval(loadLines, 5000);
     const b = setInterval(loadList, 30_000);
     return () => {
-      live = false;
       clearInterval(a);
       clearInterval(b);
     };
-  }, [runner, logs, pool]);
+  }, [runner, logs, pool, loadList, loadLines]);
 
-  // A live launcher log: append its new lines every 2 s.
+  // A live launcher log: append its new lines every 2 s, single-flight and keyed by (reqId, file).
+  const tailReqId = opened.status === "open" && opened.view.kind === "runner" &&
+      opened.view.live && opened.view.file
+    ? opened.reqId
+    : null;
+  const tailFile = opened.status === "open" && opened.view.kind === "runner" &&
+      opened.view.live && opened.view.file
+    ? opened.view.file
+    : null;
+
   useEffect(() => {
-    if (!logs || !opened || opened === "loading" || isErr(opened)) return;
-    if (opened.kind !== "runner" || !opened.live || !opened.file) return;
+    if (!logs || tailReqId === null || !tailFile) return;
+    let inFlight = false;
+    let stopped = false;
     const id = setInterval(() => {
+      if (stopped || inFlight) return;
       const cur = openedRef.current;
-      if (!cur || cur === "loading" || isErr(cur) || cur.kind !== "runner") return;
-      void logs.runnerLog(pool, cur.file!, { after: cur.end }).then((r) => {
-        if (isErr(r) || openedRef.current !== cur) return;
-        setOpened({
-          ...cur,
-          lines: [...cur.lines, ...r.lines].slice(-60_000),
-          end: r.end,
-          size: r.size,
-          live: r.live,
+      if (
+        cur.status !== "open" || cur.reqId !== tailReqId || cur.view.kind !== "runner" ||
+        cur.view.file !== tailFile || !cur.view.live
+      ) {
+        return;
+      }
+      inFlight = true;
+      setOpened((latest) =>
+        latest.status === "open" && latest.reqId === tailReqId
+          ? { ...latest, tailing: true }
+          : latest
+      );
+      void logs.runnerLog(pool, tailFile, { after: cur.view.end }).then((r) => {
+        if (stopped || !alive.current) return;
+        setOpened((latest) => {
+          if (
+            latest.status !== "open" || latest.reqId !== tailReqId ||
+            latest.view.kind !== "runner" || latest.view.file !== tailFile
+          ) {
+            return latest;
+          }
+          if (isErr(r)) return { ...latest, tailing: false };
+          return {
+            ...latest,
+            tailing: false,
+            view: {
+              ...latest.view,
+              lines: [...latest.view.lines, ...r.lines].slice(-60_000),
+              end: r.end,
+              size: r.size,
+              live: r.live,
+            },
+          };
         });
-      }).catch(() => {});
+      }).catch(() => {
+        if (stopped || !alive.current) return;
+        setOpened((latest) =>
+          latest.status === "open" && latest.reqId === tailReqId
+            ? { ...latest, tailing: false }
+            : latest
+        );
+      }).finally(() => {
+        inFlight = false;
+      });
     }, 2000);
-    return () => clearInterval(id);
-  }, [logs, pool, opened !== null && opened !== "loading" && !isErr(opened) && opened.live]);
+    return () => {
+      stopped = true;
+      clearInterval(id);
+    };
+  }, [logs, pool, tailReqId, tailFile, setOpened]);
 
-  const open = (p: Promise<LogView | LogError>) => {
-    setOpened("loading");
-    setFollow(true);
-    void p.then(setOpened).catch(() => setOpened({ error: "The log couldn't be read." }));
+  const loadEarlier = () => {
+    const cur = openedRef.current;
+    if (
+      !logs || cur.status !== "open" || cur.loadingEarlier ||
+      cur.view.kind !== "runner" || !cur.view.file
+    ) {
+      return;
+    }
+    const reqId = cur.reqId;
+    const file = cur.view.file;
+    const before = cur.view.start;
+    setOpened((latest) =>
+      latest.status === "open" && latest.reqId === reqId
+        ? { ...latest, loadingEarlier: true, earlierError: null }
+        : latest
+    );
+    void logs.runnerLog(pool, file, { before }).then(
+      (r) => {
+        if (!alive.current) return;
+        setOpened((latest) => {
+          if (
+            latest.status !== "open" || latest.reqId !== reqId ||
+            latest.view.kind !== "runner" || latest.view.file !== file
+          ) {
+            return latest;
+          }
+          if (isErr(r)) {
+            return { ...latest, loadingEarlier: false, earlierError: r.error };
+          }
+          return {
+            ...latest,
+            loadingEarlier: false,
+            earlierError: null,
+            view: {
+              ...latest.view,
+              lines: [...r.lines, ...latest.view.lines].slice(0, 60_000),
+              start: r.start,
+              truncated: r.truncated,
+            },
+          };
+        });
+      },
+      (err) => {
+        if (!alive.current) return;
+        const msg = err instanceof Error ? err.message : "Could not load earlier lines.";
+        setOpened((latest) =>
+          latest.status === "open" && latest.reqId === reqId
+            ? { ...latest, loadingEarlier: false, earlierError: msg }
+            : latest
+        );
+      },
+    );
   };
 
-  if (opened) {
-    if (opened === "loading") {
-      return <p class="loading-inline" aria-busy="true">Loading the log…</p>;
-    }
-    if (isErr(opened)) {
-      return (
-        <div class="logs-error">
-          <p class="banner banner-warn" role="status">{opened.error}</p>
-          <button type="button" class="btn" onClick={() => setOpened(null)}>
-            Back to the logs
-          </button>
-        </div>
-      );
-    }
-    const cur = opened;
+  if (opened.status === "loading") {
+    return <p class="loading-inline" aria-busy="true">Loading the log…</p>;
+  }
+  if (opened.status === "error") {
+    return (
+      <div class="logs-error">
+        <p class="banner banner-warn" role="status">{opened.message}</p>
+        <button type="button" class="btn" onClick={closeLog}>
+          Back to the logs
+        </button>
+      </div>
+    );
+  }
+  if (opened.status === "open") {
+    const cur = opened.view;
     return (
       <LogViewer
         view={cur}
-        onClose={() => setOpened(null)}
-        follow={follow}
-        onFollow={setFollow}
-        onEarlier={cur.kind === "runner" && cur.file && logs
-          ? () =>
-            void logs.runnerLog(pool, cur.file!, { before: cur.start }).then((r) => {
-              if (isErr(r)) return;
-              setOpened({
-                ...cur,
-                lines: [...r.lines, ...cur.lines].slice(0, 60_000),
-                start: r.start,
-                truncated: r.truncated,
-              });
-            })
-          : undefined}
+        onClose={closeLog}
+        follow={opened.follow}
+        onFollow={(on) =>
+          setOpened((latest) =>
+            latest.status === "open" && latest.reqId === opened.reqId
+              ? { ...latest, follow: on }
+              : latest
+          )}
+        loadingEarlier={opened.loadingEarlier}
+        earlierError={opened.earlierError}
+        onEarlier={cur.kind === "runner" && cur.file && logs ? loadEarlier : undefined}
       />
     );
   }
@@ -580,9 +728,16 @@ function LogsTab(
                 Runner logs{" "}
                 <span class="muted small">this machine's launcher logs, newest first</span>
               </h2>
-              {list === null
+              {listState.status === "loading"
                 ? <p class="loading-inline" aria-busy="true">Reading the logs…</p>
-                : list.length === 0
+                : listState.status === "error"
+                ? (
+                  <p class="banner banner-warn" role="alert">
+                    {listState.message}{" "}
+                    <button type="button" class="ctl" onClick={loadList}>Retry</button>
+                  </p>
+                )
+                : listState.data.length === 0
                 ? <p class="empty">No launcher logs for this pool.</p>
                 : (
                   <div class="table-scroll">
@@ -602,7 +757,7 @@ function LogsTab(
                         </tr>
                       </thead>
                       <tbody>
-                        {list.map((l) => (
+                        {listState.data.map((l) => (
                           <tr key={l.file}>
                             <td class="num" title={new Date(l.startedAt).toLocaleString()}>
                               {formatClock(l.startedAt)}
@@ -640,7 +795,7 @@ function LogsTab(
                               <button
                                 type="button"
                                 class="ctl"
-                                onClick={() => open(logs!.runnerLog(pool, l.file))}
+                                onClick={() => openLog(logs!.runnerLog(pool, l.file))}
                               >
                                 Open
                               </button>
@@ -657,7 +812,10 @@ function LogsTab(
                 Scheduler <span class="muted small">its lines about {pool} · live</span>
               </h2>
               <LinesBox
-                lines={lines?.scheduler ?? null}
+                state={linesState.status === "ready"
+                  ? { status: "ready", data: linesState.data.scheduler }
+                  : linesState}
+                onRetry={loadLines}
                 empty="No scheduler lines about this pool."
               />
             </section>
@@ -665,7 +823,13 @@ function LogsTab(
               <h2 class="lane-title">
                 Watchdog alerts <span class="muted small">live</span>
               </h2>
-              <LinesBox lines={lines?.alerts ?? null} empty="No alerts about this pool." />
+              <LinesBox
+                state={linesState.status === "ready"
+                  ? { status: "ready", data: linesState.data.alerts }
+                  : linesState}
+                onRetry={loadLines}
+                empty="No alerts about this pool."
+              />
             </section>
           </>
         )
@@ -684,8 +848,8 @@ function LogsTab(
         <JobsTable
           jobs={jobs.slice(0, 25)}
           onOpen={() => {}}
-          onLog={logs ? (j) => open(logs.jobLog(j.repo, j.id)) : undefined}
-          onRunnerLog={runner && logs ? (j) => open(logs.runnerLogForJob(j.id)) : undefined}
+          onLog={logs ? (j) => openLog(logs.jobLog(j.repo, j.id)) : undefined}
+          onRunnerLog={runner && logs ? (j) => openLog(logs.runnerLogForJob(j.id)) : undefined}
         />
       </section>
     </div>
@@ -693,39 +857,111 @@ function LogsTab(
 }
 
 /** A short list of log lines, newest at the bottom (already redacted). */
-function LinesBox({ lines, empty }: { lines: readonly string[] | null; empty: string }) {
+function LinesBox(
+  { state, empty, onRetry }: {
+    state: TabLoad<readonly string[]>;
+    empty: string;
+    onRetry?: () => void;
+  },
+) {
   const ref = useRef<HTMLPreElement | null>(null);
+  const count = state.status === "ready" ? state.data.length : 0;
   useEffect(() => {
     if (ref.current) ref.current.scrollTop = ref.current.scrollHeight;
-  }, [lines?.length]);
-  if (lines === null) return <p class="loading-inline" aria-busy="true">Reading…</p>;
-  if (lines.length === 0) return <p class="empty">{empty}</p>;
-  return <pre class="lines-box" ref={ref} tabIndex={0}>{lines.join("\n")}</pre>;
+  }, [count]);
+  if (state.status === "loading") return <p class="loading-inline" aria-busy="true">Reading…</p>;
+  if (state.status === "error") {
+    return (
+      <p class="banner banner-warn" role="alert">
+        {state.message}
+        {onRetry
+          ? (
+            <>
+              {" "}
+              <button type="button" class="ctl" onClick={onRetry}>Retry</button>
+            </>
+          )
+          : null}
+      </p>
+    );
+  }
+  if (state.data.length === 0) return <p class="empty">{empty}</p>;
+  return <pre class="lines-box" ref={ref} tabIndex={0}>{state.data.join("\n")}</pre>;
 }
 
 /** The screen. */
 export function PoolDetailView(props: PoolDetailProps) {
   const { detail: d, onBack } = props;
-  const tabs: readonly DetailTab[] = props.config && props.pool !== "github"
+  const hasSettings = Boolean(props.config) && props.pool !== "github";
+  const tabs: readonly DetailTab[] = hasSettings
     ? ["usage", "logs", "settings"]
     : ["usage", "logs"];
   const [tab, setTab] = useState<DetailTab>(
     tabs.includes(props.initialTab ?? "usage") ? props.initialTab ?? "usage" : "usage",
   );
+  const effectiveTab: DetailTab = tabs.includes(tab) ? tab : "usage";
   const { onTab } = props;
-  useEffect(() => onTab?.(tab), [tab, onTab]);
-  const [opened, setOpened] = useState<LogView | LogError | "loading" | null>(null);
+  useEffect(() => {
+    if (!tabs.includes(tab)) setTab("usage");
+  }, [hasSettings, tab]);
+  useEffect(() => onTab?.(effectiveTab), [effectiveTab, onTab]);
+
+  const [opened, setOpened] = useState<OpenedLogState>({ status: "closed" });
+  const logReqSeq = useRef(0);
+  const alive = useRef(true);
   const heading = useRef<HTMLHeadingElement | null>(null);
 
-  // Esc goes back (unless a log is open: then it closes the log first).
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      logReqSeq.current++;
+    };
+  }, []);
+
+  const openLog = useCallback(
+    (p: Promise<LogView | LogError>, fallbackError = "The log couldn't be read.") => {
+      const reqId = ++logReqSeq.current;
+      setOpened({ status: "loading", reqId });
+      void p.then(
+        (r) => {
+          if (!alive.current || logReqSeq.current !== reqId) return;
+          if (isErr(r)) setOpened({ status: "error", message: r.error });
+          else {
+            setOpened({
+              status: "open",
+              reqId,
+              view: r,
+              follow: true,
+              loadingEarlier: false,
+              tailing: false,
+              earlierError: null,
+            });
+          }
+        },
+        () => {
+          if (!alive.current || logReqSeq.current !== reqId) return;
+          setOpened({ status: "error", message: fallbackError });
+        },
+      );
+    },
+    [],
+  );
+
+  const closeLog = useCallback(() => {
+    logReqSeq.current++;
+    setOpened({ status: "closed" });
+  }, []);
+
+  // Esc goes back (unless a log is open or loading: then it closes/cancels the log first).
   const onKey = useCallback((e: KeyboardEvent) => {
     if (e.key !== "Escape" || e.defaultPrevented) return;
     const t = e.target as HTMLElement | null;
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) return;
     e.preventDefault();
-    if (opened) setOpened(null);
+    if (opened.status !== "closed") closeLog();
     else onBack();
-  }, [opened, onBack]);
+  }, [opened.status, closeLog, onBack]);
   useEffect(() => {
     if (typeof document === "undefined") return;
     document.addEventListener("keydown", onKey);
@@ -742,10 +978,7 @@ export function PoolDetailView(props: PoolDetailProps) {
   const viewLog = (j: JobRecord) => {
     if (!props.logs) return;
     setTab("logs");
-    setOpened("loading");
-    void props.logs.jobLog(j.repo, j.id).then(setOpened).catch(() =>
-      setOpened({ error: "The log couldn't be fetched." })
-    );
+    openLog(props.logs.jobLog(j.repo, j.id), "The log couldn't be fetched.");
   };
   const waited = card?.oldestQueuedSince != null ? props.now - card.oldestQueuedSince : null;
   // The scheduler's host for this pool (pool-state `hosts`): its drain and release.
@@ -858,6 +1091,7 @@ export function PoolDetailView(props: PoolDetailProps) {
               pool={props.pool}
               paused={card?.state === "paused"}
               pending={poolPending}
+              disabled={props.controls.busy === true && poolPending === null}
               onPool={props.controls.onPool}
             />
           )
@@ -868,6 +1102,7 @@ export function PoolDetailView(props: PoolDetailProps) {
               host={host.id}
               draining={host.draining !== null}
               pending={hostPending}
+              disabled={props.controls.busy === true && hostPending === null}
               onHost={props.controls.onHost}
             />
           )
@@ -883,7 +1118,21 @@ export function PoolDetailView(props: PoolDetailProps) {
           </p>
         )
         : null}
-      {props.error ? <p class="banner banner-warn" role="status">{props.error}</p> : null}
+      {props.error
+        ? (
+          <p class="banner banner-warn" role="alert">
+            {props.error}
+            {props.onRetry
+              ? (
+                <>
+                  {" "}
+                  <button type="button" class="ctl" onClick={props.onRetry}>Retry</button>
+                </>
+              )
+              : null}
+          </p>
+        )
+        : null}
 
       <div class="tabs" role="tablist" aria-label="Pool detail">
         {tabs.map((k) => (
@@ -892,10 +1141,10 @@ export function PoolDetailView(props: PoolDetailProps) {
             type="button"
             role="tab"
             id={`tab-${k}`}
-            class={`tab${tab === k ? " is-active" : ""}`}
-            aria-selected={tab === k}
+            class={`tab${effectiveTab === k ? " is-active" : ""}`}
+            aria-selected={effectiveTab === k}
             aria-controls={`panel-${k}`}
-            tabIndex={tab === k ? 0 : -1}
+            tabIndex={effectiveTab === k ? 0 : -1}
             onClick={() => setTab(k)}
             onKeyDown={(e) => {
               if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
@@ -910,7 +1159,7 @@ export function PoolDetailView(props: PoolDetailProps) {
         ))}
       </div>
 
-      {tab === "usage"
+      {effectiveTab === "usage"
         ? (
           <main class="detail-body" role="tabpanel" id="panel-usage" aria-labelledby="tab-usage">
             <div class="detail-bar">
@@ -936,62 +1185,66 @@ export function PoolDetailView(props: PoolDetailProps) {
                 )
                 : null}
             </div>
-            {!d ? <p class="loading-inline" aria-busy="true">Loading the history…</p> : (
-              <>
-                <div class="stats" aria-label="Summary">
-                  {!github
-                    ? (
-                      <Stat
-                        label="slot time busy"
-                        value={pct(t!.utilization)}
-                        hint="Average busy slots over capacity, over the sampled time"
-                      />
-                    )
-                    : (
-                      <Stat
-                        label="minutes used"
-                        value={String(t!.minutes)}
-                        hint="Each job rounded up to a whole minute"
-                      />
-                    )}
-                  <Stat label="jobs finished" value={String(t!.finished)} />
-                  <Stat
-                    label="failed / cancelled"
-                    value={`${t!.failed} / ${t!.cancelled}`}
-                  />
-                  <Stat
-                    label="median · p90"
-                    value={`${t!.p50 !== null ? formatDuration(t!.p50) : "–"} · ${
-                      t!.p90 !== null ? formatDuration(t!.p90) : "–"
-                    }`}
-                  />
-                  <Stat
-                    label="longest wait"
-                    value={t!.maxWaitMs ? formatDuration(t!.maxWaitMs) : "–"}
-                  />
-                  <Stat
-                    label="avg queue wait"
-                    value={t!.avgWaitMs !== null ? formatDuration(t!.avgWaitMs) : "–"}
-                  />
-                </div>
-                <UsageCharts d={d} />
-                <section class="detail-section">
-                  <h2 class="lane-title">Recent jobs</h2>
-                  <JobsTable
-                    jobs={d.jobs}
-                    onOpen={props.onOpen}
-                    onLog={props.logs ? viewLog : undefined}
-                  />
-                </section>
-                <section class="detail-section">
-                  <h2 class="lane-title">Recent events</h2>
-                  <EventsList d={d} onOpen={props.onOpen} />
-                </section>
-              </>
-            )}
+            {!d
+              ? props.error
+                ? null
+                : <p class="loading-inline" aria-busy="true">Loading the history…</p>
+              : (
+                <>
+                  <div class="stats" aria-label="Summary">
+                    {!github
+                      ? (
+                        <Stat
+                          label="slot time busy"
+                          value={pct(t!.utilization)}
+                          hint="Average busy slots over capacity, over the sampled time"
+                        />
+                      )
+                      : (
+                        <Stat
+                          label="minutes used"
+                          value={String(t!.minutes)}
+                          hint="Each job rounded up to a whole minute"
+                        />
+                      )}
+                    <Stat label="jobs finished" value={String(t!.finished)} />
+                    <Stat
+                      label="failed / cancelled"
+                      value={`${t!.failed} / ${t!.cancelled}`}
+                    />
+                    <Stat
+                      label="median · p90"
+                      value={`${t!.p50 !== null ? formatDuration(t!.p50) : "–"} · ${
+                        t!.p90 !== null ? formatDuration(t!.p90) : "–"
+                      }`}
+                    />
+                    <Stat
+                      label="longest wait"
+                      value={t!.maxWaitMs ? formatDuration(t!.maxWaitMs) : "–"}
+                    />
+                    <Stat
+                      label="avg queue wait"
+                      value={t!.avgWaitMs !== null ? formatDuration(t!.avgWaitMs) : "–"}
+                    />
+                  </div>
+                  <UsageCharts d={d} />
+                  <section class="detail-section">
+                    <h2 class="lane-title">Recent jobs</h2>
+                    <JobsTable
+                      jobs={d.jobs}
+                      onOpen={props.onOpen}
+                      onLog={props.logs ? viewLog : undefined}
+                    />
+                  </section>
+                  <section class="detail-section">
+                    <h2 class="lane-title">Recent events</h2>
+                    <EventsList d={d} onOpen={props.onOpen} />
+                  </section>
+                </>
+              )}
           </main>
         )
-        : tab === "settings" && props.config
+        : effectiveTab === "settings" && props.config
         ? (
           <main
             class="detail-body"
@@ -1013,6 +1266,8 @@ export function PoolDetailView(props: PoolDetailProps) {
               logs={props.logs}
               jobs={d?.jobs ?? []}
               opened={opened}
+              openLog={openLog}
+              closeLog={closeLog}
               setOpened={setOpened}
             />
           </main>

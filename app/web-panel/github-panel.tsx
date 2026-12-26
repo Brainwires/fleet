@@ -84,7 +84,7 @@ export function GitHubPanel({ browser, state, mac = false }: GitHubPanelProps) {
         : <div class="webpanel-loading-off" aria-hidden="true" />}
       {state.error ? <p class="webpanel-error" role="alert">{state.error}</p> : null}
       <div class="webpanel-view" ref={placeholder}>
-        {state.waiting
+        {state.waiting && !state.error
           ? (
             <div class="webpanel-wait" role="status">
               <span class="webpanel-spinner" aria-hidden="true" />

@@ -5,7 +5,7 @@
 // CSS classes over the theme tokens (public/styles.css), so both themes follow; semantic colours
 // only for good / warning / critical.
 
-import { type ReactNode, useState } from "denext";
+import { type ReactNode, useEffect, useState } from "denext";
 
 /** One series of a time chart. */
 export interface ChartSeries {
@@ -153,6 +153,10 @@ export function TimeChart(props: TimeChartProps) {
   const { times, series, stepMs, unit } = props;
   const n = times.length;
   const [hover, setHover] = useState<number | null>(null);
+  useEffect(() => {
+    if (hover !== null && (hover < 0 || hover >= n)) setHover(null);
+  }, [hover, n]);
+  const activeHover = hover !== null && hover >= 0 && hover < n ? hover : null;
   const fmt = props.format ?? ((v: number) => `${round(v)}${unit}`);
   const titleId = `chart-${props.title.replace(/\W+/g, "-").toLowerCase()}`;
   const data = hasData(series);
@@ -232,7 +236,7 @@ export function TimeChart(props: TimeChartProps) {
   }
 
   const tipSeries = series.filter((s) => !s.quiet);
-  const move = (i: number) => setHover(Math.max(0, Math.min(n - 1, i)));
+  const move = (i: number) => setHover(n > 0 ? Math.max(0, Math.min(n - 1, i)) : null);
   return (
     <figure class="chart" aria-labelledby={titleId}>
       <figcaption>
@@ -252,8 +256,8 @@ export function TimeChart(props: TimeChartProps) {
               }`}
               tabIndex={0}
               onKeyDown={(e) => {
-                if (e.key === "ArrowLeft") move((hover ?? n) - 1);
-                else if (e.key === "ArrowRight") move((hover ?? -1) + 1);
+                if (e.key === "ArrowLeft") move((activeHover ?? n) - 1);
+                else if (e.key === "ArrowRight") move((activeHover ?? -1) + 1);
                 else if (e.key === "Home") move(0);
                 else if (e.key === "End") move(n - 1);
                 else if (e.key === "Escape") setHover(null);
@@ -261,7 +265,7 @@ export function TimeChart(props: TimeChartProps) {
                 e.preventDefault();
                 e.stopPropagation();
               }}
-              onFocus={() => setHover((h) => h ?? n - 1)}
+              onFocus={() => setHover((h) => (h !== null && h >= 0 && h < n ? h : n - 1))}
               onBlur={() => setHover(null)}
               onMouseLeave={() => setHover(null)}
             >
@@ -283,8 +287,16 @@ export function TimeChart(props: TimeChartProps) {
               </g>
               <g class="marks">{shapes}</g>
               {latest}
-              {hover !== null
-                ? <line class="crosshair" x1={xs[hover]} x2={xs[hover]} y1={PAD.t} y2={y(0)} />
+              {activeHover !== null
+                ? (
+                  <line
+                    class="crosshair"
+                    x1={xs[activeHover]}
+                    x2={xs[activeHover]}
+                    y1={PAD.t}
+                    y2={y(0)}
+                  />
+                )
                 : null}
               {times.map((t, i) => (
                 <rect
@@ -298,16 +310,16 @@ export function TimeChart(props: TimeChartProps) {
                 />
               ))}
             </svg>
-            {hover !== null
+            {activeHover !== null
               ? (
                 <div
-                  class={`tooltip${xs[hover] > W * 0.6 ? " tooltip-left" : ""}`}
+                  class={`tooltip${xs[activeHover] > W * 0.6 ? " tooltip-left" : ""}`}
                   role="status"
-                  style={{ left: `${(xs[hover] / W) * 100}%` }}
+                  style={{ left: `${(xs[activeHover] / W) * 100}%` }}
                 >
                   <div class="tooltip-time num">
-                    {timeLabel(times[hover], stepMs, true)}–{timeLabel(
-                      times[hover] + stepMs,
+                    {timeLabel(times[activeHover], stepMs, true)}–{timeLabel(
+                      times[activeHover] + stepMs,
                       stepMs,
                       true,
                     )}
@@ -317,7 +329,7 @@ export function TimeChart(props: TimeChartProps) {
                       <span class={`swatch ${s.color} swatch-${s.kind}`} aria-hidden="true" />
                       <span class="tooltip-label">{s.label}</span>
                       <span class="num">
-                        {s.values[hover] === null ? "no data" : fmt(s.values[hover]!)}
+                        {s.values[activeHover] === null ? "no data" : fmt(s.values[activeHover]!)}
                       </span>
                     </div>
                   ))}
@@ -397,6 +409,10 @@ export function Histogram(props: HistogramProps) {
   const ticks = niceTicks(Math.max(1, ...bins.map((b) => b.count)));
   const top = ticks[ticks.length - 1];
   const n = bins.length;
+  useEffect(() => {
+    if (hover !== null && (hover < 0 || hover >= n)) setHover(null);
+  }, [hover, n]);
+  const activeHover = hover !== null && hover >= 0 && hover < n ? hover : null;
   const x = (i: number) => PAD.l + i * (PW / n);
   const y = (v: number) => PAD.t + PH - (v / top) * PH;
   const bw = PW / n - 2;
@@ -416,14 +432,14 @@ export function Histogram(props: HistogramProps) {
               aria-label={`${props.title}: ${total} jobs in ${n} duration bins`}
               tabIndex={0}
               onKeyDown={(e) => {
-                if (e.key === "ArrowLeft") setHover(Math.max(0, (hover ?? n) - 1));
-                else if (e.key === "ArrowRight") setHover(Math.min(n - 1, (hover ?? -1) + 1));
+                if (e.key === "ArrowLeft") setHover(Math.max(0, (activeHover ?? n) - 1));
+                else if (e.key === "ArrowRight") setHover(Math.min(n - 1, (activeHover ?? -1) + 1));
                 else if (e.key === "Escape") setHover(null);
                 else return;
                 e.preventDefault();
                 e.stopPropagation();
               }}
-              onFocus={() => setHover((h) => h ?? 0)}
+              onFocus={() => setHover((h) => (h !== null && h >= 0 && h < n ? h : 0))}
               onBlur={() => setHover(null)}
               onMouseLeave={() => setHover(null)}
             >
@@ -453,7 +469,7 @@ export function Histogram(props: HistogramProps) {
                     ? (
                       <rect
                         key={b.label}
-                        class={`bar c-run${hover === i ? " is-hover" : ""}`}
+                        class={`bar c-run${activeHover === i ? " is-hover" : ""}`}
                         x={x(i) + 1}
                         y={y(b.count)}
                         width={bw}
@@ -486,21 +502,21 @@ export function Histogram(props: HistogramProps) {
                 />
               ))}
             </svg>
-            {hover !== null
+            {activeHover !== null
               ? (
                 <div
-                  class={`tooltip${x(hover) > W * 0.6 ? " tooltip-left" : ""}`}
+                  class={`tooltip${x(activeHover) > W * 0.6 ? " tooltip-left" : ""}`}
                   role="status"
-                  style={{ left: `${((x(hover) + PW / n / 2) / W) * 100}%` }}
+                  style={{ left: `${((x(activeHover) + PW / n / 2) / W) * 100}%` }}
                 >
-                  <div class="tooltip-time">{bins[hover].label}</div>
+                  <div class="tooltip-time">{bins[activeHover].label}</div>
                   <div class="tooltip-row">
                     <span class="tooltip-label">jobs</span>
-                    <span class="num">{bins[hover].count}</span>
+                    <span class="num">{bins[activeHover].count}</span>
                   </div>
                   <div class="tooltip-row">
                     <span class="tooltip-label">share</span>
-                    <span class="num">{Math.round((bins[hover].count / total) * 100)}%</span>
+                    <span class="num">{Math.round((bins[activeHover].count / total) * 100)}%</span>
                   </div>
                 </div>
               )

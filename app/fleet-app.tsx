@@ -43,6 +43,34 @@ import type { ConfigApi } from "./runner-config-form.tsx";
 import type { PoolDetail } from "../lib/pool-detail.ts";
 import type { HistoryRange } from "../lib/history.ts";
 
+/** Explicit top-level snapshot boot / ready lifecycle. */
+export type BootState =
+  | { readonly phase: "booting" }
+  | { readonly phase: "boot-error"; readonly error: string }
+  | { readonly phase: "ready"; readonly snap: Snapshot; readonly refreshError: string | null };
+
+/** Single mutually-exclusive navigation route (no route can shadow another). */
+export type AppRoute =
+  | { readonly kind: "dashboard" }
+  | {
+    readonly kind: "pool";
+    readonly pool: string;
+    readonly range: HistoryRange;
+    readonly tab: DetailTab;
+  }
+  | { readonly kind: "machines" }
+  | { readonly kind: "settings" }
+  | { readonly kind: "wizard" };
+
+/** Explicit asynchronous data-loading state. */
+export type AsyncData<T> =
+  | { readonly status: "idle" }
+  | { readonly status: "loading" }
+  | { readonly status: "ready"; readonly data: T }
+  | { readonly status: "error"; readonly error: string };
+
+type ConfigBundle = { readonly settings: FleetSettings; readonly machine: MachineInfo };
+
 /** The detail screen's loaders (the backend's log methods). */
 const LOGS: LogsApi = {
   runnerLogList: (pool) => fleet.runnerLogList({ pool }),
@@ -83,10 +111,25 @@ function takeKeyboardBack(): void {
   document.querySelector<HTMLElement>(".webpanel")?.focus();
 }
 
-/** Run `fn` once the page has laid out again (two animation frames). */
-function afterLayout(fn: () => void): void {
-  if (typeof requestAnimationFrame !== "function") return void setTimeout(fn, 0);
-  requestAnimationFrame(() => requestAnimationFrame(fn));
+/** Run `fn` once the page has laid out again (two animation frames). Returns a cancel function. */
+function afterLayout(fn: () => void): () => void {
+  if (typeof requestAnimationFrame !== "function") {
+    const t = setTimeout(fn, 0);
+    return () => clearTimeout(t);
+  }
+  let cancelled = false;
+  let id2: number | null = null;
+  const id1 = requestAnimationFrame(() => {
+    if (cancelled) return;
+    id2 = requestAnimationFrame(() => {
+      if (!cancelled) fn();
+    });
+  });
+  return () => {
+    cancelled = true;
+    cancelAnimationFrame(id1);
+    if (id2 !== null) cancelAnimationFrame(id2);
+  };
 }
 
 /** The page's scrollers a link's origin keeps: the document's and the main view's. */
@@ -105,23 +148,23 @@ const visibleNow = () =>
 
 /**
  * Whether a screen the GitHub panel doesn't show over replaces the dashboard / pool screens: the
- * loading screen, the wizard, the token screen, or Settings (FleetApp's render order).
+ * loading screen, the wizard, the token screen, Settings, or Machines (FleetApp's render order).
  */
 export function panelCovered(
   snap: Pick<Snapshot, "auth" | "setupComplete"> | null,
-  screen: "main" | "settings" | "wizard" | "machines",
-  detailPool: string | null,
+  route: AppRoute,
 ): boolean {
-  if (!snap || snap.setupComplete === false || screen === "wizard") return true;
+  if (!snap || snap.setupComplete === false || route.kind === "wizard") return true;
   if (snap.auth === "pending" || snap.auth === "needs-token" || snap.auth === "invalid") {
     return true;
   }
-  return (screen === "settings" || screen === "machines") && detailPool === null;
+  return route.kind === "settings" || route.kind === "machines";
 }
 
 export function FleetApp() {
-  const [snap, setSnap] = useState<Snapshot | null>(null);
-  const [error, setError] = useState("");
+  const [boot, setBoot] = useState<BootState>({ phase: "booting" });
+  const [route, setRoute] = useState<AppRoute>({ kind: "dashboard" });
+  const [preferredRange, setPreferredRange] = useState<HistoryRange>("24h");
   const [now, setNow] = useState(() => Date.now());
   const [refreshing, setRefreshing] = useState(false);
   const [events, setEvents] = useState<FleetEvent[]>([]);
@@ -138,26 +181,29 @@ export function FleetApp() {
   >({
     pools: false,
   });
-  /** The Machines screen's live view (read while the screen shows, and on each machines event). */
-  const [machinesView, setMachinesView] = useState<MachinesViewData | null>(null);
-  /** The settings and machine facts while a settings screen is open (`null`: not loaded). */
-  const [config, setConfig] = useState<{ settings: FleetSettings; machine: MachineInfo } | null>(
-    null,
-  );
-  /** Which settings screen shows over the main view. */
-  const [screen, setScreen] = useState<"main" | "settings" | "wizard" | "machines">("main");
+  const [machinesState, setMachinesState] = useState<AsyncData<MachinesViewData>>({
+    status: "idle",
+  });
+  const [configState, setConfigState] = useState<AsyncData<ConfigBundle>>({ status: "idle" });
+  const [detailState, setDetailState] = useState<AsyncData<PoolDetail>>({ status: "idle" });
   const [dispatching, setDispatching] = useState(false);
   const [repos, setRepos] = useState<string[]>([]);
-  /** The pool detail screen (`null`: the dashboard), its range and its data. */
-  const [detailPool, setDetailPool] = useState<string | null>(null);
-  const [range, setRange] = useState<HistoryRange>("24h");
-  const [detail, setDetail] = useState<PoolDetail | null>(null);
-  const [detailError, setDetailError] = useState("");
-  /** The pool detail screen's tab (kept, so a screen restored from the GitHub panel reopens on it). */
-  const [detailTab, setDetailTab] = useState<DetailTab>("usage");
+
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const snap = boot.phase === "ready" ? boot.snap : null;
   /** The latest snapshot, for the panel's reopen rule (a link's run / job status). */
   const snapNow = useRef<Snapshot | null>(null);
   snapNow.current = snap;
+
+  const cancelRestoreRef = useRef<(() => void) | null>(null);
+
   /** The in-app GitHub browser (one web view for the page's life) and what its panel shows. Back
    * from a link's first page (or Esc, or the Fleet button) restores the screen the link came from. */
   const [browser] = useState(() =>
@@ -165,15 +211,35 @@ export function FleetApp() {
       openExternal,
       onViewBlur: takeKeyboardBack,
       linkStatus: (url) => linkStatus(snapNow.current, url),
-      onReturn: (origin) =>
-        restoreOrigin(
+      onReturn: (origin) => {
+        cancelRestoreRef.current?.();
+        let nextRange = origin.range;
+        let nextTab = origin.tab;
+        cancelRestoreRef.current = restoreOrigin(
           origin,
-          { setPool: setDetailPool, setRange, setTab: setDetailTab },
+          {
+            setRange: (r) => {
+              nextRange = r;
+              setPreferredRange(r);
+            },
+            setTab: (t) => {
+              nextTab = t;
+            },
+            setPool: (p) => {
+              setRoute(
+                p === null
+                  ? { kind: "dashboard" }
+                  : { kind: "pool", pool: p, range: nextRange, tab: nextTab },
+              );
+            },
+          },
           afterLayout,
-        ),
+        );
+      },
     })
   );
   const [web, setWeb] = useState(browser.state);
+
   /** The window zoom (lib/zoom.ts): the backend keeps it for every window; CSS zoom shows it here,
    * the GitHub view's own page zoom there. View menu items and Cmd/Ctrl + = - 0 change it. */
   const zoomView = useRef<{ update(): void } | null>(null);
@@ -187,100 +253,173 @@ export function FleetApp() {
     })
   );
   useEffect(() => {
+    let live = true;
+    let sawEvent = false;
     const view = watchZoom(() => zoom.level);
     zoomView.current = view;
-    void fleet.zoom().then((pct) => zoom.set(pct), () => {});
     const stop = onDesktopEvent<{ zoom?: unknown } | null>(
       "fleet",
       ZOOM_EVENT,
-      (d) => zoom.set(d?.zoom),
+      (d) => {
+        sawEvent = true;
+        zoom.set(d?.zoom);
+      },
     );
+    void fleet.zoom().then((pct) => {
+      if (live && !sawEvent) zoom.set(pct);
+    }, () => {});
     return () => {
+      live = false;
       stop();
       view.stop();
       zoomView.current = null;
     };
   }, [zoom]);
+
   useEffect(() => {
     const stop = browser.subscribe(setWeb);
     const stopMenu = connectBrowserMenu(browser, { setAppMenu, onAppMenuItem }, isMac(), zoom);
     return () => {
+      cancelRestoreRef.current?.();
+      cancelRestoreRef.current = null;
       stop();
       stopMenu();
       browser.dispose();
     };
   }, [browser, zoom]);
+
   /** The screen showing now: a link's origin. */
-  const screenNow = useRef({ pool: detailPool, range, tab: detailTab });
-  screenNow.current = { pool: detailPool, range, tab: detailTab };
+  const routeRef = useRef(route);
+  routeRef.current = route;
+  const preferredRangeRef = useRef(preferredRange);
+  preferredRangeRef.current = preferredRange;
   /** A GitHub link from the main view: the panel, or the system browser without web views. */
   const openUrl = useCallback(
-    (url: string) =>
-      void browser.open(url, { ...screenNow.current, scroll: captureScroll(scrollRoots()) }),
+    (url: string) => {
+      const r = routeRef.current;
+      const origin: PanelOrigin = r.kind === "pool"
+        ? {
+          pool: r.pool,
+          range: r.range,
+          tab: r.tab,
+          scroll: captureScroll(scrollRoots()),
+        }
+        : {
+          pool: null,
+          range: preferredRangeRef.current,
+          tab: "usage",
+          scroll: captureScroll(scrollRoots()),
+        };
+      void browser.open(url, origin);
+    },
     [browser],
   );
 
+  // U-2: Coalescing incremental event log pull with unmount guard.
   const lastSeq = useRef(0);
-  const fetching = useRef(false);
+  const fetchingEvents = useRef(false);
+  const pendingEventsAgain = useRef(false);
 
   /** New events since the last one held (all of them after a restart of the backend's log). */
   const pullEvents = useCallback(async () => {
-    if (fetching.current) return;
-    fetching.current = true;
+    if (fetchingEvents.current) {
+      pendingEventsAgain.current = true;
+      return;
+    }
+    fetchingEvents.current = true;
     try {
-      const r = await fleet.events({ after: lastSeq.current });
-      const reset = r.lastSeq < lastSeq.current ||
-        (r.events.length > 0 && r.events[0].seq <= lastSeq.current);
-      lastSeq.current = r.lastSeq;
-      // By time: back-filled lines (from while Fleet was closed) land at their real times.
-      setEvents((prev) => mergeEvents(reset ? [] : prev, r.events).slice(-LOG_LIMIT));
+      do {
+        pendingEventsAgain.current = false;
+        const r = await fleet.events({ after: lastSeq.current });
+        if (!mounted.current) return;
+        const reset = r.lastSeq < lastSeq.current ||
+          (r.events.length > 0 && r.events[0].seq <= lastSeq.current);
+        lastSeq.current = r.lastSeq;
+        // By time: back-filled lines (from while Fleet was closed) land at their real times.
+        setEvents((prev) => mergeEvents(reset ? [] : prev, r.events).slice(-LOG_LIMIT));
+      } while (pendingEventsAgain.current && mounted.current);
     } catch {
       // The next snapshot tries again.
     } finally {
-      fetching.current = false;
+      fetchingEvents.current = false;
     }
   }, []);
 
+  // U-3: Monotonic request sequencing for snapshot reads & manual refreshes so slow older
+  // responses can never regress `snap`.
+  const snapSeq = useRef(0);
+  const appliedSnapSeq = useRef(0);
+
+  const applySnapshot = useCallback((reqId: number, s: Snapshot) => {
+    if (!mounted.current || reqId <= appliedSnapSeq.current) return;
+    appliedSnapSeq.current = reqId;
+    setBoot({ phase: "ready", snap: s, refreshError: null });
+    if (s.eventSeq !== lastSeq.current) void pullEvents();
+  }, [pullEvents]);
+
   const read = useCallback(async () => {
+    const reqId = ++snapSeq.current;
     try {
       const s = await fleet.snapshot({ visible: visibleNow() });
-      setSnap(s);
-      setError("");
-      if (s.eventSeq !== lastSeq.current) void pullEvents();
+      applySnapshot(reqId, s);
     } catch (err) {
-      setError(errorText(err));
+      if (!mounted.current || reqId <= appliedSnapSeq.current) return;
+      const msg = errorText(err);
+      setBoot((cur) =>
+        cur.phase === "ready" ? { ...cur, refreshError: msg } : { phase: "boot-error", error: msg }
+      );
     }
-  }, [pullEvents]);
+  }, [applySnapshot]);
 
   useEffect(() => {
     void fleet.capabilities().then((c) => {
+      if (!mounted.current) return;
       setPools(c);
       // Demo mode's first screen (the screenshots).
-      if (c.screen === "machines") setScreen("machines");
+      if (c.screen === "machines") setRoute({ kind: "machines" });
     }).catch(() => {});
   }, []);
 
   // The detail screen's data: on open, on a range change, and with every snapshot change.
-  const wanted = useRef<{ pool: string | null; range: HistoryRange }>({ pool: null, range });
-  wanted.current = { pool: detailPool, range };
+  const detailSeq = useRef(0);
   const loadDetail = useCallback(async (pool: string, r: HistoryRange) => {
+    const reqId = ++detailSeq.current;
+    setDetailState((cur) =>
+      cur.status === "ready" && cur.data.pool === pool && cur.data.range === r
+        ? cur
+        : { status: "loading" }
+    );
     try {
       const d = await fleet.poolDetail({ pool, range: r });
-      // A late answer for another pool or range (the user moved on) is dropped.
-      if (wanted.current.pool !== pool || wanted.current.range !== r) return;
-      setDetail(d);
-      setDetailError("");
+      // A late answer for another pool, range, or superseded request is dropped.
+      const curRoute = routeRef.current;
+      if (
+        !mounted.current || detailSeq.current !== reqId || curRoute.kind !== "pool" ||
+        curRoute.pool !== pool || curRoute.range !== r
+      ) {
+        return;
+      }
+      setDetailState({ status: "ready", data: d });
     } catch (err) {
-      setDetailError(errorText(err));
+      const curRoute = routeRef.current;
+      if (
+        !mounted.current || detailSeq.current !== reqId || curRoute.kind !== "pool" ||
+        curRoute.pool !== pool || curRoute.range !== r
+      ) {
+        return;
+      }
+      setDetailState({ status: "error", error: errorText(err) });
     }
   }, []);
+
   const refreshAfterControl = useCallback(async () => {
     await read();
-    if (wanted.current.pool !== null) {
-      setDetailError("");
-      await loadDetail(wanted.current.pool, wanted.current.range);
+    const curRoute = routeRef.current;
+    if (curRoute.kind === "pool") {
+      await loadDetail(curRoute.pool, curRoute.range);
     }
   }, [read, loadDetail]);
+
   const controls = useControlState({
     control: (c) => fleet.control(c),
     poolControl: (c) => fleet.poolControl(c),
@@ -289,32 +428,63 @@ export function FleetApp() {
     onAfterSuccess: refreshAfterControl,
     formatError: errorText,
   });
-  useEffect(() => {
-    if (detailPool === null) return;
-    setDetail((d) => (d && d.pool === detailPool && d.range === range ? d : null));
-    void loadDetail(detailPool, range);
-  }, [detailPool, range, snap?.at, loadDetail]);
 
+  const navigate = useCallback((next: AppRoute) => {
+    setRoute(next);
+    if (next.kind !== "dashboard") setDispatching(false);
+    if (next.kind !== "pool") {
+      detailSeq.current++;
+      setDetailState({ status: "idle" });
+    }
+    if (next.kind !== "settings" && next.kind !== "wizard") {
+      setConfigState({ status: "idle" });
+    }
+    if (next.kind !== "machines") {
+      setMachinesState({ status: "idle" });
+    }
+    controls.clearMessage();
+  }, [controls.clearMessage]);
+
+  const poolRoutePool = route.kind === "pool" ? route.pool : null;
+  const poolRouteRange = route.kind === "pool" ? route.range : null;
+
+  useEffect(() => {
+    if (poolRoutePool === null || poolRouteRange === null) return;
+    void loadDetail(poolRoutePool, poolRouteRange);
+  }, [poolRoutePool, poolRouteRange, snap?.at, loadDetail]);
+
+  const configSeq = useRef(0);
   const loadConfig = useCallback(async () => {
+    const reqId = ++configSeq.current;
+    setConfigState({ status: "loading" });
     try {
-      setConfig(await fleet.settings());
+      const data = await fleet.settings();
+      if (!mounted.current || configSeq.current !== reqId) return;
+      setConfigState({ status: "ready", data });
     } catch (err) {
-      setError(errorText(err));
+      if (!mounted.current || configSeq.current !== reqId) return;
+      setConfigState({ status: "error", error: errorText(err) });
     }
   }, []);
 
-  // The wizard (not set up yet) and the Settings view read the settings when they open.
+  // The wizard (not set up yet) and the Settings view read fresh settings when they open.
   const needsSetup = snap?.setupComplete === false;
+  const needsConfig = needsSetup || route.kind === "settings" || route.kind === "wizard";
   useEffect(() => {
-    if (needsSetup || screen !== "main") void loadConfig();
-  }, [needsSetup, screen, loadConfig]);
+    if (needsConfig) {
+      void loadConfig();
+    } else {
+      configSeq.current++;
+      setConfigState({ status: "idle" });
+    }
+  }, [needsConfig, loadConfig]);
 
-  // The tray's Settings…: show the view, then tell the backend it was shown.
+  // The tray's Settings…: switch route cleanly to `settings` (even from a pool detail screen).
   useEffect(() => {
     if (!snap?.settingsRequested) return;
-    if (!needsSetup) setScreen("settings");
+    if (!needsSetup) navigate({ kind: "settings" });
     void fleet.settingsShown().catch(() => {});
-  }, [snap?.settingsRequested, needsSetup]);
+  }, [snap?.settingsRequested, needsSetup, navigate]);
 
   // Cmd+W and Cmd+Q close the window (macOS): an accessory app has no menu bar to own them, and a
   // quit Fleet didn't ask for closes to the tray anyway (lib/quit-guard.ts). While the GitHub panel
@@ -348,8 +518,8 @@ export function FleetApp() {
   }, [browser, zoom]);
 
   // The native web view draws above all HTML: hidden while a screen the panel doesn't show over
-  // (loading, the wizard, the token screen, Settings) replaces the dashboard / pool screens.
-  const covered = panelCovered(snap, screen, detailPool);
+  // (loading, the wizard, the token screen, Settings, Machines) replaces dashboard / pool screens.
+  const covered = panelCovered(snap, route);
   useEffect(() => browser.setCovered(covered), [browser, covered]);
 
   useEffect(() => {
@@ -385,34 +555,50 @@ export function FleetApp() {
   }, [read]);
 
   // The Machines screen: its view on open and on every machines event while it shows.
+  const machinesSeq = useRef(0);
+  const loadMachines = useCallback(() => {
+    const reqId = ++machinesSeq.current;
+    setMachinesState((cur) => (cur.status === "ready" ? cur : { status: "loading" }));
+    void fleet.machines().then(
+      (v) => {
+        if (!mounted.current || machinesSeq.current !== reqId) return;
+        setMachinesState({ status: "ready", data: v });
+      },
+      (err) => {
+        if (!mounted.current || machinesSeq.current !== reqId) return;
+        setMachinesState((cur) =>
+          cur.status === "ready" ? cur : { status: "error", error: errorText(err) }
+        );
+      },
+    );
+  }, []);
+
   useEffect(() => {
-    if (screen !== "machines") return;
-    let live = true;
-    const read = () =>
-      void fleet.machines().then((v) => {
-        if (live) setMachinesView(v);
-      }).catch(() => {});
-    read();
-    const stop = onDesktopEvent("fleet", MACHINES_EVENT, read);
+    if (route.kind !== "machines") return;
+    loadMachines();
+    const stop = onDesktopEvent("fleet", MACHINES_EVENT, loadMachines);
     return () => {
-      live = false;
+      machinesSeq.current++;
       stop();
     };
-  }, [screen]);
+  }, [route.kind, loadMachines]);
 
-  if (error && !snap) {
+  if (boot.phase === "boot-error") {
     return (
       <div class="signin">
         <div class="signin-card">
           <h1 class="signin-title">Fleet</h1>
-          <p class="signin-lead">{error}</p>
+          <p class="signin-lead" role="alert">{boot.error}</p>
+          <button type="button" class="btn btn-primary" onClick={() => void read()}>Retry</button>
         </div>
       </div>
     );
   }
-  if (!snap || snap.auth === "pending") {
+  if (boot.phase === "booting" || boot.snap.auth === "pending") {
     return <div class="loading" aria-busy="true">Looking for a GitHub token…</div>;
   }
+
+  const activeSnap = boot.snap;
   const signIn = {
     submit: async (token: string) => {
       const r = await fleet.setToken({ token });
@@ -439,7 +625,11 @@ export function FleetApp() {
   const settingsApi: SettingsApi = {
     save: async (settings) => {
       const r = await fleet.saveSettings({ settings });
-      if (r.ok) setConfig((c) => (c ? { ...c, settings: r.settings } : c));
+      if (r.ok) {
+        setConfigState((c) =>
+          c.status === "ready" ? { status: "ready", data: { ...c.data, settings: r.settings } } : c
+        );
+      }
       await read();
       return r;
     },
@@ -448,22 +638,39 @@ export function FleetApp() {
     onOpen: openInBrowser,
     joinToken: (name) => fleet.joinToken({ name }),
   };
-  if (needsSetup || screen === "wizard") {
-    if (!config) return <div class="loading" aria-busy="true">Loading the settings…</div>;
+
+  if (needsSetup || route.kind === "wizard") {
+    if (configState.status === "error") {
+      return (
+        <div class="signin">
+          <div class="signin-card">
+            <h1 class="signin-title">Set up Fleet</h1>
+            <p class="signin-lead" role="alert">{configState.error}</p>
+            <button type="button" class="btn btn-primary" onClick={() => void loadConfig()}>
+              Retry
+            </button>
+          </div>
+        </div>
+      );
+    }
+    if (configState.status !== "ready") {
+      return <div class="loading" aria-busy="true">Loading the settings…</div>;
+    }
     return (
       <SetupWizard
-        settings={config.settings}
-        machine={config.machine}
-        auth={snap.auth}
+        settings={configState.data.settings}
+        machine={configState.data.machine}
+        auth={activeSnap.auth}
         api={settingsApi}
         signIn={signIn}
-        onDone={() => setScreen("main")}
+        onDone={() => navigate({ kind: "dashboard" })}
       />
     );
   }
-  if (snap.auth === "needs-token" || snap.auth === "invalid") {
-    return <TokenScreen auth={snap.auth} {...signIn} onOpen={openInBrowser} />;
+  if (activeSnap.auth === "needs-token" || activeSnap.auth === "invalid") {
+    return <TokenScreen auth={activeSnap.auth} {...signIn} onOpen={openInBrowser} />;
   }
+
   // The GitHub panel shows over the dashboard and the pool screens (their links open in it), which
   // stay mounted underneath with their state.
   const withPanel = (content: ReactNode) => (
@@ -472,84 +679,119 @@ export function FleetApp() {
       <div class="main-host" hidden={web.open}>{content}</div>
     </>
   );
-  if (detailPool !== null) {
+
+  if (route.kind === "pool") {
+    const activeDetail = detailState.status === "ready" && detailState.data.pool === route.pool
+      ? detailState.data
+      : null;
+    const detailError = detailState.status === "error" ? detailState.error : "";
     return withPanel(
       <PoolDetailView
-        key={detailPool}
-        pool={detailPool}
-        initialTab={detailTab}
-        onTab={setDetailTab}
+        key={route.pool}
+        pool={route.pool}
+        initialTab={route.tab}
+        onTab={(tab) =>
+          setRoute((cur) => (cur.kind === "pool" && cur.tab !== tab ? { ...cur, tab } : cur))}
         config={pools.config ? configApi : null}
-        detail={detail && detail.pool === detailPool ? detail : null}
-        range={range}
-        onRange={setRange}
-        onBack={() => {
-          setDetailPool(null);
-          setDetail(null);
+        detail={activeDetail}
+        range={route.range}
+        onRange={(r) => {
+          setPreferredRange(r);
+          setRoute((cur) => (cur.kind === "pool" ? { ...cur, range: r } : cur));
         }}
+        onBack={() => navigate({ kind: "dashboard" })}
         onOpen={openUrl}
-        now={now + (snap.clockOffsetMs ?? 0)}
+        now={now + (activeSnap.clockOffsetMs ?? 0)}
         error={detailError}
+        onRetry={() => void loadDetail(route.pool, route.range)}
         logs={LOGS}
         controls={pools.pools
           ? {
             onControl: controls.onControl,
             onPool: controls.onPool,
             ...(pools.drain ? { onHost: controls.onHost } : {}),
+            busy: controls.busy,
             pendingPools: controls.pendingPools,
             pendingHosts: controls.pendingHosts,
             pendingScheduler: controls.pendingScheduler,
             message: controls.message,
           }
-          : { onControl: controls.onControl, message: controls.message }}
+          : { onControl: controls.onControl, busy: controls.busy, message: controls.message }}
       />,
     );
   }
-  if (screen === "machines") {
+
+  if (route.kind === "machines") {
     return (
       <MachinesView
-        view={machinesView}
+        view={machinesState.status === "ready" ? machinesState.data : null}
+        error={machinesState.status === "error" ? machinesState.error : null}
+        onRetry={loadMachines}
         now={now}
         api={MACHINES_API}
         routing={pools.routing ? ROUTING_API : null}
         initialTab={pools.machines ? "machines" : "routing"}
-        onBack={() => setScreen("main")}
-        hosts={hostStates(snap.pools.map((p) => p.start))}
+        onBack={() => navigate({ kind: "dashboard" })}
+        hosts={hostStates(activeSnap.pools.map((p) => p.start))}
         onAlert={controls.onAlert}
+        busy={controls.busy}
         message={controls.message}
       />
     );
   }
-  if (screen === "settings") {
-    if (!config) return <div class="loading" aria-busy="true">Loading the settings…</div>;
+
+  if (route.kind === "settings") {
+    if (configState.status === "error") {
+      return (
+        <div class="signin">
+          <div class="signin-card">
+            <h1 class="signin-title">Settings</h1>
+            <p class="signin-lead" role="alert">{configState.error}</p>
+            <div class="settings-actions">
+              <button type="button" class="btn" onClick={() => navigate({ kind: "dashboard" })}>
+                Close
+              </button>
+              <button type="button" class="btn btn-primary" onClick={() => void loadConfig()}>
+                Retry
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    if (configState.status !== "ready") {
+      return <div class="loading" aria-busy="true">Loading the settings…</div>;
+    }
     return (
       <SettingsView
-        settings={config.settings}
-        machine={config.machine}
-        auth={snap.auth}
+        settings={configState.data.settings}
+        machine={configState.data.machine}
+        auth={activeSnap.auth}
         api={settingsApi}
         signIn={signIn}
-        onClose={() => setScreen("main")}
-        onRerun={() => setScreen("wizard")}
+        onClose={() => navigate({ kind: "dashboard" })}
+        onRerun={() => navigate({ kind: "wizard" })}
         runnerConfig={pools.config ? configApi : null}
       />
     );
   }
+
   const main = (
     <FleetView
-      snapshot={snap}
+      snapshot={activeSnap}
       now={now}
       onOpen={openUrl}
       refreshing={refreshing}
+      refreshError={boot.refreshError}
       events={events}
-      onSettings={() => setScreen("settings")}
-      onMachines={pools.machines || pools.routing ? () => setScreen("machines") : undefined}
-      onPoolDetail={(pool) => {
-        setDetailTab("usage");
-        setDetailPool(pool);
-      }}
+      onSettings={() => navigate({ kind: "settings" })}
+      onMachines={pools.machines || pools.routing
+        ? () => navigate({ kind: "machines" })
+        : undefined}
+      onPoolDetail={(pool) => navigate({ kind: "pool", pool, range: preferredRange, tab: "usage" })}
       controls={{
         onControl: controls.onControl,
+        busy: controls.busy,
         ...(pools.pools
           ? {
             onPool: controls.onPool,
@@ -561,7 +803,9 @@ export function FleetApp() {
           : {}),
         onDispatch: () => {
           setDispatching(true);
-          void fleet.repos().then(setRepos).catch(() => {});
+          void fleet.repos().then((r) => {
+            if (mounted.current) setRepos(r);
+          }).catch(() => {});
         },
         message: controls.message,
       }}
@@ -573,20 +817,28 @@ export function FleetApp() {
               workflows: (r) => fleet.workflows({ repo: r }),
               submit: controls.onControl,
               close: () => setDispatching(false),
+              busy: controls.busy,
             }}
           />
         )
         : null}
       onRefresh={async () => {
+        const reqId = ++snapSeq.current;
         setRefreshing(true);
         try {
-          setSnap(await fleet.refresh());
-          setError("");
+          const s = await fleet.refresh();
+          applySnapshot(reqId, s);
           controls.clearError();
         } catch (err) {
-          setError(errorText(err));
+          if (mounted.current && reqId > appliedSnapSeq.current) {
+            const msg = errorText(err);
+            setBoot((cur) => cur.phase === "ready"
+              ? { ...cur, refreshError: msg }
+              : { phase: "boot-error", error: msg }
+            );
+          }
         } finally {
-          setRefreshing(false);
+          if (mounted.current) setRefreshing(false);
         }
       }}
     />
