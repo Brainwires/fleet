@@ -7,7 +7,7 @@
 // join token for an hour, its three join lines with copy buttons). Presentational: the data and
 // the calls come in as props, so the tests render it with fakes.
 
-import { useState } from "denext";
+import { useEffect, useRef, useState } from "denext";
 import {
   type AlertRequest,
   alertValueText,
@@ -35,9 +35,9 @@ const SEVERITY_CHIP: Readonly<Record<MonitorAlert["severity"], string>> = {
 };
 
 function AlertRow(
-  props: { a: MonitorAlert; now: number; onAlert?: (c: AlertRequest) => void },
+  props: { a: MonitorAlert; now: number; busy?: boolean; onAlert?: (c: AlertRequest) => void },
 ) {
-  const { a, now, onAlert } = props;
+  const { a, now, onAlert, busy } = props;
   const failed = failedDeliveries(a);
   const firing = a.state === "firing";
   return (
@@ -87,6 +87,7 @@ function AlertRow(
                 <button
                   type="button"
                   class="btn btn-small"
+                  disabled={busy === true}
                   onClick={() => onAlert({ kind: "ack", id: a.id, rule: a.rule, host: a.host })}
                 >
                   Ack
@@ -98,6 +99,7 @@ function AlertRow(
                 <button
                   type="button"
                   class="btn btn-small"
+                  disabled={busy === true}
                   onClick={() => onAlert({ kind: "silence", rule: a.rule, host: a.host })}
                 >
                   Silence 1 h
@@ -116,6 +118,8 @@ export function AlertsPanel(
   props: {
     readonly alerts: readonly MonitorAlert[];
     readonly now: number;
+    /** Whether a control command is currently in flight. */
+    readonly busy?: boolean;
     /** Ack / Silence 1 h; absent: no buttons. */
     readonly onAlert?: (c: AlertRequest) => void;
   },
@@ -138,6 +142,7 @@ export function AlertsPanel(
                 key={a.id}
                 a={a}
                 now={props.now}
+                busy={props.busy}
                 onAlert={props.onAlert}
               />
             ))}
@@ -165,16 +170,45 @@ export type JoinTokenFn = (
   name: string | null,
 ) => Promise<{ ok: true; token: JoinToken } | { ok: false; message: string }>;
 
-/** Copy a line to the clipboard; the button says so for a moment. */
+/** Explicit request state for minting a join token (never shows a stale token beside an error). */
+export type AddServerRequest =
+  | { readonly phase: "idle" }
+  | { readonly phase: "minting" }
+  | { readonly phase: "minted"; readonly token: JoinToken }
+  | { readonly phase: "error"; readonly message: string };
+
+/** Copy a line to the clipboard; the button says so for a moment (timer cleared on re-click/unmount). */
 function CopyButton(props: { text: string; label: string }) {
   const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const alive = useRef(true);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      if (timer.current !== null) {
+        clearTimeout(timer.current);
+        timer.current = null;
+      }
+    };
+  }, []);
+
   const copy = async () => {
+    if (timer.current !== null) {
+      clearTimeout(timer.current);
+      timer.current = null;
+    }
     try {
       await navigator.clipboard.writeText(props.text);
+      if (!alive.current) return;
       setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      timer.current = setTimeout(() => {
+        timer.current = null;
+        if (alive.current) setCopied(false);
+      }, 1500);
     } catch {
-      setCopied(false);
+      if (alive.current) setCopied(false);
     }
   };
   return (
@@ -220,28 +254,33 @@ export function JoinCommands(props: { readonly token: JoinToken; readonly now: n
 /** Settings → Integrations → Machines: "Add a server". */
 export function AddServer(props: { readonly join: JoinTokenFn; readonly now?: () => number }) {
   const [name, setName] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [token, setToken] = useState<JoinToken | null>(null);
-  const [error, setError] = useState("");
+  const [req, setReq] = useState<AddServerRequest>({ phase: "idle" });
+  const alive = useRef(true);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
   const trimmed = name.trim();
   const nameError = trimmed && !JOIN_NAME.test(trimmed)
     ? "Letters, digits and . _ + -, at most 100, starting with a letter or digit."
     : null;
+  const busy = req.phase === "minting";
+
   const add = async () => {
     if (busy || nameError) return;
-    setBusy(true);
-    setError("");
+    setReq({ phase: "minting" });
     try {
       const r = await props.join(trimmed || null);
-      if (r.ok) setToken(r.token);
-      else {
-        setToken(null);
-        setError(r.message);
-      }
+      if (!alive.current) return;
+      if (r.ok) setReq({ phase: "minted", token: r.token });
+      else setReq({ phase: "error", message: r.message });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
+      if (!alive.current) return;
+      setReq({ phase: "error", message: err instanceof Error ? err.message : String(err) });
     }
   };
   return (
@@ -253,6 +292,7 @@ export function AddServer(props: { readonly join: JoinTokenFn; readonly now?: ()
           type="text"
           class="mono"
           value={name}
+          disabled={busy}
           placeholder="its hostname"
           spellcheck={false}
           autocomplete="off"
@@ -275,8 +315,12 @@ export function AddServer(props: { readonly join: JoinTokenFn; readonly now?: ()
       >
         {busy ? "Asking the hub…" : "Add a server"}
       </button>
-      {error ? <p class="set-hint set-field-error" role="alert">{error}</p> : null}
-      {token ? <JoinCommands token={token} now={(props.now ?? Date.now)()} /> : null}
+      {req.phase === "error"
+        ? <p class="set-hint set-field-error" role="alert">{req.message}</p>
+        : null}
+      {req.phase === "minted"
+        ? <JoinCommands token={req.token} now={(props.now ?? Date.now)()} />
+        : null}
     </div>
   );
 }

@@ -205,9 +205,14 @@ function PolicySelect(
 // ---- sections ----
 
 function AccountSection(
-  props: SettingsScreenProps & { focus?: boolean; info: TokenInfo | null; loadInfo: () => void },
+  props: SettingsScreenProps & {
+    focus?: boolean;
+    tokenState: TokenInfoState;
+    loadInfo: () => void;
+  },
 ) {
-  const { auth, info } = props;
+  const { auth, tokenState } = props;
+  const info = tokenState.status === "ready" ? tokenState.info : null;
   const signedIn = auth === "gh" || auth === "stored";
   return (
     <Section
@@ -256,9 +261,23 @@ function AccountSection(
                 </dl>
               )
               : (
-                <button type="button" class="btn" onClick={props.loadInfo}>
-                  Check the token
-                </button>
+                <>
+                  {tokenState.status === "error"
+                    ? (
+                      <p class="set-hint set-field-error" role="alert">
+                        Could not check the token: {tokenState.message}
+                      </p>
+                    )
+                    : null}
+                  <button
+                    type="button"
+                    class="btn"
+                    disabled={tokenState.status === "loading"}
+                    onClick={props.loadInfo}
+                  >
+                    {tokenState.status === "loading" ? "Checking the token…" : "Check the token"}
+                  </button>
+                </>
               )}
             <p class="set-hint">
               Reading needs Actions (read); the organizations' self-hosted runners need
@@ -274,6 +293,13 @@ function AccountSection(
   );
 }
 
+/** Explicit repo-loading state for {@linkcode OwnersSection}, keyed by the selected owners. */
+type OwnerReposState =
+  | { readonly status: "idle"; readonly ownersKey: string }
+  | { readonly status: "loading"; readonly ownersKey: string; readonly reqId: number }
+  | { readonly status: "ready"; readonly ownersKey: string; readonly repos: RepoChoice[] }
+  | { readonly status: "error"; readonly ownersKey: string; readonly message: string };
+
 function OwnersSection(
   props: {
     draft: Draft;
@@ -286,9 +312,25 @@ function OwnersSection(
   const { draft, set, info } = props;
   const [owner, setOwner] = useState("");
   const [kind, setKind] = useState<"org" | "user">("org");
-  const [repos, setRepos] = useState<RepoChoice[] | null>(null);
-  const [loading, setLoading] = useState(false);
+  const ownersKey = draft.owners
+    .map((o) => `${o.kind}:${o.login.toLowerCase()}`)
+    .sort()
+    .join(",");
+  const [repoState, setRepoState] = useState<OwnerReposState>({ status: "idle", ownersKey });
   const [pick, setPick] = useState(draft.repos.allow.length > 0);
+  const reqSeq = useRef(0);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  const isCurrent = repoState.ownersKey === ownersKey;
+  const repos = isCurrent && repoState.status === "ready" ? repoState.repos : null;
+  const loading = isCurrent && repoState.status === "loading";
+  const loadError = isCurrent && repoState.status === "error" ? repoState.message : null;
   const selected = pick;
   const has = (login: string) =>
     draft.owners.some((o) => o.login.toLowerCase() === login.toLowerCase());
@@ -307,14 +349,27 @@ function OwnersSection(
         : d.owners.filter((x) => x.login.toLowerCase() !== o.login.toLowerCase()),
     }));
   const load = async () => {
-    setLoading(true);
+    const reqId = ++reqSeq.current;
+    const key = ownersKey;
+    const targets = draft.owners;
+    setRepoState({ status: "loading", ownersKey: key, reqId });
     try {
       const lists = await Promise.all(
-        draft.owners.map((o) => props.api.ownerRepos(o.login, o.kind)),
+        targets.map((o) => props.api.ownerRepos(o.login, o.kind)),
       );
-      setRepos(lists.flat().filter((r) => !r.archived));
-    } finally {
-      setLoading(false);
+      if (!alive.current || reqSeq.current !== reqId) return;
+      setRepoState({
+        status: "ready",
+        ownersKey: key,
+        repos: lists.flat().filter((r) => !r.archived),
+      });
+    } catch (err) {
+      if (!alive.current || reqSeq.current !== reqId) return;
+      setRepoState({
+        status: "error",
+        ownersKey: key,
+        message: err instanceof Error ? err.message : String(err),
+      });
     }
   };
   return (
@@ -402,6 +457,13 @@ function OwnersSection(
           ? (
             <div class="set-repos" role="group" aria-label="Repositories to watch">
               {loading ? <p class="set-hint" aria-busy="true">Loading repositories…</p> : null}
+              {loadError
+                ? (
+                  <p class="set-hint set-field-error" role="alert">
+                    Could not load repositories: {loadError}
+                  </p>
+                )
+                : null}
               {(repos ?? draft.repos.allow.map((fullName) => ({ fullName } as RepoChoice))).map((
                 r,
               ) => (
@@ -430,7 +492,7 @@ function OwnersSection(
                     type="button"
                     class="btn"
                     disabled={draft.owners.length === 0}
-                    onClick={load}
+                    onClick={() => void load()}
                   >
                     Load repositories
                   </button>
@@ -954,19 +1016,64 @@ export const WIZARD_STEPS = [
   { id: "integrations", title: "Integrations" },
 ] as const;
 
-function useDraft(initial: FleetSettings): [Draft, SetDraft] {
-  const [draft, setDraft] = useState<Draft>(initial);
-  return [draft, (fn) => setDraft((d) => fn(d))];
-}
+export type WizardStepId = typeof WIZARD_STEPS[number]["id"];
+
+type TokenInfoState =
+  | { readonly status: "idle" }
+  | { readonly status: "loading"; readonly reqId: number }
+  | { readonly status: "ready"; readonly info: TokenInfo }
+  | { readonly status: "error"; readonly message: string };
+
+type WizardSubmitState =
+  | { readonly phase: "idle" }
+  | { readonly phase: "saving" }
+  | { readonly phase: "error"; readonly errors: readonly string[] };
+
+type SettingsSaveState =
+  | { readonly phase: "idle" }
+  | { readonly phase: "saving" }
+  | { readonly phase: "saved" }
+  | { readonly phase: "error"; readonly errors: readonly string[] };
 
 function useTokenInfo(api: SettingsApi, auth: AuthState) {
-  const [info, setInfo] = useState<TokenInfo | null>(null);
-  const load = () => void api.tokenInfo().then(setInfo).catch(() => {});
+  const [state, setState] = useState<TokenInfoState>({ status: "idle" });
+  const reqSeq = useRef(0);
+  const alive = useRef(true);
+  const apiRef = useRef(api);
+  apiRef.current = api;
+
   useEffect(() => {
-    if (auth === "gh" || auth === "stored") load();
-    else setInfo(null);
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  const load = () => {
+    const reqId = ++reqSeq.current;
+    setState({ status: "loading", reqId });
+    void apiRef.current.tokenInfo().then(
+      (info) => {
+        if (!alive.current || reqSeq.current !== reqId) return;
+        setState({ status: "ready", info });
+      },
+      (err) => {
+        if (!alive.current || reqSeq.current !== reqId) return;
+        setState({ status: "error", message: err instanceof Error ? err.message : String(err) });
+      },
+    );
+  };
+
+  useEffect(() => {
+    if (auth === "gh" || auth === "stored") {
+      load();
+    } else {
+      reqSeq.current++;
+      setState({ status: "idle" });
+    }
   }, [auth]);
-  return [info, load] as const;
+
+  return [state, load] as const;
 }
 
 function Errors({ errors }: { errors: readonly string[] }) {
@@ -981,31 +1088,73 @@ function Errors({ errors }: { errors: readonly string[] }) {
 
 /** The first-run wizard (also "Run setup again" from the Settings view). */
 export function SetupWizard(props: SettingsScreenProps & { readonly onDone?: () => void }) {
-  const [draft, set] = useDraft(props.settings);
-  const [step, setStep] = useState(0);
-  const [errors, setErrors] = useState<readonly string[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [info, loadInfo] = useTokenInfo(props.api, props.auth);
+  const [draft, setDraft] = useState<Draft>(props.settings);
+  const [baseline, setBaseline] = useState<Draft>(props.settings);
+  const [step, setStep] = useState<WizardStepId>(WIZARD_STEPS[0].id);
+  const [submit, setSubmit] = useState<WizardSubmitState>({ phase: "idle" });
+  const [tokenState, loadInfo] = useTokenInfo(props.api, props.auth);
+  const alive = useRef(true);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  // Sync draft when incoming settings change while the user has not edited them yet.
+  const incomingJson = JSON.stringify(props.settings);
+  useEffect(() => {
+    const baseJson = JSON.stringify(baseline);
+    if (incomingJson === baseJson) return;
+    setBaseline(props.settings);
+    setDraft((cur) => (JSON.stringify(cur) === baseJson ? props.settings : cur));
+  }, [incomingJson]);
+
+  const set: SetDraft = (fn) => {
+    setDraft((d) => fn(d));
+    setSubmit((s) => (s.phase === "error" ? { phase: "idle" } : s));
+  };
+
+  const stepIndex = WIZARD_STEPS.findIndex((s) => s.id === step);
   const signedIn = props.auth === "gh" || props.auth === "stored" || props.auth === "public";
-  const last = step === WIZARD_STEPS.length - 1;
-  const canNext = step === 0
+  const last = stepIndex === WIZARD_STEPS.length - 1;
+  const busy = submit.phase === "saving";
+  const canNext = step === "account"
     ? signedIn
-    : step === 1
+    : step === "owners"
     ? draft.owners.length > 0 || draft.repos.pinned.length > 0
     : true;
+  const info = tokenState.status === "ready" ? tokenState.info : null;
+
   const finish = async () => {
-    setBusy(true);
+    setSubmit({ phase: "saving" });
     try {
       const r = await props.api.save({ ...draft, setupComplete: true });
+      if (!alive.current) return;
       if (r.ok) {
-        setErrors([]);
+        setDraft(r.settings);
+        setBaseline(r.settings);
+        setSubmit({ phase: "idle" });
         props.onDone?.();
-      } else setErrors(r.errors);
-    } finally {
-      setBusy(false);
+      } else {
+        setSubmit({ phase: "error", errors: r.errors });
+      }
+    } catch (err) {
+      if (!alive.current) return;
+      setSubmit({
+        phase: "error",
+        errors: [err instanceof Error ? err.message : String(err)],
+      });
     }
   };
-  const id = WIZARD_STEPS[step].id;
+
+  const goStep = (nextIndex: number) => {
+    const bounded = Math.max(0, Math.min(WIZARD_STEPS.length - 1, nextIndex));
+    setStep(WIZARD_STEPS[bounded].id);
+    setSubmit((s) => (s.phase === "error" ? { phase: "idle" } : s));
+  };
+
   return (
     <div class="setup">
       <div class="setup-card">
@@ -1015,8 +1164,8 @@ export function SetupWizard(props: SettingsScreenProps & { readonly onDone?: () 
             {WIZARD_STEPS.map((s, i) => (
               <li
                 key={s.id}
-                class={i === step ? "on" : i < step ? "done" : undefined}
-                aria-current={i === step ? "step" : undefined}
+                class={i === stepIndex ? "on" : i < stepIndex ? "done" : undefined}
+                aria-current={i === stepIndex ? "step" : undefined}
               >
                 <span class="num">{i + 1}</span> {s.title}
               </li>
@@ -1029,16 +1178,16 @@ export function SetupWizard(props: SettingsScreenProps & { readonly onDone?: () 
             e.preventDefault();
             if (!canNext || busy) return;
             if (last) void finish();
-            else setStep(step + 1);
+            else goStep(stepIndex + 1);
           }}
         >
-          {id === "account"
-            ? <AccountSection {...props} focus info={info} loadInfo={loadInfo} />
-            : id === "owners"
+          {step === "account"
+            ? <AccountSection {...props} focus tokenState={tokenState} loadInfo={loadInfo} />
+            : step === "owners"
             ? <OwnersSection draft={draft} set={set} focus info={info} api={props.api} />
-            : id === "branches"
+            : step === "branches"
             ? <BranchesSection draft={draft} set={set} focus />
-            : id === "start"
+            : step === "start"
             ? <StartSection draft={draft} set={set} focus />
             : (
               <IntegrationsSection
@@ -1049,17 +1198,17 @@ export function SetupWizard(props: SettingsScreenProps & { readonly onDone?: () 
                 api={props.api}
               />
             )}
-          <Errors errors={errors} />
+          <Errors errors={submit.phase === "error" ? submit.errors : []} />
           <div class="setup-nav">
             <button
               type="button"
               class="btn"
-              disabled={step === 0 || busy}
-              onClick={() => setStep(step - 1)}
+              disabled={stepIndex === 0 || busy}
+              onClick={() => goStep(stepIndex - 1)}
             >
               Back
             </button>
-            <span class="muted small">Step {step + 1} of {WIZARD_STEPS.length}</span>
+            <span class="muted small">Step {stepIndex + 1} of {WIZARD_STEPS.length}</span>
             <button type="submit" class="btn btn-primary" disabled={!canNext || busy}>
               {last ? (busy ? "Saving…" : "Finish") : "Next"}
             </button>
@@ -1079,18 +1228,38 @@ export function SettingsView(
     readonly runnerConfig?: ConfigApi | null;
   },
 ) {
-  const [draft, set] = useDraft(props.settings);
-  const [errors, setErrors] = useState<readonly string[]>([]);
-  const [saved, setSaved] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [info, loadInfo] = useTokenInfo(props.api, props.auth);
-  const dirty = JSON.stringify(draft) !== JSON.stringify(props.settings);
+  const [draft, setDraft] = useState<Draft>(props.settings);
+  const [baseline, setBaseline] = useState<Draft>(props.settings);
+  const [saveState, setSaveState] = useState<SettingsSaveState>({ phase: "idle" });
+  const [tokenState, loadInfo] = useTokenInfo(props.api, props.auth);
+  const alive = useRef(true);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  const incomingJson = JSON.stringify(props.settings);
+  useEffect(() => {
+    const baseJson = JSON.stringify(baseline);
+    if (incomingJson === baseJson) return;
+    setBaseline(props.settings);
+    setDraft((cur) => (JSON.stringify(cur) === baseJson ? props.settings : cur));
+  }, [incomingJson]);
+
+  const dirty = JSON.stringify(draft) !== JSON.stringify(baseline);
+  const busy = saveState.phase === "saving";
+  const info = tokenState.status === "ready" ? tokenState.info : null;
   const head = useRef<HTMLHeadingElement | null>(null);
   useEffect(() => focus(head.current), []);
+
   const change: SetDraft = (fn) => {
-    setSaved(false);
-    set(fn);
+    setSaveState({ phase: "idle" });
+    setDraft((d) => fn(d));
   };
+
   return (
     <div class="settings">
       <header class="settings-head">
@@ -1106,22 +1275,32 @@ export function SettingsView(
           ].map(([id, label]) => <a key={id} href={`#${id}-h`}>{label}</a>)}
         </nav>
         <div class="settings-actions">
-          <button type="button" class="btn" onClick={props.onRerun}>Run setup again</button>
-          <button type="button" class="btn" onClick={props.onClose}>Close</button>
+          <button type="button" class="btn" disabled={busy} onClick={props.onRerun}>
+            Run setup again
+          </button>
+          <button type="button" class="btn" disabled={busy} onClick={props.onClose}>Close</button>
           <button
             type="button"
             class="btn btn-primary"
             disabled={!dirty || busy}
             onClick={async () => {
-              setBusy(true);
+              setSaveState({ phase: "saving" });
               try {
                 const r = await props.api.save(draft);
+                if (!alive.current) return;
                 if (r.ok) {
-                  setErrors([]);
-                  setSaved(true);
-                } else setErrors(r.errors);
-              } finally {
-                setBusy(false);
+                  setDraft(r.settings);
+                  setBaseline(r.settings);
+                  setSaveState({ phase: "saved" });
+                } else {
+                  setSaveState({ phase: "error", errors: r.errors });
+                }
+              } catch (err) {
+                if (!alive.current) return;
+                setSaveState({
+                  phase: "error",
+                  errors: [err instanceof Error ? err.message : String(err)],
+                });
               }
             }}
           >
@@ -1130,9 +1309,11 @@ export function SettingsView(
         </div>
       </header>
       <div class="settings-body">
-        <Errors errors={errors} />
-        {saved && !dirty ? <p class="set-saved" role="status">Saved.</p> : null}
-        <AccountSection {...props} info={info} loadInfo={loadInfo} />
+        <Errors errors={saveState.phase === "error" ? saveState.errors : []} />
+        {saveState.phase === "saved" && !dirty
+          ? <p class="set-saved" role="status">Saved.</p>
+          : null}
+        <AccountSection {...props} tokenState={tokenState} loadInfo={loadInfo} />
         <OwnersSection draft={draft} set={change} info={info} api={props.api} />
         <BranchesSection draft={draft} set={change} />
         <StartSection draft={draft} set={change} />

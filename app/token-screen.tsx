@@ -5,7 +5,7 @@
 // the first-run wizard's sign-in step; `TokenScreen` is the full-window card shown when a set-up
 // Fleet loses its token.
 
-import { useState } from "denext";
+import { useEffect, useRef, useState } from "denext";
 import type { AuthState } from "../lib/model.ts";
 import type { TokenCheck } from "../lib/service.ts";
 
@@ -20,22 +20,47 @@ export interface TokenScreenProps {
 
 export const NEW_TOKEN_URL = "https://github.com/settings/personal-access-tokens/new";
 
+/** Which sign-in action is currently running. */
+export type SignInMethod = "token" | "gh" | "public";
+
+/** Explicit sign-in form state machine. */
+export type SignInState =
+  | { readonly phase: "idle"; readonly message: string }
+  | { readonly phase: "checking"; readonly method: SignInMethod };
+
 /** The ways in: the GitHub CLI, a pasted token, or public data only. */
 export function TokenForm(props: TokenScreenProps & { readonly idPrefix?: string }) {
   const [value, setValue] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
+  const [state, setState] = useState<SignInState>({ phase: "idle", message: "" });
+  const checkingRef = useRef(false);
+  const alive = useRef(true);
   const id = `${props.idPrefix ?? "signin"}-token`;
 
-  const run = async (fn: () => Promise<string>) => {
-    setBusy(true);
-    setMessage("");
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  const busy = state.phase === "checking";
+
+  const run = async (method: SignInMethod, fn: () => Promise<string>) => {
+    if (checkingRef.current) return;
+    checkingRef.current = true;
+    setState({ phase: "checking", method });
     try {
-      setMessage(await fn());
+      const msg = await fn();
+      if (!alive.current) return;
+      setState({ phase: "idle", message: msg });
     } catch (err) {
-      setMessage(err instanceof Error ? err.message : "Something went wrong.");
+      if (!alive.current) return;
+      setState({
+        phase: "idle",
+        message: err instanceof Error ? err.message : "Something went wrong.",
+      });
     } finally {
-      setBusy(false);
+      checkingRef.current = false;
     }
   };
 
@@ -49,9 +74,14 @@ export function TokenForm(props: TokenScreenProps & { readonly idPrefix?: string
             class="linkish"
             disabled={busy}
             onClick={() =>
-              run(async () => (await props.retryGh()) ? "" : "Still no token from the GitHub CLI.")}
+              void run(
+                "gh",
+                async () => (await props.retryGh()) ? "" : "Still no token from the GitHub CLI.",
+              )}
           >
-            try the GitHub CLI again
+            {state.phase === "checking" && state.method === "gh"
+              ? "checking the GitHub CLI…"
+              : "try the GitHub CLI again"}
           </button>
           ,
         </li>
@@ -76,9 +106,10 @@ export function TokenForm(props: TokenScreenProps & { readonly idPrefix?: string
         class="signin-form"
         onSubmit={(e) => {
           e.preventDefault();
+          if (checkingRef.current || busy || value.trim() === "") return;
           const token = value;
           setValue("");
-          void run(async () => {
+          void run("token", async () => {
             const r = await props.submit(token);
             return r.ok ? "" : r.message;
           });
@@ -92,28 +123,33 @@ export function TokenForm(props: TokenScreenProps & { readonly idPrefix?: string
             name="token"
             autocomplete="off"
             spellcheck={false}
+            disabled={busy}
             value={value}
             onInput={(e) => setValue((e.target as HTMLInputElement).value)}
             placeholder="github_pat_…"
           />
         </label>
         <button type="submit" class="btn btn-primary" disabled={busy || value.trim() === ""}>
-          {busy ? "Checking…" : "Save token"}
+          {state.phase === "checking" && state.method === "token" ? "Checking…" : "Save token"}
         </button>
       </form>
-      {message ? <p class="signin-error" role="alert">{message}</p> : null}
+      {state.phase === "idle" && state.message
+        ? <p class="signin-error" role="alert">{state.message}</p>
+        : null}
       <p class="signin-foot">
         <button
           type="button"
           class="linkish"
           disabled={busy}
           onClick={() =>
-            run(async () => {
+            void run("public", async () => {
               await props.usePublic();
               return "";
             })}
         >
-          Continue without a token
+          {state.phase === "checking" && state.method === "public"
+            ? "Continuing without a token…"
+            : "Continue without a token"}
         </button>{" "}
         <span class="muted">(public repos only; no runners or pool health)</span>
       </p>

@@ -2,6 +2,12 @@
 // closed-to-tray) window neither wakes every second nor re-renders. The timers and the visibility
 // test are injected, so the tests drive it without a DOM.
 
+/** Explicit lifecycle of a {@linkcode VisibleClock}. */
+export type ClockState =
+  | { readonly phase: "stopped" }
+  | { readonly phase: "running"; readonly id: number }
+  | { readonly phase: "disposed" };
+
 /** What the clock needs. */
 export interface ClockDeps {
   readonly visible: () => boolean;
@@ -14,9 +20,12 @@ export interface ClockDeps {
 export interface VisibleClock {
   /** Start or stop ticking for the current visibility (a start ticks once at once). */
   update(): void;
+  /** Permanently dispose the clock (subsequent `update()` calls are no-ops). */
   stop(): void;
   /** Whether it is ticking (tests). */
   readonly running: boolean;
+  /** Current lifecycle phase (`stopped` | `running` | `disposed`). */
+  readonly phase: ClockState["phase"];
 }
 
 /** A clock that calls `onTick(now)` every second while `deps.visible()`. */
@@ -24,22 +33,34 @@ export function visibleClock(onTick: (now: number) => void, deps: ClockDeps): Vi
   const now = deps.now ?? Date.now;
   const setI = deps.setInterval ?? ((fn, ms) => setInterval(fn, ms) as unknown as number);
   const clearI = deps.clearInterval ?? ((id) => clearInterval(id));
-  let id: number | null = null;
-  const set = (on: boolean) => {
-    if (on && id === null) {
+  let state: ClockState = { phase: "stopped" };
+
+  const sync = (on: boolean) => {
+    if (state.phase === "disposed") return;
+    if (on && state.phase === "stopped") {
       onTick(now());
-      id = setI(() => onTick(now()), 1000);
-    } else if (!on && id !== null) {
-      clearI(id);
-      id = null;
+      const id = setI(() => {
+        if (state.phase === "running") onTick(now());
+      }, 1000);
+      state = { phase: "running", id };
+    } else if (!on && state.phase === "running") {
+      clearI(state.id);
+      state = { phase: "stopped" };
     }
   };
-  set(deps.visible());
+
+  sync(deps.visible());
   return {
-    update: () => set(deps.visible()),
-    stop: () => set(false),
+    update: () => sync(deps.visible()),
+    stop: () => {
+      if (state.phase === "running") clearI(state.id);
+      state = { phase: "disposed" };
+    },
     get running() {
-      return id !== null;
+      return state.phase === "running";
+    },
+    get phase() {
+      return state.phase;
     },
   };
 }

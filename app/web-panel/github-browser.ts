@@ -6,7 +6,8 @@
 // Visibility: while the panel shows, `attachWebView` glues the view to the panel's placeholder (and
 // owns its visibility). Leaving the panel (Home, Esc) or covering it (the Settings view, the wizard,
 // the token screen) stops following and hides the view, which stays open for a quick reopen, on the
-// page it was on. `dispose` closes it.
+// page it was on. `dispose` closes it. Native visibility operations are serialized so an unawaited
+// `setVisible(false)` never races a subsequent `attachWebView()`.
 //
 // Never blank: the view shows only once the page a link asked for has loaded (reveal-gate.ts). A new
 // view requests its page at creation, hidden; a reused one is hidden, then navigated. Until the
@@ -120,6 +121,43 @@ export type BrowserControls = Pick<GitHubBrowser, "command" | "setAnchor" | "sub
 /** Where a link went. */
 export type OpenOutcome = "panel" | "browser" | "refused";
 
+/** Lifecycle of the native WebView handle. */
+export type ViewProvision =
+  | { readonly status: "unprobed" }
+  | { readonly status: "unsupported" }
+  | {
+    readonly status: "creating";
+    readonly api: WebViewApi;
+    readonly promise: Promise<WebViewHandle | null>;
+    readonly initialUrl: string;
+  }
+  | { readonly status: "ready"; readonly api: WebViewApi; readonly view: WebViewHandle }
+  | { readonly status: "disposed" };
+
+/** Navigation phase of an open panel session. */
+export type PanelNav =
+  | { readonly kind: "waiting-reveal" }
+  | { readonly kind: "quiet-reload"; readonly timer: ReturnType<typeof setTimeout> | undefined }
+  | { readonly kind: "loading" }
+  | { readonly kind: "bouncing-off-github" }
+  | { readonly kind: "ready" }
+  | { readonly kind: "failed"; readonly error: string };
+
+/** Explicit session state of the panel. */
+export type PanelSession<O> =
+  | {
+    readonly open: false;
+    readonly link: string;
+    readonly hiddenAt: number;
+    readonly statusAtHide: LinkStatus;
+  }
+  | {
+    readonly open: true;
+    readonly link: string;
+    readonly origin: { readonly value: O } | null;
+    readonly nav: PanelNav;
+  };
+
 export interface GitHubBrowserDeps<O = unknown> {
   /** The system browser (denext/mobile `openExternal`). */
   openExternal(url: string): Promise<unknown>;
@@ -155,40 +193,44 @@ export class GitHubBrowser<O = unknown> {
   #deps: GitHubBrowserDeps<O>;
   #state: BrowserState = CLOSED_STATE;
   #listeners = new Set<(s: BrowserState) => void>();
-  #api: Promise<WebViewApi | null> | null = null;
-  #view: WebViewHandle | null = null;
-  #creating: Promise<WebViewHandle | null> | null = null;
+  #apiProbe: Promise<WebViewApi | null> | null = null;
+  #provision: ViewProvision = { status: "unprobed" };
+  #session: PanelSession<O> = { open: false, link: "", hiddenAt: 0, statusAtHide: null };
+  #openSeq = 0;
+  #pendingOpen: { readonly url: string; readonly origin: [O] | []; readonly seq: number } | null =
+    null;
+
   #anchor: WebViewAnchor | null = null;
   #detach: (() => void) | null = null;
   #covered = false;
+  #pendingHides = 0;
+  #visDirty = false;
+
   #last: { cmd: BrowserCommand; source: "page" | "menu"; at: number } | null = null;
   /** The last github.com page the view committed (where a committed off-GitHub load returns). */
   #lastGitHub = "";
   /** The off-GitHub URL last handed to the system browser (its load and URL events are one hand-off). */
   #handedOff = "";
-  /** The view committed an off-GitHub page and is on its way back (its title is not shown). */
-  #offPage = false;
-  /** The Fleet screen the open link came from. */
-  #origin: { value: O } | null = null;
-  #history = new PanelHistory();
+  #history: PanelHistory;
   #gate: RevealGate;
-  /** The link the current (or last) panel session opened. */
-  #link = "";
-  /** When the panel last went back to Fleet, and its link's status then. */
-  #hiddenAt = 0;
-  #statusAtHide: LinkStatus = null;
-  /** A stale page's reload, quiet until its timer shows the loading bar. */
-  #quiet: ReturnType<typeof setTimeout> | undefined;
   /** The window zoom (a factor, lib/zoom.ts) the GitHub page shows too. */
   #zoom = 1;
 
   constructor(deps: GitHubBrowserDeps<O>) {
     this.#deps = deps;
+    this.#history = new PanelHistory({ now: deps.now });
     this.#gate = new RevealGate({
       fallbackMs: deps.revealFallbackMs ?? REVEAL_FALLBACK_MS,
-      onReveal: () => {
+      onReveal: (reason) => {
+        if (reason === "fallback") {
+          const settledUrl = this.#state.url || this.#session.link;
+          if (settledUrl && staysInView(settledUrl)) this.#history.settle(settledUrl);
+        }
+        if (this.#session.open && this.#session.nav.kind === "waiting-reveal") {
+          this.#setNav(this.#state.loading ? { kind: "loading" } : { kind: "ready" });
+        }
         this.#set({ waiting: false });
-        this.#show();
+        this.#syncVisibility();
       },
     });
   }
@@ -199,7 +241,16 @@ export class GitHubBrowser<O = unknown> {
 
   /** The panel is on screen: open, and no other screen of Fleet's covers it. */
   get showing(): boolean {
-    return this.#state.open && !this.#covered;
+    return this.#session.open && !this.#covered;
+  }
+
+  /** Current native view provision status (diagnostics/tests). */
+  get provisionStatus(): ViewProvision["status"] {
+    return this.#provision.status;
+  }
+
+  #isDisposed(): boolean {
+    return this.#provision.status === "disposed";
   }
 
   /** Hear every state change; returns the unsubscribe. */
@@ -213,9 +264,49 @@ export class GitHubBrowser<O = unknown> {
     for (const fn of [...this.#listeners]) fn(this.#state);
   }
 
+  #setNav(nav: PanelNav): void {
+    if (!this.#session.open) return;
+    if (this.#session.nav.kind === "quiet-reload" && this.#session.nav.timer !== undefined) {
+      clearTimeout(this.#session.nav.timer);
+    }
+    this.#session = { ...this.#session, nav };
+  }
+
+  #endQuiet(): void {
+    if (!this.#session.open || this.#session.nav.kind !== "quiet-reload") return;
+    if (this.#session.nav.timer !== undefined) clearTimeout(this.#session.nav.timer);
+    this.#session = { ...this.#session, nav: { kind: "ready" } };
+  }
+
+  #isQuietReload(): boolean {
+    return this.#session.open && this.#session.nav.kind === "quiet-reload";
+  }
+
+  #isBouncing(): boolean {
+    return this.#session.open && this.#session.nav.kind === "bouncing-off-github";
+  }
+
   #webViews(): Promise<WebViewApi | null> {
-    this.#api ??= (this.#deps.webViews ?? (() => nativeWebViews()))().catch(() => null);
-    return this.#api;
+    if (this.#provision.status === "unsupported" || this.#provision.status === "disposed") {
+      return Promise.resolve(null);
+    }
+    if (this.#provision.status === "ready" || this.#provision.status === "creating") {
+      return Promise.resolve(this.#provision.api);
+    }
+    this.#apiProbe ??= (this.#deps.webViews ?? (() => nativeWebViews()))()
+      .then((api) => {
+        if (!api && this.#provision.status === "unprobed") {
+          this.#provision = { status: "unsupported" };
+        }
+        return api;
+      })
+      .catch(() => {
+        if (this.#provision.status === "unprobed") {
+          this.#provision = { status: "unsupported" };
+        }
+        return null;
+      });
+    return this.#apiProbe;
   }
 
   #external(url: string): void {
@@ -230,57 +321,88 @@ export class GitHubBrowser<O = unknown> {
    */
   async open(url: string, ...origin: [O] | []): Promise<OpenOutcome> {
     if (!isGitHubUrl(url)) return "refused";
+    if (this.#isDisposed()) return "refused";
+    const seq = ++this.#openSeq;
     const api = await this.#webViews();
+    if (this.#isDisposed()) return "refused";
     if (!api) {
+      if (this.#openSeq !== seq) return "browser";
       this.#external(url);
       return "browser";
     }
-    const existing = this.#view;
-    if (existing && url === this.#link && this.#gate.open && !this.#state.open) {
-      this.#resume(existing, origin);
+    if (this.#provision.status === "ready") {
+      if (this.#openSeq !== seq) return "panel";
+      const existing = this.#provision.view;
+      if (url === this.#session.link && this.#gate.open && !this.#session.open) {
+        this.#resume(existing, origin);
+        return "panel";
+      }
+      this.#navigateExisting(existing, url, origin);
       return "panel";
     }
-    if (existing) {
-      // Hidden first, so neither the page it was on nor a blank one shows; shown on the new load.
-      this.#hide();
-      this.#gate.close(false);
-      this.#begin(url, origin);
-      void existing.navigate(url).catch((err) => this.#failed(err));
-      return "panel";
-    }
+    // View is not created yet (either unprobed -> creating, or already creating).
+    // Record the latest requested open so concurrent open(url2) during #create(url1) wins.
+    this.#pendingOpen = { url, origin, seq };
+    const initialUrl = this.#provision.status === "creating" ? this.#provision.initialUrl : url;
     const view = await this.#create(api, url);
+    if (this.#isDisposed()) return "refused";
     if (!view) {
-      this.#external(url);
+      if (this.#openSeq === seq) {
+        this.#pendingOpen = null;
+        this.#external(url);
+      }
       return "browser";
     }
-    this.#begin(url, origin);
+    // If a newer open() superseded us while #create was in flight, let that caller drive it.
+    if (this.#openSeq !== seq) return "panel";
+    const pending = this.#pendingOpen;
+    this.#pendingOpen = null;
+    if (!pending) return "panel";
+    if (pending.url !== initialUrl) {
+      // The view was created for url1, but url2 superseded it while creating: navigate to url2.
+      this.#navigateExisting(view, pending.url, pending.origin);
+    } else {
+      this.#begin(pending.url, pending.origin);
+    }
     return "panel";
+  }
+
+  #navigateExisting(view: WebViewHandle, url: string, origin: [O] | []): void {
+    // Hidden first, so neither the page it was on nor a blank one shows; shown on the new load.
+    this.#hide(true);
+    this.#gate.close(false);
+    this.#begin(url, origin);
+    void view.navigate(url).catch((err) => this.#failed(err));
   }
 
   /** The same link again: the view as the user left it, shown at once (reloaded if stale). */
   #resume(view: WebViewHandle, origin: [O] | []): void {
-    this.#origin = origin.length > 0 ? { value: origin[0] as O } : null;
+    const prev = this.#session.open
+      ? { link: this.#session.link, hiddenAt: this.#now(), statusAtHide: null as LinkStatus }
+      : this.#session;
+    const originBox = origin.length > 0 ? { value: origin[0] as O } : null;
     const stale = reloadOnReopen(
-      this.#statusAtHide,
-      this.#status(this.#link),
-      this.#now() - this.#hiddenAt,
+      prev.statusAtHide,
+      this.#status(prev.link),
+      this.#now() - prev.hiddenAt,
     );
-    this.#set({ open: true, error: null, waiting: false, canReturn: this.#origin !== null });
-    this.#show();
+    this.#session = {
+      open: true,
+      link: prev.link,
+      origin: originBox,
+      nav: { kind: "ready" },
+    };
+    this.#set({ open: true, error: null, waiting: false, canReturn: originBox !== null });
+    this.#syncVisibility();
     if (!stale) return;
-    this.#endQuiet();
-    this.#quiet = setTimeout(() => {
-      this.#quiet = undefined;
+    const timer = setTimeout(() => {
+      if (!this.#isQuietReload()) return;
+      this.#setNav({ kind: "loading" });
       this.#set({ loading: true });
     }, this.#deps.quietReloadMs ?? QUIET_RELOAD_MS);
+    this.#setNav({ kind: "quiet-reload", timer });
     this.#history.expect("reload");
     void view.reload().catch((err) => this.#failed(err));
-  }
-
-  /** The quiet reload finished (or the panel moved on): no loading bar for it any more. */
-  #endQuiet(): void {
-    if (this.#quiet !== undefined) clearTimeout(this.#quiet);
-    this.#quiet = undefined;
   }
 
   #status(url: string): LinkStatus {
@@ -294,9 +416,14 @@ export class GitHubBrowser<O = unknown> {
   /** A link's panel session starts: its origin, its history, the toolbar waiting for its page. */
   #begin(url: string, origin: [O] | []): void {
     this.#endQuiet();
-    this.#link = url;
-    this.#origin = origin.length > 0 ? { value: origin[0] as O } : null;
+    const originBox = origin.length > 0 ? { value: origin[0] as O } : null;
     this.#history.reset();
+    this.#session = {
+      open: true,
+      link: url,
+      origin: originBox,
+      nav: this.#gate.waiting ? { kind: "waiting-reveal" } : { kind: "loading" },
+    };
     this.#set({
       open: true,
       url,
@@ -304,14 +431,15 @@ export class GitHubBrowser<O = unknown> {
       error: null,
       loading: true,
       waiting: this.#gate.waiting,
-      canReturn: this.#origin !== null,
+      canReturn: originBox !== null,
     });
-    this.#show();
+    this.#syncVisibility();
   }
 
   /** The view, created once (a second open while it is being created waits for the same one). */
   #create(api: WebViewApi, url: string): Promise<WebViewHandle | null> {
-    this.#creating ??= api.createWebView({
+    if (this.#provision.status === "creating") return this.#provision.promise;
+    const promise = api.createWebView({
       url,
       bounds: { x: 0, y: 0, width: 0, height: 0 },
       // Shown by `attachWebView` once it has measured the placeholder.
@@ -321,7 +449,12 @@ export class GitHubBrowser<O = unknown> {
       downloads: "browser",
       permissions: "deny",
     }).then((view) => {
-      this.#view = view;
+      if (this.#provision.status === "disposed") {
+        // Disposed while createWebView was in flight: close immediately so no orphan view leaks.
+        void view.close().catch(() => {});
+        return null;
+      }
+      this.#provision = { status: "ready", api, view };
       if (this.#zoom !== 1) this.#applyZoom(view);
       // The page was requested at creation (hidden); its "loading" may come before this listener.
       this.#gate.close(true);
@@ -331,38 +464,54 @@ export class GitHubBrowser<O = unknown> {
       // `unsupported` (or anything else): this engine has no views after all; the system browser
       // takes GitHub links from now on.
       console.error("fleet: web view:", err instanceof Error ? err.message : String(err));
-      this.#api = Promise.resolve(null);
+      if (this.#provision.status !== "disposed") {
+        this.#provision = { status: "unsupported" };
+      }
+      this.#apiProbe = Promise.resolve(null);
       return null;
-    }).finally(() => {
-      this.#creating = null;
     });
-    return this.#creating;
+    this.#provision = { status: "creating", api, promise, initialUrl: url };
+    return promise;
+  }
+
+  #currentView(): WebViewHandle | null {
+    return this.#provision.status === "ready" ? this.#provision.view : null;
   }
 
   #listen(view: WebViewHandle): void {
     view.on("title", ({ title }) => {
-      if (!this.#offPage) this.#set({ title });
+      if (this.#currentView() !== view) return;
+      if (!this.#isBouncing()) this.#set({ title });
     });
     view.on("url", ({ url, canGoBack, canGoForward }) => {
+      if (this.#currentView() !== view) return;
       if (!staysInView(url)) return this.#leaveGitHub(view, url, true, canGoBack);
       this.#history.committed(url, this.#gate.waiting);
       this.#lastGitHub = url;
       this.#handedOff = "";
-      this.#offPage = false;
+      if (this.#isBouncing()) {
+        this.#setNav(this.#state.loading ? { kind: "loading" } : { kind: "ready" });
+      }
       this.#set({ url, canGoBack, canGoForward });
     });
-    view.on("load", (e) => this.#onLoad(view, e));
+    view.on("load", (e) => {
+      if (this.#currentView() !== view) return;
+      this.#onLoad(view, e);
+    });
     view.on("focus-change", ({ focused }) => {
+      if (this.#currentView() !== view) return;
       this.#set({ viewFocused: focused });
       if (!focused) this.#deps.onViewBlur?.();
     });
     view.on("closed", () => {
-      if (this.#view !== view) return;
-      this.#view = null;
+      if (this.#currentView() !== view) return;
       this.#detach = null;
+      this.#pendingHides = 0;
+      this.#visDirty = false;
+      this.#provision = { status: "unprobed" };
       this.#gate.cancel();
       this.#endQuiet();
-      this.#link = "";
+      this.#session = { open: false, link: "", hiddenAt: 0, statusAtHide: null };
       this.#set(CLOSED_STATE);
     });
   }
@@ -372,7 +521,12 @@ export class GitHubBrowser<O = unknown> {
     if (state !== "loading") return this.#loadEnded(state, url, error?.message);
     if (url && !staysInView(url)) return this.#leaveGitHub(view, url, false, false);
     this.#gate.load(state);
-    if (this.#quiet === undefined) this.#set({ loading: true, error: null });
+    if (!this.#isQuietReload()) {
+      if (this.#session.open && !this.#gate.waiting && !this.#isBouncing()) {
+        this.#setNav({ kind: "loading" });
+      }
+      this.#set({ loading: true, error: null });
+    }
   }
 
   /** A load reached `state` (the page painted, finished or failed). */
@@ -385,8 +539,16 @@ export class GitHubBrowser<O = unknown> {
     if (revealed && url && staysInView(url)) this.#history.settle(url);
     this.#endQuiet();
     if (state === "failed") {
-      this.#set({ loading: false, waiting: false, error: error || "The page did not load." });
-    } else if (state === "complete") this.#set({ loading: false });
+      const msg = error || "The page did not load.";
+      this.#history.clearPending();
+      this.#setNav({ kind: "failed", error: msg });
+      this.#set({ loading: false, waiting: false, error: msg });
+    } else if (state === "complete") {
+      if (this.#session.open && !this.#isBouncing()) {
+        this.#setNav({ kind: "ready" });
+      }
+      this.#set({ loading: false });
+    }
   }
 
   /**
@@ -400,7 +562,7 @@ export class GitHubBrowser<O = unknown> {
     }
     void view.stop().catch(() => {});
     if (!committed) return;
-    this.#offPage = true;
+    this.#setNav({ kind: "bouncing-off-github" });
     this.#set({ loading: false });
     this.#history.expect("bounce");
     const back = canGoBack
@@ -412,44 +574,79 @@ export class GitHubBrowser<O = unknown> {
   }
 
   #failed(err: unknown): void {
-    this.#set({ loading: false, error: err instanceof Error ? err.message : String(err) });
+    const msg = err instanceof Error ? err.message : String(err);
+    this.#gate.fail();
+    this.#endQuiet();
+    this.#history.clearPending();
+    this.#setNav({ kind: "failed", error: msg });
+    this.#set({ loading: false, waiting: false, error: msg });
   }
 
-  /** Follow the placeholder while the panel shows and nothing covers it. */
-  #show(): void {
-    const view = this.#view;
-    if (!view || !this.#anchor || !this.#state.open || this.#covered || this.#detach) return;
-    // Never before the link's page has loaded: no blank view, no previous page.
-    if (!this.#gate.open) return;
-    // The API is known here: the view came from it.
-    void this.#webViews().then((api) => {
-      if (!api || this.#view !== view || this.#detach || !this.#anchor) return;
-      if (!this.#state.open || this.#covered || !this.#gate.open) return;
-      this.#detach = api.attachWebView(view, this.#anchor);
-    });
+  /** Whether the native view should currently be attached and visible. */
+  #wantShown(): boolean {
+    return this.#provision.status === "ready" &&
+      this.#anchor !== null &&
+      this.#session.open &&
+      !this.#covered &&
+      this.#gate.open;
+  }
+
+  /** Reconcile native view visibility, serializing against any in-flight `setVisible(false)`. */
+  #syncVisibility(): void {
+    if (this.#pendingHides > 0) {
+      this.#visDirty = true;
+      return;
+    }
+    if (this.#wantShown()) {
+      if (this.#detach || this.#provision.status !== "ready" || !this.#anchor) return;
+      this.#detach = this.#provision.api.attachWebView(this.#provision.view, this.#anchor);
+      return;
+    }
+    if (this.#detach) {
+      this.#hide(false);
+    }
   }
 
   /** Stop following and hide the view (it stays open). */
-  #hide(): void {
+  #hide(_forceSetVisible: boolean): void {
     this.#detach?.();
     this.#detach = null;
-    void this.#view?.setVisible(false).catch(() => {});
+    const view = this.#currentView();
+    if (!view) return;
+    this.#runHide(view);
+  }
+
+  #runHide(view: WebViewHandle): void {
+    this.#pendingHides++;
+    const done = () => {
+      this.#pendingHides = Math.max(0, this.#pendingHides - 1);
+      if (this.#pendingHides === 0 && this.#visDirty) {
+        this.#visDirty = false;
+        this.#syncVisibility();
+      }
+    };
+    void view.setVisible(false).then(done, done);
   }
 
   /** The panel's placeholder mounted (the view follows it) or unmounted (`null`: hidden). */
   setAnchor(anchor: WebViewAnchor | null): void {
     if (anchor === this.#anchor) return;
-    this.#hide();
+    const prev = this.#anchor;
     this.#anchor = anchor;
-    this.#show();
+    if (prev !== null && anchor === null) {
+      this.#hide(false);
+      return;
+    }
+    if (prev !== null) this.#hide(false);
+    this.#syncVisibility();
   }
 
   /** An HTML screen of Fleet's covers the panel: the native view (drawn above HTML) hides. */
   setCovered(covered: boolean): void {
     if (covered === this.#covered) return;
     this.#covered = covered;
-    if (covered) this.#hide();
-    else this.#show();
+    if (covered) this.#hide(false);
+    else this.#syncVisibility();
   }
 
   /**
@@ -460,8 +657,8 @@ export class GitHubBrowser<O = unknown> {
     if (this.#echo(cmd, source)) return;
     if (cmd === "home") return this.home();
     if (cmd === "external") return this.#openCurrentExternally();
-    const view = this.#view;
-    if (!view || !this.#state.open) return;
+    const view = this.#currentView();
+    if (!view || !this.#session.open) return;
     if (cmd === "back") return this.#back(view);
     if (cmd === "reload") return this.#reload(view);
     this.#history.expect("forward");
@@ -470,9 +667,14 @@ export class GitHubBrowser<O = unknown> {
 
   /** Reload; after a failed first load, the view waits for the reloaded page before showing. */
   #reload(view: WebViewHandle): void {
+    this.#endQuiet();
     if (!this.#gate.open) {
       this.#gate.close(false);
-      this.#set({ waiting: true });
+      this.#setNav({ kind: "waiting-reveal" });
+      this.#set({ waiting: true, error: null });
+    } else {
+      this.#setNav({ kind: "loading" });
+      this.#set({ error: null });
     }
     this.#history.expect("reload");
     void view.reload().catch((err) => this.#failed(err));
@@ -506,14 +708,18 @@ export class GitHubBrowser<O = unknown> {
 
   /** Back to Fleet's own view: the panel closes and the view hides, kept for the next link. */
   home(): void {
-    if (!this.#state.open) return;
-    this.#hide();
-    // A load still pending keeps going hidden; the next link closes the gate again.
-    const origin = this.#origin;
-    this.#origin = null;
-    this.#hiddenAt = this.#now();
-    this.#statusAtHide = this.#status(this.#link);
+    if (!this.#session.open) return;
+    const origin = this.#session.origin;
+    const link = this.#session.link;
     this.#endQuiet();
+    this.#session = {
+      open: false,
+      link,
+      hiddenAt: this.#now(),
+      statusAtHide: this.#status(link),
+    };
+    this.#hide(false);
+    // A load still pending keeps going hidden; the next link closes the gate again.
     this.#set({ open: false, viewFocused: false, waiting: false, canReturn: false });
     if (origin) this.#deps.onReturn?.(origin.value);
   }
@@ -525,7 +731,8 @@ export class GitHubBrowser<O = unknown> {
   setZoom(factor: number): void {
     if (!Number.isFinite(factor) || factor <= 0 || factor === this.#zoom) return;
     this.#zoom = factor;
-    if (this.#view) this.#applyZoom(this.#view);
+    const view = this.#currentView();
+    if (view) this.#applyZoom(view);
   }
 
   #applyZoom(view: WebViewHandle): void {
@@ -540,11 +747,15 @@ export class GitHubBrowser<O = unknown> {
   dispose(): void {
     this.#detach?.();
     this.#detach = null;
-    const view = this.#view;
-    this.#view = null;
+    this.#pendingHides = 0;
+    this.#visDirty = false;
+    const view = this.#currentView();
+    this.#provision = { status: "disposed" };
+    this.#pendingOpen = null;
     this.#gate.cancel();
     this.#endQuiet();
-    this.#link = "";
+    this.#history.reset();
+    this.#session = { open: false, link: "", hiddenAt: 0, statusAtHide: null };
     this.#set(CLOSED_STATE);
     void view?.close().catch(() => {});
   }

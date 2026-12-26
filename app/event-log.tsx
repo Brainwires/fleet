@@ -94,25 +94,43 @@ export const EventLog = memo(function EventLog({ events, onOpen }: EventLogProps
   const [query, setQuery] = useState("");
   const [collapsed, setCollapsed] = useState(readCollapsed);
   const list = useRef<HTMLDivElement | null>(null);
+  const selectRef = useRef<HTMLSelectElement | null>(null);
   const stick = useRef(true);
-  const shown = useMemo(
-    () => filterEvents(events, { severity, repo, query }),
-    [events, severity, repo, query],
-  );
   const repos = useMemo(
     () => [...new Set(events.map((e) => e.repo).filter((r) => r))].sort(),
     [events],
   );
+  // If the selected repo aged out of the rolling log, fall back to "All repos".
+  const effectiveRepo = repo === "" || repos.includes(repo) ? repo : "";
+  useEffect(() => {
+    if (repo !== effectiveRepo) setRepo(effectiveRepo);
+  }, [repo, effectiveRepo]);
+
+  const shown = useMemo(
+    () => filterEvents(events, { severity, repo: effectiveRepo, query }),
+    [events, severity, effectiveRepo, query],
+  );
   const lastSeq = shown.at(-1)?.seq ?? 0;
 
-  // Follow new lines while at the bottom.
+  // Keep the DOM `<select>` in sync across collapse/expand and repo aging-out (without `value`
+  // prop, which denext/testing's test DOM does not support on `<select>`).
   useLayoutEffect(() => {
+    if (selectRef.current) selectRef.current.value = effectiveRepo;
+  }, [collapsed, effectiveRepo, repos]);
+
+  // Reset follow-to-bottom BEFORE scrolling when expanding or changing any filter.
+  const prevView = useRef({ severity, repo: effectiveRepo, query, collapsed });
+  useLayoutEffect(() => {
+    const p = prevView.current;
+    const viewChanged = p.severity !== severity || p.repo !== effectiveRepo ||
+      p.query !== query || p.collapsed !== collapsed;
+    prevView.current = { severity, repo: effectiveRepo, query, collapsed };
+    if (viewChanged) stick.current = true;
     const el = list.current;
-    if (el && stick.current && typeof el.scrollHeight === "number") el.scrollTop = el.scrollHeight;
-  }, [lastSeq, severity, repo, query]);
-  useEffect(() => {
-    stick.current = true;
-  }, [severity, repo, query, collapsed]);
+    if (!collapsed && el && stick.current && typeof el.scrollHeight === "number") {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [lastSeq, severity, effectiveRepo, query, collapsed]);
 
   const toggle = () => {
     const next = !collapsed;
@@ -161,12 +179,15 @@ export const EventLog = memo(function EventLog({ events, onOpen }: EventLogProps
               `defaultValue` (initSelect iterates `options`, which its test DOM lacks). */
             }
             <select
+              ref={selectRef}
               class="log-select"
               aria-label="Repository"
               onChange={(e) => setRepo((e.target as HTMLSelectElement).value)}
             >
-              <option value="">All repos</option>
-              {repos.map((r) => <option key={r} value={r}>{shortRepo(r)}</option>)}
+              <option value="" selected={effectiveRepo === ""}>All repos</option>
+              {repos.map((r) => (
+                <option key={r} value={r} selected={effectiveRepo === r}>{shortRepo(r)}</option>
+              ))}
             </select>
             <input
               class="log-search"

@@ -47,9 +47,21 @@ export interface MachinesViewProps {
   readonly hosts?: Readonly<Record<string, HostState>>;
   /** Fleet Monitor's Ack / Silence 1 h on an alert; absent: the panel has no buttons. */
   readonly onAlert?: (c: AlertRequest) => void;
+  /** Whether a control command is currently in flight. */
+  readonly busy?: boolean;
   /** The last control's outcome. */
   readonly message?: { readonly ok: boolean; readonly text: string } | null;
+  /** Error loading the Machines view, if any. */
+  readonly error?: string | null;
+  /** Retry loading the Machines view after an error. */
+  readonly onRetry?: () => void;
 }
+
+/** Explicit per-host history slot state. */
+export type HistorySlot =
+  | { readonly status: "loading"; readonly stale?: MachineSeries }
+  | { readonly status: "ready"; readonly series: MachineSeries }
+  | { readonly status: "error"; readonly error: string };
 
 /** The scheduler's host a machine is: the same id, else the host that runs one of its pools. */
 export function machineHost(
@@ -103,6 +115,9 @@ export function Sparkline(
   const { values, times } = props;
   const [hover, setHover] = useState<number | null>(null);
   const n = values.length;
+  useEffect(() => {
+    if (hover !== null && (hover < 0 || hover >= n)) setHover(null);
+  }, [hover, n]);
   if (n < 2) {
     return (
       <svg
@@ -113,13 +128,14 @@ export function Sparkline(
       />
     );
   }
+  const activeHover = hover !== null && hover >= 0 && hover < n ? hover : null;
   const top = Math.max(props.max ?? 0, ...values, 1e-9);
   const x = (i: number) => (i / (n - 1)) * (SW - 2) + 1;
   const y = (v: number) => SH - 2 - (Math.min(v, top) / top) * (SH - 4);
   const line = values.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(
     "",
   );
-  const at = hover === null ? n - 1 : hover;
+  const at = activeHover === null ? n - 1 : activeHover;
   const move = (e: MouseEvent) => {
     const el = e.currentTarget as SVGSVGElement;
     const box = el.getBoundingClientRect();
@@ -150,10 +166,14 @@ export function Sparkline(
           d={`${line}L${x(n - 1).toFixed(1)},${SH - 1}L${x(0).toFixed(1)},${SH - 1}Z`}
         />
         <path class="spark-line" d={line} />
-        {hover !== null ? <line class="spark-cross" x1={x(at)} x2={x(at)} y1={0} y2={SH} /> : null}
+        {activeHover !== null
+          ? <line class="spark-cross" x1={x(at)} x2={x(at)} y1={0} y2={SH} />
+          : null}
         <circle class="spark-dot" cx={x(at)} cy={y(values[at])} r={2} />
       </svg>
-      {hover !== null ? <span class="spark-tip">{props.format(values[at])} · {clock}</span> : null}
+      {activeHover !== null
+        ? <span class="spark-tip">{props.format(values[at])} · {clock}</span>
+        : null}
     </span>
   );
 }
@@ -399,7 +419,7 @@ function MachineCard(
     trail: Trail | undefined;
     now: number;
     span: Span;
-    history: MachineSeries | { error: string } | null | undefined;
+    history: HistorySlot | undefined;
     host?: HostState | null;
   },
 ) {
@@ -545,11 +565,20 @@ function MachineCard(
       {props.span !== "live"
         ? (
           <div class="m-history">
-            {props.history === undefined || props.history === null
+            {props.history === undefined
               ? <p class="muted" aria-busy="true">Loading the history…</p>
-              : "error" in props.history
+              : props.history.status === "loading"
+              ? props.history.stale
+                ? (
+                  <>
+                    <p class="muted small" aria-busy="true">Refreshing history…</p>
+                    <MachineCharts s={props.history.stale} pools={m.pools} />
+                  </>
+                )
+                : <p class="muted" aria-busy="true">Loading the history…</p>
+              : props.history.status === "error"
               ? <p class="m-error" role="alert">{props.history.error}</p>
-              : <MachineCharts s={props.history} pools={m.pools} />}
+              : <MachineCharts s={props.history.series} pools={m.pools} />}
           </div>
         )
         : null}
@@ -560,15 +589,47 @@ function MachineCard(
 /** Every machine on one chart. */
 function Compare(
   props: {
-    all: readonly MachineSeries[];
+    slots: readonly { id: string; name: string; slot: HistorySlot | undefined }[];
     names: Readonly<Record<string, string>>;
     metric: CompareMetric;
   },
 ) {
+  const ready: MachineSeries[] = [];
+  let loadingCount = 0;
+  const errors: string[] = [];
+  for (const item of props.slots) {
+    const s = item.slot;
+    if (!s || s.status === "loading") {
+      if (s?.status === "loading" && s.stale) ready.push(s.stale);
+      loadingCount++;
+    } else if (s.status === "error") {
+      errors.push(`${item.name}: ${s.error}`);
+    } else {
+      ready.push(s.series);
+    }
+  }
+  if (ready.length === 0) {
+    if (loadingCount > 0) {
+      return (
+        <div class="m-compare">
+          <p class="muted" aria-busy="true">Loading the history…</p>
+        </div>
+      );
+    }
+    if (errors.length > 0) {
+      return (
+        <div class="m-compare">
+          <p class="m-error" role="alert">{errors[0]}</p>
+        </div>
+      );
+    }
+  }
   const meta = COMPARE_METRICS.find((m) => m.key === props.metric)!;
-  const a = alignSeries(props.all, props.metric);
+  const a = alignSeries(ready, props.metric);
   return (
     <div class="charts m-compare">
+      {loadingCount > 0 ? <p class="muted small" aria-busy="true">Refreshing history…</p> : null}
+      {errors.length > 0 ? <p class="m-error" role="alert">{errors.join(" · ")}</p> : null}
       <TimeChart
         title={`${meta.label}, every machine`}
         subtitle={props.metric === "net"
@@ -582,7 +643,7 @@ function Compare(
         times={a.times}
         stepMs={a.stepMs}
         yMax={props.metric === "cpu" || props.metric === "mem" ? 100 : undefined}
-        series={props.all.map((s, i): ChartSeries => ({
+        series={ready.map((s, i): ChartSeries => ({
           key: s.host,
           label: props.names[s.host] ?? s.host,
           color: CATS[i % CATS.length],
@@ -600,14 +661,22 @@ export function MachinesView(props: MachinesViewProps) {
   const [tab, setTab] = useState<"machines" | "routing">(
     props.routing && props.initialTab === "routing" ? "routing" : "machines",
   );
+  const userPickedTab = useRef(false);
   const [span, setSpan] = useState<Span>("live");
   const [compare, setCompare] = useState(false);
   const [metric, setMetric] = useState<CompareMetric>("cpu");
-  const [histories, setHistories] = useState<
-    Record<string, MachineSeries | { error: string } | null>
-  >({});
+  const [histories, setHistories] = useState<Record<string, HistorySlot>>({});
   const heading = useRef<HTMLHeadingElement | null>(null);
   const ids = (view?.machines ?? []).map((m) => m.id).join(",");
+
+  // Switch to Routing if `routing` arrives asynchronously and `initialTab === "routing"`.
+  useEffect(() => {
+    if (!props.routing && tab === "routing") {
+      setTab("machines");
+    } else if (!userPickedTab.current && props.routing && props.initialTab === "routing") {
+      setTab("routing");
+    }
+  }, [props.routing, props.initialTab, tab]);
 
   useEffect(() => {
     if (heading.current && typeof heading.current.focus === "function") heading.current.focus();
@@ -625,38 +694,60 @@ export function MachinesView(props: MachinesViewProps) {
     return () => document.removeEventListener("keydown", onKey);
   }, [onKey]);
 
-  // The history of every machine for the chosen range: on a range change, then every minute.
+  // The history of every machine for the chosen range: only while on the Machines tab, stopped
+  // cleanly on Routing tab or unmount.
   const wanted = useRef("");
   useEffect(() => {
-    if (span === "live" || !ids) return;
+    if (tab !== "machines" || span === "live" || !ids) {
+      wanted.current = "";
+      return;
+    }
+    const hosts = ids.split(",");
     const key = `${span}:${ids}`;
     wanted.current = key;
-    const load = () => {
-      for (const host of ids.split(",")) {
-        void api.history(host, span).then((s) => {
-          if (wanted.current === key) setHistories((h) => ({ ...h, [`${span}:${host}`]: s }));
-        }).catch(() => {
-          if (wanted.current === key) {
-            setHistories((h) => ({
-              ...h,
-              [`${span}:${host}`]: { error: "The history couldn't be read." },
-            }));
+    const load = (markLoading: boolean) => {
+      if (markLoading) {
+        setHistories((prev) => {
+          const next = { ...prev };
+          for (const host of hosts) {
+            const slotKey = `${span}:${host}`;
+            const existing = prev[slotKey];
+            next[slotKey] = existing?.status === "ready"
+              ? { status: "loading", stale: existing.series }
+              : { status: "loading" };
           }
+          return next;
+        });
+      }
+      for (const host of hosts) {
+        void api.history(host, span).then((s) => {
+          if (wanted.current !== key) return;
+          const slot: HistorySlot = "error" in s
+            ? { status: "error", error: s.error }
+            : { status: "ready", series: s };
+          setHistories((h) => ({ ...h, [`${span}:${host}`]: slot }));
+        }).catch(() => {
+          if (wanted.current !== key) return;
+          setHistories((h) => ({
+            ...h,
+            [`${span}:${host}`]: { status: "error", error: "The history couldn't be read." },
+          }));
         });
       }
     };
-    load();
-    const t = setInterval(load, span === "1h" ? 30_000 : 120_000);
-    return () => clearInterval(t);
-  }, [span, ids, api]);
+    load(true);
+    const t = setInterval(() => load(false), span === "1h" ? 30_000 : 120_000);
+    return () => {
+      wanted.current = "";
+      clearInterval(t);
+    };
+  }, [tab, span, ids, api]);
 
   const machines = view?.machines ?? [];
   const names = Object.fromEntries(machines.map((m) => [m.id, m.name]));
-  const loaded = span === "live"
+  const compareSlots = span === "live"
     ? []
-    : machines.map((m) => histories[`${span}:${m.id}`]).filter((s): s is MachineSeries =>
-      !!s && !("error" in s)
-    );
+    : machines.map((m) => ({ id: m.id, name: m.name, slot: histories[`${span}:${m.id}`] }));
   const running = machines.reduce((n, m) => n + m.pools.reduce((k, p) => k + p.jobs.length, 0), 0);
   return (
     <div class="detail machines" onKeyDown={(e) => onKey(e as unknown as KeyboardEvent)}>
@@ -698,7 +789,10 @@ export function MachinesView(props: MachinesViewProps) {
                 role="tab"
                 aria-selected={tab === t}
                 class={`tab${tab === t ? " is-active" : ""}`}
-                onClick={() => setTab(t)}
+                onClick={() => {
+                  userPickedTab.current = true;
+                  setTab(t);
+                }}
               >
                 {t === "machines" ? "Machines" : "Routing"}
               </button>
@@ -714,7 +808,16 @@ export function MachinesView(props: MachinesViewProps) {
         )
         : (
           <div class="detail-body">
-            {!view
+            {props.error && !view
+              ? (
+                <div class="m-error" role="alert">
+                  <p>{props.error}</p>
+                  {props.onRetry
+                    ? <button type="button" class="btn" onClick={props.onRetry}>Retry</button>
+                    : null}
+                </div>
+              )
+              : !view
               ? <p class="muted" aria-busy="true">Loading the machines…</p>
               : !view.configured
               ? (
@@ -781,10 +884,17 @@ export function MachinesView(props: MachinesViewProps) {
                     )
                     : null}
                   {view.alerts
-                    ? <AlertsPanel alerts={view.alerts} now={now} onAlert={props.onAlert} />
+                    ? (
+                      <AlertsPanel
+                        alerts={view.alerts}
+                        now={now}
+                        busy={props.busy}
+                        onAlert={props.onAlert}
+                      />
+                    )
                     : null}
                   {compare && span !== "live"
-                    ? <Compare all={loaded} names={names} metric={metric} />
+                    ? <Compare slots={compareSlots} names={names} metric={metric} />
                     : null}
                   {machines.length === 0
                     ? <p class="muted">The machines service lists no machine yet.</p>
