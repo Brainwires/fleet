@@ -817,7 +817,7 @@ export function startupSettings(input: {
 // ---- the active settings ----
 
 let active: FleetSettings = DEFAULT_SETTINGS;
-const listeners = new Set<(s: FleetSettings) => void>();
+const listeners = new Set<(s: FleetSettings, previous: FleetSettings) => void>();
 
 /** The settings in force. */
 export function settings(): FleetSettings {
@@ -826,12 +826,15 @@ export function settings(): FleetSettings {
 
 /** Put settings in force (already validated); listeners (the pool list) follow. */
 export function applySettings(s: FleetSettings): void {
+  const previous = active;
   active = s;
-  for (const fn of listeners) fn(s);
+  for (const fn of listeners) fn(s, previous);
 }
 
 /** Follow every `applySettings`. Returns the unsubscribe. */
-export function onSettingsApplied(fn: (s: FleetSettings) => void): () => void {
+export function onSettingsApplied(
+  fn: (s: FleetSettings, previous: FleetSettings) => void,
+): () => void {
   listeners.add(fn);
   return () => listeners.delete(fn);
 }

@@ -349,10 +349,31 @@ export class HistoryStore {
   #seen = new Set<number>();
   #lengths = new Map<string, LengthSample[]>();
   backfilledAt: number | null = null;
-  /** Changed since the last `toJSON()` (the writer saves only then). */
-  dirty = false;
+  /** Monotonic counter bumped on every persisted-state mutation (`#savedRev` tracks disk sync). */
+  #mutationRev = 0;
+  #savedRev = 0;
   /** Bumped whenever the job records change (lib/estimate.ts rebuilds its index only then). */
   revision = 0;
+
+  /** Changed since the last completed save (`markSaved`). */
+  get dirty(): boolean {
+    return this.#mutationRev > this.#savedRev;
+  }
+
+  set dirty(v: boolean) {
+    if (v) this.#mutationRev = Math.max(this.#mutationRev, this.#savedRev + 1);
+    else this.#savedRev = this.#mutationRev;
+  }
+
+  /** The mutation revision to pass to {@linkcode markSaved} once an async write succeeds. */
+  get saveRevision(): number {
+    return this.#mutationRev;
+  }
+
+  /** Record that the snapshot captured at `rev` is safely on disk (never drops later mutations). */
+  markSaved(rev: number): void {
+    if (rev > this.#savedRev) this.#savedRev = Math.min(rev, this.#mutationRev);
+  }
 
   /** The series keys held. */
   keys(): string[] {
@@ -430,7 +451,7 @@ export class HistoryStore {
       const b = this.#bucket(s, tier, at, now);
       if (b) fn(b);
     }
-    this.dirty = true;
+    this.#mutationRev++;
   }
 
   /** Record pool samples taken at `at` (each series at most once per SAMPLE_MIN_GAP_MS). */
@@ -495,7 +516,7 @@ export class HistoryStore {
     list.sort((a, b) => a.completed - b.completed);
     if (list.length > JOBS_PER_POOL) list.splice(0, list.length - JOBS_PER_POOL);
     this.#jobs.set(rec.pool, list);
-    this.dirty = true;
+    this.#mutationRev++;
     this.revision++;
     return true;
   }
@@ -584,10 +605,9 @@ export class HistoryStore {
     }
   }
 
-  /** The file's document (pruned first). */
+  /** The file's document (pruned first). Call {@linkcode markSaved} once persisted to disk. */
   toJSON(now: number = Date.now()): HistoryDoc {
     this.prune(now);
-    this.dirty = false;
     const series: Record<string, unknown> = {};
     for (const [k, s] of this.#series) {
       series[k] = {

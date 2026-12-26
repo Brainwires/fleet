@@ -345,6 +345,13 @@ type MutTrail = {
   tx: number[];
 };
 
+/** Explicit connection phase of the machines stream (projected onto {@linkcode MachinesView}). */
+export type MachinesPhase =
+  | { readonly status: "unconfigured" }
+  | { readonly status: "connecting" }
+  | { readonly status: "connected" }
+  | { readonly status: "disconnected"; readonly error: string };
+
 /** The stream's state: the newest document, each machine's newest reading and trail. */
 export class MachinesState {
   private doc: MachinesDoc | null = null;
@@ -352,8 +359,49 @@ export class MachinesState {
   private readonly trails = new Map<string, MutTrail>();
   private at: number | null = null;
   private alerts: readonly MonitorAlert[] | null = null;
-  connected = false;
-  error = "";
+  private _phase: MachinesPhase = { status: "unconfigured" };
+
+  /** Current explicit connection phase. */
+  get phase(): MachinesPhase {
+    return this._phase;
+  }
+
+  /** Transition the connection phase explicitly. */
+  setPhase(next: MachinesPhase): void {
+    this._phase = next;
+  }
+
+  /** Whether the live stream is connected (projected from {@linkcode phase}). */
+  get connected(): boolean {
+    return this._phase.status === "connected";
+  }
+
+  set connected(v: boolean) {
+    if (v) this._phase = { status: "connected" };
+    else if (this._phase.status === "connected") {
+      this._phase = { status: "disconnected", error: "" };
+    }
+  }
+
+  /** Connection error when disconnected, else `""`. */
+  get error(): string {
+    return this._phase.status === "disconnected" ? this._phase.error : "";
+  }
+
+  set error(why: string) {
+    if (why) this._phase = { status: "disconnected", error: why };
+    else if (this._phase.status === "disconnected") this._phase = { status: "connecting" };
+  }
+
+  /** Clear all cached documents, samples, trails and alerts (on disable or endpoint change). */
+  reset(phase: MachinesPhase = { status: "unconfigured" }): void {
+    this.doc = null;
+    this.latest.clear();
+    this.trails.clear();
+    this.at = null;
+    this.alerts = null;
+    this._phase = phase;
+  }
 
   /** The newest sample time seen (the `since` of a reconnect). */
   newest(): number {
@@ -431,6 +479,17 @@ export class MachinesState {
 
   /** The page's view: each machine with its NEWEST reading (a sample newer than the document's). */
   view(configured: boolean): MachinesView {
+    if (!configured) {
+      return {
+        configured: false,
+        connected: false,
+        error: "",
+        at: null,
+        machines: [],
+        trails: {},
+        alerts: null,
+      };
+    }
     const machines = (this.doc?.machines ?? []).map((m) => {
       const s = this.latest.get(m.id);
       return s && (!m.latest || s.t > m.latest.t) ? { ...m, latest: s, lastAt: s.t } : m;
@@ -438,9 +497,9 @@ export class MachinesState {
     const trails: Record<string, Trail> = {};
     for (const [k, v] of this.trails) trails[k] = v;
     return {
-      configured,
-      connected: this.connected,
-      error: this.error,
+      configured: true,
+      connected: this._phase.status === "connected",
+      error: this._phase.status === "disconnected" ? this._phase.error : "",
       at: this.at,
       machines,
       trails,

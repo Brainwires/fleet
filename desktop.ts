@@ -37,11 +37,23 @@ const WINDOW_SIZE = { width: 1320, height: 860 } as const;
 const MIN_SIZE = { width: 860, height: 560 } as const;
 
 /** What runtime events reach before it exists: the window manager, the backend service. */
-const late: { windows?: WindowManager; service?: FleetService; hasTray?: boolean } = {};
-/** Open Fleet's window (or bring it up) from a runtime event; a failure is logged. */
+const late: {
+  windows?: WindowManager;
+  service?: FleetService;
+  hasTray?: boolean;
+  pendingOpen: boolean;
+} = { pendingOpen: false };
+/**
+ * Open Fleet's window (or bring it up) from a runtime event; early dock/notification opens before
+ * the window manager is created are buffered and replayed as soon as `late.windows` is ready.
+ */
 const openWindow = () => {
+  if (!late.windows) {
+    late.pendingOpen = true;
+    return;
+  }
   try {
-    late.windows?.show();
+    late.windows.show();
   } catch (err) {
     console.error("fleet: window:", err instanceof Error ? err.message : "error");
   }
@@ -52,6 +64,14 @@ const quitGuard = createQuitGuard({
   closeWindows: () => late.windows?.close(),
   hasTray: () => late.hasTray === true,
   later: (fn) => void setTimeout(fn, 0),
+  setTimeout: (fn, ms) => {
+    const id = setTimeout(fn, ms) as unknown as number;
+    try {
+      Deno.unrefTimer(id);
+    } catch { /* runtime without unrefTimer */ }
+    return id;
+  },
+  clearTimeout: (id) => clearTimeout(id),
 });
 // Each quit's reason (`"session-end"` for logout / restart / shut down), for the guard. Added before
 // runDesktop, so it runs before denext's own `beforequit` listener asks the guards.
@@ -79,11 +99,11 @@ const desktopApi = (Deno as unknown as {
 
 /** Fleet's own quit (the tray's Quit; closing the window with no tray): the guard lets it go. */
 const quit = () => {
-  quitGuard.beginIntendedQuit();
+  const token = quitGuard.beginIntendedQuit();
   if (runtime.quit) {
     void runtime.quit().then((quitting) => {
-      if (!quitting) quitGuard.endIntendedQuit();
-    }, () => quitGuard.endIntendedQuit());
+      if (!quitting) quitGuard.endIntendedQuit(token);
+    }, () => quitGuard.endIntendedQuit(token));
   } else desktopApi?.quit?.();
 };
 late.hasTray = app.tray != null;
@@ -117,6 +137,10 @@ const manager = createWindowManager({
   },
 });
 late.windows = manager;
+if (late.pendingOpen) {
+  late.pendingOpen = false;
+  openWindow();
+}
 // A click on one of Fleet's notifications (the one that launched it too) opens the window.
 onNotificationClick(openWindow);
 // A click on a Fleet Notifier notification (lib/notifier.ts) runs `open -b <Fleet's id> --args
@@ -127,10 +151,10 @@ const fleet = await fleetService();
 late.service = fleet;
 
 // Start at login follows the settings, applied only when they change it (never at launch). The
-// tray's own toggle sets the OS first, then records it (`fromTray`): not set twice.
-let fromTray = false;
-fleet.onSettings((next, previous) => {
-  if (fromTray || next.startAtLogin === previous.startAtLogin) return;
+// tray's own toggle tags its save with `origin: "tray"` so concurrent Settings UI saves are never
+// suppressed by a shared boolean.
+fleet.onSettings((next, previous, origin) => {
+  if (origin === "tray" || next.startAtLogin === previous.startAtLogin) return;
   void setLoginItem(desktopApi?.launchAtLogin, next.startAtLogin).then((on) => {
     if (tray) {
       tray.startAtLogin = on;
@@ -153,12 +177,7 @@ if (app.tray) {
       const state = await setLoginItem(desktopApi?.launchAtLogin, on);
       // Kept in the settings, so the Settings view agrees (the change itself is already made).
       if (state !== null && fleet.settings().startAtLogin !== state) {
-        fromTray = true;
-        try {
-          await fleet.saveSettings({ ...fleet.settings(), startAtLogin: state });
-        } finally {
-          fromTray = false;
-        }
+        await fleet.saveSettings({ ...fleet.settings(), startAtLogin: state }, { origin: "tray" });
       }
       return state;
     },

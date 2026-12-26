@@ -256,11 +256,14 @@ export function currentPoolStarts(
 ): Readonly<Record<string, PoolStart>> {
   if (!doc || now - doc.checkedAt > POOL_STATE_STALE_MS) return {};
   if (doc.queueKnown) return doc.pools;
-  // The queue is unknown: nothing launches anywhere, whatever each pool last said.
+  // The queue is unknown: nothing launches anywhere, whatever each pool last said — except pools
+  // already paused or draining keep their explicit reason / code instead of being clobbered.
   const since = doc.queueUnknownSince ?? doc.checkedAt;
   const out: Record<string, PoolStart> = {};
   for (const [id, p] of Object.entries(doc.pools)) {
-    out[id] = p.state === "paused" ? p : {
+    const isDraining = p.draining != null || p.code === "draining" ||
+      p.hostState?.draining != null;
+    out[id] = p.state === "paused" || isDraining ? p : {
       ...p,
       state: "blocked",
       code: "queue-unknown",

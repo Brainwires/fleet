@@ -71,20 +71,32 @@ export interface DispatchFacts {
   readonly repoDefaultBranch?: string | null;
 }
 
-/** The verdict. */
-export interface ControlCheck {
-  /** `false`: refused, no dialog, `refusal` says why. */
-  readonly allowed: boolean;
-  readonly refusal?: string;
-  /** The dialog's main line: exactly what will happen. */
-  readonly message: string;
-  /** Who and where from (owner/repo, actor, fork status): the dialog's first detail line. */
-  readonly facts?: string;
-  /** Warnings shown under it. */
-  readonly warnings: readonly string[];
-  /** The confirm button's label. */
-  readonly confirmLabel: string;
-}
+/** The verdict: either refused (with a required refusal reason, no dialog) or allowed. */
+export type ControlCheck =
+  | {
+    readonly allowed: false;
+    readonly refusal: string;
+    /** The dialog's main line: exactly what will happen. */
+    readonly message: string;
+    /** Who and where from (owner/repo, actor, fork status): the dialog's first detail line. */
+    readonly facts?: string;
+    /** Warnings shown under it. */
+    readonly warnings: readonly string[];
+    /** The confirm button's label. */
+    readonly confirmLabel: string;
+  }
+  | {
+    readonly allowed: true;
+    readonly refusal?: undefined;
+    /** The dialog's main line: exactly what will happen. */
+    readonly message: string;
+    /** Who and where from (owner/repo, actor, fork status): the dialog's first detail line. */
+    readonly facts?: string;
+    /** Warnings shown under it. */
+    readonly warnings: readonly string[];
+    /** The confirm button's label. */
+    readonly confirmLabel: string;
+  };
 
 const RELEASE = /^rel\//;
 

@@ -31,6 +31,7 @@ import type { GhJobList, GhRun } from "./github-types.ts";
 import type { Poller } from "./poller.ts";
 import { type RunnersClient, toJsonRun } from "./runners-api.ts";
 import { resolvePoolId } from "./pools.ts";
+import { onSettingsApplied } from "./settings.ts";
 
 /** The OS confirm dialog (denext's `host.confirm`). */
 export type ConfirmFn = (o: {
@@ -75,14 +76,26 @@ export interface ControlDeps {
 const DRY_RUN = "Dry run (test build): nothing will be sent, whichever button you press.";
 const DRY_DONE = "Dry run: nothing was sent.";
 
-/** A control's outcome, for the page. */
+/** A control's outcome, for the page: succeeded, refused by guardrails, cancelled, or failed. */
 export type ControlResult =
   | { readonly ok: true; readonly message: string }
   | {
     readonly ok: false;
+    readonly refused: true;
+    readonly cancelled?: undefined;
     readonly message: string;
-    readonly refused?: boolean;
-    readonly cancelled?: boolean;
+  }
+  | {
+    readonly ok: false;
+    readonly cancelled: true;
+    readonly refused?: undefined;
+    readonly message: string;
+  }
+  | {
+    readonly ok: false;
+    readonly refused?: undefined;
+    readonly cancelled?: undefined;
+    readonly message: string;
   };
 
 const obj = (
@@ -196,7 +209,7 @@ async function runAction(
   };
   if (!check.allowed) {
     await deps.log({ ...base, sev: "warn", kind: "action", text: `refused: ${check.refusal}` });
-    return { ok: false, refused: true, message: check.refusal! };
+    return { ok: false, refused: true, message: check.refusal };
   }
   if (!(await ask(deps, check, gh.canWrite ? [] : [NO_TOKEN]))) {
     return { ok: false, cancelled: true, message: "Not done." };
@@ -236,6 +249,13 @@ export interface DispatchWorkflow {
 
 const workflowCache = new Map<string, { at: number; list: DispatchWorkflow[] }>();
 const WORKFLOW_CACHE_MS = 10 * 60_000;
+
+/** Drop all cached dispatchable workflow lists (called when settings or auth change). */
+export function clearWorkflowCache(): void {
+  workflowCache.clear();
+}
+
+onSettingsApplied(() => clearWorkflowCache());
 
 function b64(text: string): string {
   const bin = atob(text.replace(/\s/g, ""));
@@ -314,7 +334,7 @@ async function dispatch(
   const base = { repo: c.repo, workflow: wf.name, job: null, url: null, branch: c.ref };
   if (!check.allowed) {
     await deps.log({ ...base, sev: "warn", kind: "action", text: `refused: ${check.refusal}` });
-    return { ok: false, refused: true, message: check.refusal! };
+    return { ok: false, refused: true, message: check.refusal };
   }
   if (!(await ask(deps, check, gh.canWrite ? [] : [NO_TOKEN]))) {
     return { ok: false, cancelled: true, message: "Not done." };

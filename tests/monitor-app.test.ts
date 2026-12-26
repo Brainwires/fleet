@@ -177,7 +177,27 @@ Deno.test("alerts: no notification for the past, a silenced or flapping alert, o
   const silenced = parsed({ id: 2, silenced: true });
   const flapping = parsed({ id: 3, flapping: true });
   assertEquals(alertNotifications([old, silenced, flapping], seen, started, NOW, true), []);
-  assertEquals(seen.size, 3, "marked seen all the same");
+  // Only the pre-startup alert is permanently marked seen; silenced/flapping stay eligible once lifted.
+  assertEquals(seen.size, 1);
+  // Once silence expires or flapping clears while still firing, the desktop notification fires once.
+  const lifted = alertNotifications(
+    [parsed({ id: 2, silenced: false }), parsed({ id: 3, flapping: false })],
+    seen,
+    started,
+    NOW + 60_000,
+    true,
+  );
+  assertEquals(lifted.map((n) => n.key), ["monitor:2:firing", "monitor:3:firing"]);
+  assertEquals(
+    alertNotifications(
+      [parsed({ id: 2, silenced: false }), parsed({ id: 3, flapping: false })],
+      seen,
+      started,
+      NOW + 61_000,
+      true,
+    ),
+    [],
+  );
   // Off: marked seen, so turning it back on doesn't replay them.
   const seen2 = new Map<string, number>();
   const fresh = parsed({ id: 4 });

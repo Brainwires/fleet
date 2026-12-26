@@ -93,12 +93,18 @@ export interface ApiError {
   readonly details?: Readonly<Record<string, unknown>>;
 }
 
-/** An answer: the status (0 when there was none), the JSON body, and the error when it failed. */
-export interface ApiResponse {
-  readonly status: number;
-  readonly json: unknown;
-  readonly error: ApiError | null;
-}
+/** An answer: discriminated on `error` (`null` on success, {@linkcode ApiError} on failure). */
+export type ApiResponse =
+  | {
+    readonly status: number;
+    readonly json: unknown;
+    readonly error: null;
+  }
+  | {
+    readonly status: number;
+    readonly json: unknown;
+    readonly error: ApiError;
+  };
 
 /** The client. */
 export interface RunnersClient {

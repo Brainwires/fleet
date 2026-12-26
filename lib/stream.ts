@@ -259,13 +259,17 @@ export function frame(m: WireMessage, format: "json" | "line", sse: boolean): st
   return `${id}event: ${m.type}\ndata: ${payload}\n\n`;
 }
 
+/** Explicit client lifecycle: replaying buffered live msgs, live streaming, or closed. */
+type StreamClientPhase =
+  | { readonly state: "replaying"; readonly pending: WireMessage[] }
+  | { readonly state: "live" }
+  | { readonly state: "closed" };
+
 interface Client {
   readonly req: StreamRequest;
   readonly sink: StreamSink;
   readonly sse: boolean;
-  /** Replay done: live messages go straight out (before, they wait in `pending`). */
-  ready: boolean;
-  pending: WireMessage[];
+  phase: StreamClientPhase;
   /** The last event `seq` sent (live messages at or below it are a replay's duplicates). */
   sentSeq: number;
   dropped: { count: number; first: number | null; last: number | null } | null;
@@ -334,6 +338,8 @@ export function createStream(deps: StreamDeps) {
   const wsMax = deps.wsMaxBuffered ?? WS_MAX_BUFFERED;
   const maxReplay = deps.maxReplay ?? MAX_REPLAY;
   const clients = new Set<Client>();
+  /** WebSocket handshakes that passed `maxClients` and await `onopen` (prevents upgrade TOCTOU). */
+  let pendingWs = 0;
   let beat: ReturnType<typeof setInterval> | null = null;
   let stopped = false;
   const enc = new TextEncoder();
@@ -349,6 +355,7 @@ export function createStream(deps: StreamDeps) {
   };
 
   const write = (c: Client, m: WireMessage) => {
+    if (c.phase.state === "closed") return;
     try {
       c.sink.write(frame(m, c.req.format, c.sse));
     } catch {
@@ -356,29 +363,38 @@ export function createStream(deps: StreamDeps) {
     }
   };
 
+  /** Flush any accumulated `dropped` summary if the sink has room. */
+  const flushDropped = (c: Client): boolean => {
+    if (!c.dropped) return true;
+    if (!c.sink.canSend()) return false;
+    const d: WireDropped = {
+      type: "dropped",
+      count: c.dropped.count,
+      first_seq: c.dropped.first,
+      last_seq: c.dropped.last,
+    };
+    c.dropped = null;
+    write(c, d);
+    return true;
+  };
+
   /** Send now, or drop when the client lags (it hears how many once it has room again). */
   const push = (c: Client, m: WireMessage) => {
+    if (c.phase.state !== "live") return;
     if (m.type === "event" && m.seq <= c.sentSeq) return;
     if (!c.sink.canSend()) return drop(c, m);
-    if (c.dropped) {
-      const d: WireDropped = {
-        type: "dropped",
-        count: c.dropped.count,
-        first_seq: c.dropped.first,
-        last_seq: c.dropped.last,
-      };
-      c.dropped = null;
-      write(c, d);
-    }
+    flushDropped(c);
+    if (c.phase.state !== "live") return;
     write(c, m);
     if (m.type === "event") c.sentSeq = m.seq;
   };
 
   const deliver = (c: Client, m: WireMessage) => {
+    if (c.phase.state === "closed") return;
     if (!matches(c.req.filter, m)) return;
-    if (c.ready) return push(c, m);
-    if (c.pending.length >= maxQueue) return drop(c, m);
-    c.pending.push(m);
+    if (c.phase.state === "live") return push(c, m);
+    if (c.phase.pending.length >= maxQueue) return drop(c, m);
+    c.phase.pending.push(m);
   };
 
   const heartbeat = () => {
@@ -399,6 +415,7 @@ export function createStream(deps: StreamDeps) {
   };
 
   function remove(c: Client): void {
+    c.phase = { state: "closed" };
     if (!clients.delete(c)) return;
     try {
       c.sink.close();
@@ -416,14 +433,19 @@ export function createStream(deps: StreamDeps) {
    * live messages. Live messages that arrive during the replay wait and are de-duplicated by `seq`.
    * `null` when the stream is full or stopped.
    */
-  function connect(sink: StreamSink, req: StreamRequest, sse: boolean): Client | null {
-    if (stopped || clients.size >= deps.maxClients) return null;
+  function connect(
+    sink: StreamSink,
+    req: StreamRequest,
+    sse: boolean,
+    hasWsReservation = false,
+  ): Client | null {
+    const reserved = hasWsReservation ? Math.max(0, pendingWs - 1) : pendingWs;
+    if (stopped || clients.size + reserved >= deps.maxClients) return null;
     const c: Client = {
       req,
       sink,
       sse,
-      ready: false,
-      pending: [],
+      phase: { state: "replaying", pending: [] },
       sentSeq: req.sinceSeq ?? deps.lastSeq(),
       dropped: null,
     };
@@ -448,6 +470,8 @@ export function createStream(deps: StreamDeps) {
         } catch {
           events = [];
         }
+        // Re-check connection immediately after the async replay before emitting anything.
+        if (c.phase.state !== "replaying" || !clients.has(c)) return;
         const first = events[0]?.seq;
         if (first !== undefined && req.sinceSeq + 1 < first) {
           write(c, { type: "gap", from_seq: req.sinceSeq + 1, to_seq: first - 1 });
@@ -455,7 +479,7 @@ export function createStream(deps: StreamDeps) {
         let n = 0;
         for (let i = 0; i < events.length; i++) {
           const e = events[i];
-          if (!clients.has(c)) return;
+          if (c.phase.state !== "replaying" || !clients.has(c)) return;
           if (e.seq <= c.sentSeq) continue;
           const m = wireEvent(e);
           if (!matches(req.filter, m)) {
@@ -478,10 +502,31 @@ export function createStream(deps: StreamDeps) {
           write(c, m);
         }
       }
-      c.ready = true;
-      const held = c.pending;
-      c.pending = [];
-      for (const m of held) push(c, m);
+      if (c.phase.state !== "replaying" || !clients.has(c)) return;
+      const held = c.phase.pending;
+      // Preserve sequence order: messages in `held` preceded any overflow recorded in `c.dropped`,
+      // so flush `held` first and then merge/emit the overflow after them.
+      const overflow = c.dropped;
+      c.dropped = null;
+      c.phase = { state: "live" };
+      for (const m of held) {
+        if (c.phase.state !== "live") return;
+        push(c, m);
+      }
+      if (overflow && c.phase.state === "live") {
+        // `push(c, m)` may have populated `c.dropped` if the sink backed up during flush.
+        const current = (c as { dropped: Client["dropped"] }).dropped;
+        if (current) {
+          c.dropped = {
+            count: current.count + overflow.count,
+            first: current.first ?? overflow.first,
+            last: overflow.last ?? current.last,
+          };
+        } else {
+          c.dropped = overflow;
+          flushDropped(c);
+        }
+      }
     })();
     return c;
   }
@@ -534,10 +579,24 @@ export function createStream(deps: StreamDeps) {
     if ((req.headers.get("upgrade") ?? "").toLowerCase() !== "websocket") {
       return text(426, "upgrade required: websocket", { upgrade: "websocket" });
     }
-    if (stopped || clients.size >= deps.maxClients) {
+    if (stopped || clients.size + pendingWs >= deps.maxClients) {
       return text(503, "too many clients", { "retry-after": "10" });
     }
-    const { socket, response } = Deno.upgradeWebSocket(req, { idleTimeout: 0 });
+    pendingWs++;
+    let reserved = true;
+    const releaseReservation = () => {
+      if (!reserved) return;
+      reserved = false;
+      pendingWs = Math.max(0, pendingWs - 1);
+    };
+    let upgraded: Deno.WebSocketUpgrade;
+    try {
+      upgraded = Deno.upgradeWebSocket(req, { idleTimeout: 0 });
+    } catch (err) {
+      releaseReservation();
+      throw err;
+    }
+    const { socket, response } = upgraded;
     let client: Client | null = null;
     const sink: StreamSink = {
       canSend: () => socket.readyState === WebSocket.OPEN && socket.bufferedAmount < wsMax,
@@ -553,10 +612,13 @@ export function createStream(deps: StreamDeps) {
       },
     };
     socket.onopen = () => {
-      client = connect(sink, r, false);
+      const had = reserved;
+      client = connect(sink, r, false, had);
+      releaseReservation();
       if (!client) socket.close(1013, "too many clients");
     };
     const gone = () => {
+      releaseReservation();
       if (client) remove(client);
     };
     socket.onclose = gone;

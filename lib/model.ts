@@ -184,6 +184,8 @@ export interface Snapshot {
   /** The last poll: ok, or what went wrong (never the token). */
   readonly poll: {
     readonly ok: boolean;
+    /** Explicit poll lifecycle (`never-polled` before the first poll finishes, then `ok` or `failing`). */
+    readonly status?: "never-polled" | "ok" | "failing";
     readonly message: string;
     readonly lastSuccessAt: number | null;
     readonly intervalMs: number;

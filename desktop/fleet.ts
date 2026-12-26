@@ -206,12 +206,23 @@ function start(host: DesktopExtensionHost): void {
   if (demo) machines = demoMachinesStream(demo);
   else startLive(service, host, dir);
   host.onAppQuit(async () => {
+    appQuitting = true;
+    hooksGen++;
+    streamGen++;
     service?.stop();
     machines?.stop();
     clearTimeout(machinesPending);
     stopSpool?.();
+    stopSpool = undefined;
+    streamUnsub?.();
+    streamUnsub = undefined;
     stateWatch?.stop();
-    await Promise.all([receiver?.stop(), service?.flushHistory(), streamListener?.stop()]);
+    const r = receiver;
+    receiver = null;
+    const sl = streamListener;
+    streamListener = null;
+    stream = null;
+    await Promise.all([r?.stop(), service?.flushHistory(), sl?.stop()]);
   });
 }
 
@@ -273,20 +284,37 @@ function hostDeps(host: DesktopExtensionHost, dir: string): ServiceDeps {
 /** The machines stream's pending write of the agents' file (cleared on quit). */
 let machinesPending: ReturnType<typeof setTimeout> | undefined;
 
+/** Set true once `onAppQuit` starts so in-flight async startup (hooks/stream) closes immediately. */
+let appQuitting = false;
+
 /**
  * What a normal launch runs beside the service: webhooks, the event stream, the scheduler's state
- * files and the machines stream.
+ * files and the machines stream. All four live-reload on `service.onSettings(...)` without restart.
  */
 function startLive(service: FleetService, host: DesktopExtensionHost, dir: string): void {
-  // Webhooks follow the startup settings (a change applies at the next launch).
-  void service.settingsReady().then(() => startHooks(service, dir), () => {});
-  // The loopback event stream follows the startup settings too.
-  void service.settingsReady().then(() => startStream(service, dir), () => {});
-  // The runner scheduler's state files, watched: the pool cards follow each of its ticks within a
-  // second (no poll, no GitHub request). Re-armed when the settings change its paths.
+  // Webhooks, loopback stream, and scheduler file watch start once startup settings load, and
+  // live-reload whenever settings change.
   void service.settingsReady().then(() => {
+    if (appQuitting) return;
+    void syncHooks(service, dir);
+    void syncStream(service, dir);
     startStateWatch(service);
-    service.onSettings(() => startStateWatch(service));
+    service.onSettings((next, previous) => {
+      if (appQuitting) return;
+      startStateWatch(service);
+      if (JSON.stringify(next.webhooks) !== JSON.stringify(previous.webhooks)) {
+        void syncHooks(service, dir);
+      }
+      if (JSON.stringify(next.stream) !== JSON.stringify(previous.stream)) {
+        void syncStream(service, dir);
+      }
+      if (
+        JSON.stringify(next.integrations.machines ?? null) !==
+          JSON.stringify(previous.integrations.machines ?? null)
+      ) {
+        machines?.reload?.();
+      }
+    });
   }, () => {});
   // Machines (hardware telemetry per machine): the stream follows the settings as they are now, so
   // setting the integration up needs no restart. The page is told of each change; agents read
@@ -328,7 +356,11 @@ function startLive(service: FleetService, host: DesktopExtensionHost, dir: strin
       } catch {
         // No page subscribed: it reads the view when it opens.
       }
-      if (!view.configured) return;
+      if (!view.configured) {
+        clearTimeout(machinesPending);
+        if (machinesSaved > 0) saveMachines(view);
+        return;
+      }
       if (view.alerts) {
         // Paused in the tray: marked seen all the same, so resuming doesn't replay them.
         const on = settings().notifications.monitorAlerts !== false &&
@@ -377,29 +409,55 @@ function startStateWatch(s: FleetService): void {
 
 let receiver: Receiver | null = null;
 let stopSpool: (() => void) | undefined;
+let hooksGen = 0;
+let hooksCfgKey = "";
+
+/** Stop any active webhook listener or spool tail cleanly. */
+async function stopHooksRuntime(): Promise<void> {
+  stopSpool?.();
+  stopSpool = undefined;
+  const r = receiver;
+  receiver = null;
+  if (r) await r.stop().catch(() => {});
+}
 
 /**
  * GitHub webhooks, when the settings turn them on and this machine has what they need (the secret;
  * the endpoint's launchd job when one is required): deliveries feed the same state and log as
- * polling, which then only reconciles.
+ * polling, which then only reconciles. Live-reloads when webhook settings change and guards
+ * against app quit racing async startup.
  */
-async function startHooks(s: FleetService, dataDir: string): Promise<void> {
+async function syncHooks(s: FleetService, dataDir: string): Promise<void> {
   const cfg = s.settings().webhooks;
-  if (!cfg.enabled) return;
+  const key = JSON.stringify(cfg);
+  if (key === hooksCfgKey && (receiver || stopSpool || !cfg.enabled)) return;
+  const gen = ++hooksGen;
+  hooksCfgKey = key;
+  await stopHooksRuntime();
+  if (appQuitting || gen !== hooksGen) return;
+  if (!cfg.enabled) {
+    s.setHooksEnabled(false);
+    return;
+  }
   const why = await hooksUnavailable(cfg, extHost?.secureStore);
+  if (appQuitting || gen !== hooksGen) return;
   if (why) {
     console.warn(`fleet: hooks: off (${why})`);
+    s.setHooksEnabled(false);
     return;
   }
   const secret = await readHookSecret(cfg, extHost?.secureStore);
+  if (appQuitting || gen !== hooksGen) return;
   if (!secret) {
     console.warn("fleet: hooks: the webhook secret is unreadable or shorter than 32 characters");
+    s.setHooksEnabled(false);
     return;
   }
   const spoolDir = spoolDirOf(cfg, dataDir);
   // The ids already spooled: a replay of one after a restart is still a duplicate.
   const seen = await recentSpoolIds(spoolDir).catch(() => []);
-  receiver = startReceiver(secret, {
+  if (appQuitting || gen !== hooksGen) return;
+  const started = startReceiver(secret, {
     onDelivery: (d) => void s.applyHook(d),
     onVerified: (_event, at) => s.hookVerified(at),
     onReject: (why) => console.warn(`fleet: hooks: rejected ${why}`),
@@ -409,12 +467,21 @@ async function startHooks(s: FleetService, dataDir: string): Promise<void> {
     spoolDir,
     clockOffset: () => s.github()?.client.clockOffset() ?? 0,
   });
-  if (receiver) {
+  if (started) {
+    if (appQuitting || gen !== hooksGen) {
+      await started.stop().catch(() => {});
+      return;
+    }
+    receiver = started;
     s.setHooksEnabled(true, "listener");
     return void s.backfill();
   }
   // The port is held by the standalone receiver (a service, or `denext task hooks`): read its spool.
   const tail = await tailSpool((d) => void s.applyHook(d), spoolDir, undefined, seen);
+  if (appQuitting || gen !== hooksGen) {
+    tail?.stop();
+    return;
+  }
   if (tail) {
     stopSpool = tail.stop;
     // Start from the spool's newest delivery, not "no delivery yet": the receiver has been live
@@ -432,6 +499,9 @@ async function startHooks(s: FleetService, dataDir: string): Promise<void> {
 
 let stream: FleetStream | null = null;
 let streamListener: StreamListener | null = null;
+let streamUnsub: (() => void) | undefined;
+let streamGen = 0;
+let streamCfgKey = "";
 /** The last event `seq` handed to the stream. */
 let streamSeq = 0;
 
@@ -441,14 +511,30 @@ function publishToStream(events: readonly FleetEvent[]): void {
   stream?.publish(events);
 }
 
+/** Stop any active loopback event stream cleanly. */
+async function stopStreamRuntime(): Promise<void> {
+  streamUnsub?.();
+  streamUnsub = undefined;
+  stream = null;
+  const sl = streamListener;
+  streamListener = null;
+  if (sl) await sl.stop().catch(() => {});
+}
+
 /**
  * The loopback event stream for agents and monitors (settings `stream`): 127.0.0.1 only, the
  * per-install token in the data folder, `fleet-stream.json` saying the port. A taken port leaves
- * Fleet running without it.
+ * Fleet running without it. Live-reloads when stream settings change and guards against app quit.
  */
-async function startStream(s: FleetService, dataDir: string): Promise<void> {
+async function syncStream(s: FleetService, dataDir: string): Promise<void> {
   const cfg = s.settings().stream;
-  if (!cfg.enabled || stream) return;
+  const key = JSON.stringify(cfg);
+  if (key === streamCfgKey && (stream || !cfg.enabled)) return;
+  const gen = ++streamGen;
+  streamCfgKey = key;
+  await stopStreamRuntime();
+  if (appQuitting || gen !== streamGen) return;
+  if (!cfg.enabled) return;
   let token: string;
   try {
     token = await ensureStreamToken(dataDir);
@@ -456,6 +542,7 @@ async function startStream(s: FleetService, dataDir: string): Promise<void> {
     console.warn(`fleet: stream: off (the token file: ${errName(err)})`);
     return;
   }
+  if (appQuitting || gen !== streamGen) return;
   const lastSeq = () => Math.max(streamSeq, s.snapshot().eventSeq);
   const st = createStream({
     token,
@@ -470,6 +557,10 @@ async function startStream(s: FleetService, dataDir: string): Promise<void> {
     console.warn(`fleet: stream: 127.0.0.1:${cfg.port} is taken; no event stream`);
     return;
   }
+  if (appQuitting || gen !== streamGen) {
+    await listener.stop().catch(() => {});
+    return;
+  }
   stream = st;
   streamListener = listener;
   await writeStreamState(dataDir, {
@@ -477,9 +568,10 @@ async function startStream(s: FleetService, dataDir: string): Promise<void> {
     pid: Deno.pid,
     started_at: new Date().toISOString(),
   }).catch((err) => console.warn(`fleet: stream: fleet-stream.json: ${errName(err)}`));
+  if (appQuitting || gen !== streamGen) return;
   // Webhook state changes (live / stale / off) are stream messages too (not journaled).
   let hooksWas = s.snapshot().hooks?.state ?? "off";
-  s.onChange((snap) => {
+  streamUnsub = s.onChange((snap) => {
     const now = snap.hooks?.state ?? "off";
     if (now === hooksWas) return;
     st.publishHooks(now, hooksWas);

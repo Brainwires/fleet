@@ -15,9 +15,8 @@ export const JOB_LOG_CACHE = 8;
 /** Lines the page gets at most for one log. */
 export const LOG_LINES_MAX = 60_000;
 
-/** What the log viewer shows. */
-export interface LogView {
-  readonly kind: "runner" | "github";
+/** Fields shared by runner and GitHub log views. */
+interface LogViewBase {
   readonly title: string;
   /** Redacted lines (ANSI colour codes kept; the viewer renders them as colours). */
   readonly lines: readonly string[];
@@ -34,6 +33,29 @@ export interface LogView {
   readonly file?: string;
   readonly jobId?: number;
   readonly note?: string;
+}
+
+/** A runner launcher log view (supports byte-range paging and live tailing). */
+export interface RunnerLogViewBase extends LogViewBase {
+  readonly kind: "runner";
+}
+
+/** A GitHub Actions job log view (supports `##[group]` folding). */
+export interface GitHubLogView extends LogViewBase {
+  readonly kind: "github";
+}
+
+/** What the log viewer shows: discriminated on `kind` (`"runner"` | `"github"`). */
+export type LogView = RunnerLogViewBase | GitHubLogView;
+
+/** Type guard for runner launcher log views. */
+export function isRunnerLogView(v: LogView): v is RunnerLogViewBase {
+  return v.kind === "runner";
+}
+
+/** Type guard for GitHub Actions job log views. */
+export function isGitHubLogView(v: LogView): v is GitHubLogView {
+  return v.kind === "github";
 }
 
 /** A refusal or failure, said plainly. */

@@ -143,9 +143,11 @@ export function createWindowManager(host: WindowHost, hooks: WindowHooks = {}): 
     watched.add(w.id);
     w.onClosed(() => {
       watched.delete(w.id);
-      // The last one gone: no Dock icon while only the tray runs.
-      if (!host.find()) host.setActivationPolicy?.("accessory");
-      hooks.onClosed?.();
+      // The last one gone: no Dock icon while only the tray runs, and only then notify onClosed.
+      if (!host.find()) {
+        host.setActivationPolicy?.("accessory");
+        hooks.onClosed?.();
+      }
       changed();
     });
   };

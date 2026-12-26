@@ -10,7 +10,12 @@
 
 import type { GhRunner } from "./github-types.ts";
 import type { PoolHealthDoc } from "./health.ts";
-import { onSettingsApplied, type RunnerHostRule, settings } from "./settings.ts";
+import {
+  type FleetSettings,
+  onSettingsApplied,
+  type RunnerHostRule,
+  settings,
+} from "./settings.ts";
 
 export type { RunnerHostRule } from "./settings.ts";
 
@@ -111,10 +116,15 @@ export function setPools(defs: readonly PoolDef[]): void {
   byLabel = firstByLabel(defs);
 }
 
-// New settings: back to their seed list until the next poll derives the live one.
-onSettingsApplied(() => {
+const poolSettingsKey = (s: FleetSettings): string =>
+  JSON.stringify([s.owners, s.pools.healthVariable, s.integrations.runnerScheduler]);
+
+// New settings that actually change pool/owner configuration: switch to their seed list.
+// Do NOT wipe `runnerIndex` here out from under active jobs before `Poller.resetRepos()` /
+// `pollNow()` reconciles (otherwise intermediate snapshots misclassify live self-hosted jobs).
+onSettingsApplied((next, previous) => {
+  if (poolSettingsKey(next) === poolSettingsKey(previous)) return;
   setPools(seedPools());
-  runnerIndex = new Map();
 });
 
 /** Whether another pool shares this pool's label. */

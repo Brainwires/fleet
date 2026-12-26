@@ -236,14 +236,25 @@ export type HooksState = "live" | "stale" | "off";
 
 /** No delivery for this long: stale (and polling reconciles at once if runs are active). */
 export const HOOKS_STALE_MS = 10 * 60_000;
-/** The hooks' state now. */
+/**
+ * The hooks' state now. On cold boot (`lastDeliveryAt === null`), webhooks are considered `"live"`
+ * during the initial {@linkcode HOOKS_STALE_MS} grace window (measured from `enabledAt` when
+ * supplied) instead of falsely reporting `"stale"` before any delivery has had time to arrive.
+ */
 export function hooksState(
   enabled: boolean,
   lastDeliveryAt: number | null,
   now: number,
+  enabledAt?: number | null,
 ): HooksState {
   if (!enabled) return "off";
-  return lastDeliveryAt !== null && now - lastDeliveryAt < HOOKS_STALE_MS ? "live" : "stale";
+  if (lastDeliveryAt !== null) {
+    return now - lastDeliveryAt < HOOKS_STALE_MS ? "live" : "stale";
+  }
+  if (enabledAt !== undefined && enabledAt !== null) {
+    return now - enabledAt < HOOKS_STALE_MS ? "live" : "stale";
+  }
+  return "live";
 }
 
 /** A payload's repository full name, if it is a string. */

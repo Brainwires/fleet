@@ -193,6 +193,16 @@ export interface ConfigShow {
   readonly lastChange: ChangeRecord | null;
 }
 
+/** Known lifecycle states of a runner-config change record (open-ended for forward-compat). */
+export type ChangeState =
+  | "verifying"
+  | "applied"
+  | "rolled-back"
+  | "rollback-failed"
+  | "failed"
+  | ""
+  | (string & Record<never, never>);
+
 /** One change of the helper's history (`--status`, `--history`, `last_change`). */
 export interface ChangeRecord {
   readonly id: string;
@@ -201,7 +211,7 @@ export interface ChangeRecord {
   readonly via: string;
   readonly changes: readonly ValueChange[];
   /** `verifying`, `applied`, `rolled-back`, `rollback-failed`, `failed`, or `""`. */
-  readonly state: string;
+  readonly state: ChangeState;
   readonly result: string;
   readonly revertOf: string | null;
   readonly generationAfter: string;

@@ -207,6 +207,7 @@ export function runProvenance(
   repo: string,
   run: GhRun,
   repoDefault?: string | null,
+  synthetic = false,
 ): RunProvenance {
   const event = run.event ?? "";
   const own = run.repository?.full_name ?? repo;
@@ -227,14 +228,21 @@ export function runProvenance(
     fork,
     forkOwner,
     untrusted: fork || event === "pull_request_target",
-    defaultBranch: protectedName && !fork && !PR_EVENTS.has(event),
+    // A synthetic placeholder synthesized from `workflow_job` lacks `head_repository` and `event`,
+    // so it is never trusted as a default-branch run until hydrated by `workflow_run` or a poll.
+    defaultBranch: !synthetic && protectedName && !fork && !PR_EVENTS.has(event),
   };
 }
+
+/** Whether an active run is hydrated from `workflow_run`/REST or synthesized from `workflow_job`. */
+export type ActiveRunState = "hydrated" | "synthetic-from-job";
 
 /** A run being watched, with its repo. */
 export interface ActiveRun {
   readonly repo: string;
   readonly run: GhRun;
+  /** Absent or `"hydrated"`: real run payload; `"synthetic-from-job"`: placeholder until hydrated. */
+  readonly origin?: ActiveRunState;
 }
 
 /**
@@ -251,7 +259,7 @@ export type UsualLookup = (
 /** A run's group header. */
 function runHeader(a: ActiveRun): Omit<RunGroup, "jobs" | "pendingJobs"> {
   const branch = a.run.head_branch ?? "";
-  const p = runProvenance(a.repo, a.run);
+  const p = runProvenance(a.repo, a.run, undefined, a.origin === "synthetic-from-job");
   return {
     id: a.run.id,
     repo: a.repo,

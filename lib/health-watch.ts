@@ -23,7 +23,7 @@
 
 import type { AgentPoolStart, AgentSnapshot } from "./agent-snapshot.ts";
 import { HEALTH_RECOVER_HOLD_MS } from "./events.ts";
-import type { HealthMemo, NewEvent } from "./events.ts";
+import type { HealthMemo, HealthProblemState, NewEvent } from "./events.ts";
 import { healthIsPaused, poolStatus } from "./pool-status.ts";
 
 /** A capacity-policy block is a problem only once jobs have waited this long behind it. */
@@ -196,11 +196,26 @@ export function poolsBlind(cur: readonly HealthProblem[]): boolean {
   return cur.some((p) => BLINDING.has(p.key));
 }
 
+/** Resolve a memo's explicit hold state (upgrading legacy `clearedAt`-only memos cleanly). */
+function holdOf(was: HealthMemo): HealthProblemState {
+  if (was.hold) return was.hold;
+  if (was.clearedAt !== undefined) {
+    return {
+      phase: "clearing",
+      clearedAt: was.clearedAt,
+      unblindClearMs: 0,
+      lastCheckedAt: was.clearedAt,
+    };
+  }
+  return { phase: "active" };
+}
+
 /**
  * Diff the problems now against the memo of those last reported: the transitions, and the memo to
  * keep. A problem whose signature is unchanged reports nothing (its text may say other numbers).
  * While the pools are blind (a stale snapshot, failing polls, an unreadable pool-health variable:
- * {@linkcode poolsBlind}), a pool problem missing now is kept as it was, never a false RECOVERED.
+ * {@linkcode poolsBlind}), a pool problem missing now is kept as it was and blind time NEVER
+ * counts toward {@linkcode HEALTH_RECOVER_HOLD_MS} (no false RECOVERED on the first unblind tick).
  */
 export function healthTransitions(
   prev: Readonly<Record<string, HealthMemo>>,
@@ -214,7 +229,7 @@ export function healthTransitions(
     const was = prev[p.key];
     if (was && was.sig === p.sig) {
       // still (or again, within the hold) the same problem: no event, and any pending clear is off
-      next[p.key] = was.clearedAt === undefined
+      next[p.key] = was.clearedAt === undefined && was.hold === undefined
         ? was
         : { sig: was.sig, sev: was.sev, text: was.text, since: was.since };
       continue;
@@ -235,19 +250,76 @@ export function healthTransitions(
   }
   for (const [key, was] of Object.entries(prev)) {
     if (next[key]) continue;
+    const hold = holdOf(was);
     if (blind && key.startsWith("pool ")) {
-      next[key] = was;
+      // Freeze any pending recovery hold while blind so blind time never counts toward the hold.
+      if (hold.phase === "clearing") {
+        next[key] = {
+          sig: was.sig,
+          sev: was.sev,
+          text: was.text,
+          since: was.since,
+          clearedAt: hold.clearedAt,
+          hold: {
+            phase: "clearing",
+            clearedAt: hold.clearedAt,
+            unblindClearMs: hold.unblindClearMs,
+            lastCheckedAt: null,
+          },
+        };
+      } else {
+        next[key] = was;
+      }
       continue;
     }
     // Gone. A capacity block (`warn`: the VM limit, the Intel-first hold) is held for
-    // HEALTH_RECOVER_HOLD_MS before its RECOVERED, timed to when it first went: it flips back and
-    // forth while VMs boot. A real fault (`bad`: down, disk, unreachable) recovers at once.
-    if (was.sev === "warn" && key.startsWith("pool ") && was.clearedAt === undefined) {
-      next[key] = { ...was, clearedAt: now };
-      continue;
-    }
-    if (was.clearedAt !== undefined && now - was.clearedAt < HEALTH_RECOVER_HOLD_MS) {
-      next[key] = was;
+    // HEALTH_RECOVER_HOLD_MS of *unblind* clear time before its RECOVERED, timed to when it first
+    // went: it flips back and forth while VMs boot. A real fault (`bad`: down, disk, unreachable)
+    // recovers at once.
+    if (was.sev === "warn" && key.startsWith("pool ")) {
+      if (hold.phase === "active") {
+        next[key] = {
+          sig: was.sig,
+          sev: was.sev,
+          text: was.text,
+          since: was.since,
+          clearedAt: now,
+          hold: {
+            phase: "clearing",
+            clearedAt: now,
+            unblindClearMs: 0,
+            lastCheckedAt: now,
+          },
+        };
+        continue;
+      }
+      const delta = hold.lastCheckedAt !== null ? Math.max(0, now - hold.lastCheckedAt) : 0;
+      const unblindClearMs = hold.unblindClearMs + delta;
+      if (unblindClearMs < HEALTH_RECOVER_HOLD_MS) {
+        next[key] = {
+          sig: was.sig,
+          sev: was.sev,
+          text: was.text,
+          since: was.since,
+          clearedAt: hold.clearedAt,
+          hold: {
+            phase: "clearing",
+            clearedAt: hold.clearedAt,
+            unblindClearMs,
+            lastCheckedAt: now,
+          },
+        };
+        continue;
+      }
+      transitions.push({
+        key,
+        pool: key.slice(5),
+        outcome: "recovered",
+        sev: "ok",
+        text: "recovered",
+        was: was.text,
+        lasted_ms: Math.max(0, hold.clearedAt - was.since),
+      });
       continue;
     }
     transitions.push({
@@ -257,7 +329,7 @@ export function healthTransitions(
       sev: "ok",
       text: "recovered",
       was: was.text,
-      lasted_ms: Math.max(0, (was.clearedAt ?? now) - was.since),
+      lasted_ms: Math.max(0, (hold.phase === "clearing" ? hold.clearedAt : now) - was.since),
     });
   }
   return { next, transitions };

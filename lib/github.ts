@@ -319,6 +319,7 @@ export function createGitHubClient(options: GitHubClientOptions): GitHubClient {
           await res.body?.cancel();
           notModified++;
           failures = 0;
+          backoff = null;
           return { body: hit.body as T, cached: true, next: hit.next };
         }
         if (res.status === 401) {
@@ -344,6 +345,9 @@ export function createGitHubClient(options: GitHubClientOptions): GitHubClient {
       });
     },
     post(path: string, body?: unknown, opts?: RequestOptions): Promise<number> {
+      if (backoff !== null && now() < backoff) {
+        return Promise.reject(new GitHubError("backing off", 0, "backoff"));
+      }
       if (!path.startsWith("/repos/")) {
         return Promise.reject(new GitHubError("refusing that path", 0, "http"));
       }
@@ -373,6 +377,9 @@ export function createGitHubClient(options: GitHubClientOptions): GitHubClient {
           // 202 / 204: no body.
         }
         if (res.status === 401) throw new GitHubError("the token was refused (401)", 401, "auth");
+        if (res.status === 429 || (res.status === 403 && isRateLimited(res.headers, detail))) {
+          throw backOff(res.headers, res.status, API + path);
+        }
         if (!res.ok) {
           throw new GitHubError(
             `HTTP ${res.status}${detail ? `: ${detail}` : ""}`,
@@ -380,6 +387,8 @@ export function createGitHubClient(options: GitHubClientOptions): GitHubClient {
             "http",
           );
         }
+        failures = 0;
+        backoff = null;
         return res.status;
       });
     },
@@ -451,6 +460,7 @@ export function createGitHubClient(options: GitHubClientOptions): GitHubClient {
         let text = new TextDecoder().decode(bytes);
         if (truncated) text = text.slice(text.indexOf("\n") + 1); // a partial first line
         failures = 0;
+        backoff = null;
         return { text, truncated, bytes: total };
       });
     },
