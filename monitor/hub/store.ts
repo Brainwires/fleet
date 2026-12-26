@@ -12,16 +12,41 @@ import type { AgentInfo } from "../shared/protocol.ts";
 import type { Sample } from "../shared/sample.ts";
 import type { Severity } from "./config.ts";
 
-export interface AgentRow {
+export type AgentAuthStatus =
+  | { readonly status: "active"; readonly publicKey: string }
+  | { readonly status: "revoked"; readonly revokedAt: number };
+
+interface AgentRowBase {
   readonly id: string;
-  /** The raw Ed25519 public key, base64url; "" once revoked. */
-  readonly publicKey: string;
   readonly name: string;
   readonly info: AgentInfo | null;
   readonly enrolledAt: number;
   /** The hub's time of the last accepted push (the enroll until then). */
   readonly lastAt: number;
-  readonly revokedAt: number | null;
+}
+
+export interface ActiveAgentRow extends AgentRowBase {
+  readonly auth?: { readonly status: "active"; readonly publicKey: string };
+  /** The raw Ed25519 public key, base64url. */
+  readonly publicKey: string;
+  readonly revokedAt: null;
+}
+
+export interface RevokedAgentRow extends AgentRowBase {
+  readonly auth?: { readonly status: "revoked"; readonly revokedAt: number };
+  /** Always "" once revoked. */
+  readonly publicKey: "";
+  readonly revokedAt: number;
+}
+
+export type AgentRow = ActiveAgentRow | RevokedAgentRow;
+
+/** Single canonical view of whether an agent may authenticate (never splits `publicKey` vs `revokedAt`). */
+export function agentAuthStatus(a: AgentRow): AgentAuthStatus {
+  if (a.revokedAt !== null || a.publicKey === "") {
+    return { status: "revoked", revokedAt: a.revokedAt ?? a.lastAt };
+  }
+  return { status: "active", publicKey: a.publicKey };
 }
 
 export interface JoinTokenRow {
@@ -71,25 +96,35 @@ export interface Delivery {
   readonly error?: string;
 }
 
-export interface AlertRow {
+interface AlertRowBase {
   readonly id: number;
   readonly rule: string;
   readonly host: string;
   /** `host`, or `host/volume` for a per-volume metric. */
   readonly key: string;
-  readonly state: AlertState;
   readonly severity: Severity;
   readonly metric: string | null;
   readonly value: number | null;
   readonly message: string;
   readonly startedAt: number;
-  readonly resolvedAt: number | null;
   readonly ackedBy: string | null;
   readonly ackedAt: number | null;
   readonly flapping: boolean;
   readonly notifiedAt: number | null;
   readonly deliveries: readonly Delivery[];
 }
+
+export interface FiringAlertRow extends AlertRowBase {
+  readonly state: "firing";
+  readonly resolvedAt: null;
+}
+
+export interface ResolvedAlertRow extends AlertRowBase {
+  readonly state: "resolved";
+  readonly resolvedAt: number;
+}
+
+export type AlertRow = FiringAlertRow | ResolvedAlertRow;
 
 export interface SilenceRow {
   readonly id: number;
@@ -278,7 +313,9 @@ export class Store {
       }
       const id = tok.name ?? args.name;
       const existing = this.agent(id);
-      if (existing && existing.revokedAt === null) return { ok: false, error: "name_taken" };
+      if (existing && agentAuthStatus(existing).status === "active") {
+        return { ok: false, error: "name_taken" };
+      }
       this.stmt("UPDATE join_tokens SET used_at = ? WHERE hash = ?").run(args.now, args.tokenHash);
       this.stmt(
         `INSERT OR REPLACE INTO agents(id, public_key, name, info_json, enrolled_at, last_at, revoked_at)
@@ -297,14 +334,28 @@ export class Store {
         info = null;
       }
     }
-    return {
+    const publicKey = text(r.public_key);
+    const base: AgentRowBase = {
       id: text(r.id),
-      publicKey: text(r.public_key),
       name: text(r.name),
       info,
       enrolledAt: int(r.enrolled_at),
       lastAt: int(r.last_at),
-      revokedAt: r.revoked_at === null ? null : int(r.revoked_at),
+    };
+    if (r.revoked_at !== null || publicKey === "") {
+      const revokedAt = r.revoked_at === null ? base.lastAt : int(r.revoked_at);
+      return {
+        ...base,
+        auth: { status: "revoked", revokedAt },
+        publicKey: "",
+        revokedAt,
+      };
+    }
+    return {
+      ...base,
+      auth: { status: "active", publicKey },
+      publicKey,
+      revokedAt: null,
     };
   }
 
@@ -562,24 +613,34 @@ export class Store {
     } catch {
       deliveries = [];
     }
-    return {
+    const base: AlertRowBase = {
       id: int(r.id),
       rule: text(r.rule),
       host: text(r.host),
       key: text(r.key),
-      state: r.state === "resolved" ? "resolved" : "firing",
       severity:
         (r.severity === "critical" || r.severity === "info" ? r.severity : "warning") as Severity,
       metric: r.metric === null ? null : text(r.metric),
       value: num(r.value),
       message: text(r.message),
       startedAt: int(r.started_at),
-      resolvedAt: r.resolved_at === null ? null : int(r.resolved_at),
       ackedBy: r.acked_by === null ? null : text(r.acked_by),
       ackedAt: r.acked_at === null ? null : int(r.acked_at),
       flapping: int(r.flapping) === 1,
       notifiedAt: r.notified_at === null ? null : int(r.notified_at),
       deliveries,
+    };
+    if (r.state === "resolved") {
+      return {
+        ...base,
+        state: "resolved",
+        resolvedAt: r.resolved_at === null ? base.startedAt : int(r.resolved_at),
+      };
+    }
+    return {
+      ...base,
+      state: "firing",
+      resolvedAt: null,
     };
   }
 
@@ -593,7 +654,7 @@ export class Store {
     message: string;
     startedAt: number;
     flapping: boolean;
-  }): AlertRow {
+  }): FiringAlertRow {
     const r = this.stmt(
       `INSERT INTO alerts(rule, host, key, state, severity, metric, value, message, started_at, flapping)
        VALUES (?, ?, ?, 'firing', ?, ?, ?, ?, ?, ?)`,
@@ -608,7 +669,7 @@ export class Store {
       a.startedAt,
       a.flapping ? 1 : 0,
     );
-    return this.alert(int(r.lastInsertRowid))!;
+    return this.alert(int(r.lastInsertRowid)) as FiringAlertRow;
   }
 
   alert(id: number): AlertRow | null {
@@ -640,10 +701,14 @@ export class Store {
     this.stmt("UPDATE alerts SET flapping = ? WHERE id = ?").run(flapping ? 1 : 0, id);
   }
 
-  /** Acknowledge; the alert, or null when there is none. */
-  ackAlert(id: number, by: string, at: number): AlertRow | null {
-    this.stmt("UPDATE alerts SET acked_by = ?, acked_at = ? WHERE id = ?").run(by, at, id);
-    return this.alert(id);
+  /** Acknowledge a firing alert; returns the updated alert, or null when missing or already resolved. */
+  ackAlert(id: number, by: string, at: number): FiringAlertRow | null {
+    const r = this.stmt(
+      "UPDATE alerts SET acked_by = ?, acked_at = ? WHERE id = ? AND state = 'firing'",
+    ).run(by, at, id);
+    if (int(r.changes) !== 1) return null;
+    const updated = this.alert(id);
+    return updated && updated.state === "firing" ? updated : null;
   }
 
   addDelivery(id: number, d: Delivery): void {
@@ -653,10 +718,11 @@ export class Store {
     this.stmt("UPDATE alerts SET deliveries_json = ? WHERE id = ?").run(JSON.stringify(list), id);
   }
 
-  firingAlerts(): AlertRow[] {
+  firingAlerts(): FiringAlertRow[] {
     return (this.stmt("SELECT * FROM alerts WHERE state = 'firing' ORDER BY started_at DESC")
       .all() as Row[])
-      .map((r) => this.toAlert(r));
+      .map((r) => this.toAlert(r))
+      .filter((a): a is FiringAlertRow => a.state === "firing");
   }
 
   /** Alerts by state, newest first: `resolved` ones only since `resolvedSince`. */

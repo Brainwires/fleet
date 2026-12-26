@@ -27,7 +27,7 @@ import {
 } from "../shared/protocol.ts";
 import type { Sample } from "../shared/sample.ts";
 import { generateAgentKeys, importPrivateKey, signRequest } from "../shared/sign.ts";
-import type { AgentState, PushResult } from "./state.ts";
+import type { EnrolledAgentState, PendingAgentState, PushResult } from "./state.ts";
 
 // ---- transport ----
 
@@ -100,8 +100,15 @@ const enc = new TextEncoder();
 export interface JoinDeps {
   fetch: typeof fetch;
   now(): number;
-  /** Writes the state file (0600). */
-  saveState(s: AgentState): Promise<void>;
+  /**
+   * Stages the pending identity to a sibling path (0600) before enroll so an unwritable folder
+   * fails before the single-use token is spent, without overwriting an existing enrolled state.
+   */
+  stagePending?(s: PendingAgentState): Promise<void>;
+  /** Commits the enrolled state file atomically (0600) after hub enrollment succeeds. */
+  saveState(s: EnrolledAgentState): Promise<void>;
+  /** Best-effort cleanup of the staged pending file when enrollment fails. */
+  discardPending?(): Promise<void>;
 }
 
 export interface JoinOptions {
@@ -113,12 +120,13 @@ export interface JoinOptions {
 }
 
 /** Joins the hub: the enrolled state, or the hub's (or the network's) error. */
-export async function join(d: JoinDeps, o: JoinOptions): Promise<AgentState | HubError> {
+export async function join(d: JoinDeps, o: JoinOptions): Promise<EnrolledAgentState | HubError> {
   const hub = checkHubUrl(o.hub, o.allowHttp);
   if ("error" in hub) return { status: null, error: "invalid", message: hub.error };
   const keys = await generateAgentKeys();
-  const state: AgentState = {
+  const pending: PendingAgentState = {
     v: 1,
+    status: "pending-enroll",
     agentId: o.name,
     hub: hub.url,
     privateKey: keys.privatePkcs8,
@@ -127,7 +135,7 @@ export async function join(d: JoinDeps, o: JoinOptions): Promise<AgentState | Hu
     enrolled: false,
     joinedAt: d.now(),
   };
-  await d.saveState(state);
+  await d.stagePending?.(pending);
   const body: EnrollRequest = {
     token: o.token,
     publicKey: keys.publicKey,
@@ -143,11 +151,20 @@ export async function join(d: JoinDeps, o: JoinOptions): Promise<AgentState | Hu
       redirect: "error",
     });
   } catch (e) {
+    await d.discardPending?.().catch(() => {});
     return { status: null, error: "network", message: (e as Error).message };
   }
-  if (!res.ok) return await hubError(res);
+  if (!res.ok) {
+    await d.discardPending?.().catch(() => {});
+    return await hubError(res);
+  }
   const a = await res.json() as EnrollAnswer;
-  const done = { ...state, agentId: a.agentId ?? o.name, enrolled: true };
+  const done: EnrolledAgentState = {
+    ...pending,
+    status: "enrolled",
+    agentId: a.agentId ?? o.name,
+    enrolled: true,
+  };
   await d.saveState(done);
   return done;
 }
@@ -233,6 +250,19 @@ export function pushBody(
   }
 }
 
+export type PusherPhase =
+  | {
+    readonly status: "active";
+    readonly failures: number;
+    readonly nextPushAt: number;
+    readonly inFlight: boolean;
+  }
+  | {
+    readonly status: "stopped";
+    readonly reason: string;
+    readonly at: number;
+  };
+
 /**
  * Pushes the buffer to the hub. `tick()` is called by the run loop (every second or so): it does
  * nothing until the next push is due (`pushIntervalS` after a success, the backoff after a failure).
@@ -240,15 +270,29 @@ export function pushBody(
 export class Pusher {
   readonly buffer = new SampleBuffer();
   pushIntervalS = DEFAULT_PUSH_INTERVAL_S;
-  failures = 0;
-  nextAt = 0;
-  stopped: string | null = null;
   lastPush: PushResult | null = null;
+  #phase: PusherPhase = { status: "active", failures: 0, nextPushAt: 0, inFlight: false };
   #info: AgentInfo | null = null;
   #sentInfo: string | null = null;
   #key: CryptoKey | null = null;
 
-  constructor(private readonly state: AgentState, private readonly d: PusherDeps) {}
+  constructor(private readonly state: EnrolledAgentState, private readonly d: PusherDeps) {}
+
+  get phase(): PusherPhase {
+    return this.#phase;
+  }
+
+  get failures(): number {
+    return this.#phase.status === "active" ? this.#phase.failures : 0;
+  }
+
+  get nextAt(): number {
+    return this.#phase.status === "active" ? this.#phase.nextPushAt : Infinity;
+  }
+
+  get stopped(): string | null {
+    return this.#phase.status === "stopped" ? this.#phase.reason : null;
+  }
 
   /** The current agent info: sent with the next push when it differs from what the hub has. */
   setInfo(info: AgentInfo): void {
@@ -256,88 +300,111 @@ export class Pusher {
   }
 
   add(s: Sample): void {
+    if (this.#phase.status !== "active") return;
     this.buffer.add(s, this.d.now());
   }
 
   /** Pushes when due; answers whether a push was attempted. */
   async tick(): Promise<boolean> {
-    if (this.stopped || this.d.now() < this.nextAt) return false;
+    if (
+      this.#phase.status !== "active" || this.#phase.inFlight ||
+      this.d.now() < this.#phase.nextPushAt
+    ) {
+      return false;
+    }
     await this.pushNow();
     return true;
   }
 
-  /** One push attempt of the oldest buffered samples (nothing while the buffer is empty). */
+  /** One push attempt of the oldest buffered samples (nothing while empty, stopped, or in flight). */
   async pushNow(): Promise<PushResult | null> {
-    if (this.stopped) return null;
-    const now = this.d.now();
-    this.buffer.prune(now);
-    const infoText = this.#info ? JSON.stringify(this.#info) : null;
-    const sendInfo = infoText !== null && infoText !== this.#sentInfo;
-    if (!this.buffer.size) {
-      this.nextAt = now + 1_000; // the next sample is on its way: look again shortly
-      return null;
-    }
-    if (!this.#key) {
-      this.#key = await importPrivateKey(this.state.privateKey);
-      if (!this.#key) {
-        return this.#stop("the state file's private key can't be read; join again");
-      }
-    }
-    const { body, count } = pushBody(
-      this.buffer.peek(MAX_SAMPLES_PER_PUSH),
-      sendInfo ? this.#info! : undefined,
-    );
-    const ep = endpoint(this.state.hub, PUSH_PATH);
-    const headers = await signRequest(this.state.agentId, this.#key, "POST", ep.path, body, now);
-    let res: Response;
+    if (this.#phase.status !== "active" || this.#phase.inFlight) return null;
+    this.#phase = { ...this.#phase, inFlight: true };
     try {
-      res = await this.d.fetch(ep.url, {
-        method: "POST",
-        headers: { ...headers, "content-type": "application/json" },
-        body: body as BodyInit,
-        redirect: "error",
-      });
-    } catch (e) {
-      return this.#failed({ status: null, error: "network", message: (e as Error).message });
-    }
-    if (res.ok) {
-      let a: Partial<PushAnswer> = {};
-      try {
-        a = await res.json();
-      } catch {
-        // A 200 without a body: the samples were taken.
+      const now = this.d.now();
+      this.buffer.prune(now);
+      const infoText = this.#info ? JSON.stringify(this.#info) : null;
+      const sendInfo = infoText !== null && infoText !== this.#sentInfo;
+      if (!this.buffer.size) {
+        this.#phase = { ...this.#phase, nextPushAt: now + 1_000, inFlight: false };
+        return null;
       }
-      this.buffer.shift(count);
-      if (sendInfo) this.#sentInfo = infoText;
-      const iv = Number(a.pushIntervalS);
-      if (Number.isFinite(iv) && iv > 0) this.pushIntervalS = Math.min(3600, Math.max(1, iv));
-      this.failures = 0;
-      // More waiting (after an outage): go again at once, else at the hub's interval.
-      this.nextAt = this.buffer.size ? now : now + this.pushIntervalS * 1000;
-      return this.#report({ at: now, ok: true, status: res.status, accepted: a.accepted ?? count });
+      if (!this.#key) {
+        this.#key = await importPrivateKey(this.state.privateKey);
+        if (!this.#key) {
+          return this.#stop("the state file's private key can't be read; join again");
+        }
+      }
+      const { body, count } = pushBody(
+        this.buffer.peek(MAX_SAMPLES_PER_PUSH),
+        sendInfo ? this.#info! : undefined,
+      );
+      const ep = endpoint(this.state.hub, PUSH_PATH);
+      const headers = await signRequest(this.state.agentId, this.#key, "POST", ep.path, body, now);
+      let res: Response;
+      try {
+        res = await this.d.fetch(ep.url, {
+          method: "POST",
+          headers: { ...headers, "content-type": "application/json" },
+          body: body as BodyInit,
+          redirect: "error",
+        });
+      } catch (e) {
+        return this.#failed({ status: null, error: "network", message: (e as Error).message });
+      }
+      if (res.ok) {
+        let a: Partial<PushAnswer> = {};
+        try {
+          a = await res.json();
+        } catch {
+          // A 200 without a body: the samples were taken.
+        }
+        this.buffer.shift(count);
+        if (sendInfo) this.#sentInfo = infoText;
+        const iv = Number(a.pushIntervalS);
+        if (Number.isFinite(iv) && iv > 0) this.pushIntervalS = Math.min(3600, Math.max(1, iv));
+        // More waiting (after an outage): go again at once, else at the hub's interval.
+        this.#phase = {
+          status: "active",
+          failures: 0,
+          nextPushAt: this.buffer.size ? now : now + this.pushIntervalS * 1000,
+          inFlight: false,
+        };
+        return this.#report({
+          at: now,
+          ok: true,
+          status: res.status,
+          accepted: a.accepted ?? count,
+        });
+      }
+      const err = await hubError(res);
+      if (res.status === 401 && FATAL_ERRORS.has(err.error)) {
+        return this.#stop(`the hub answered ${err.error}: ${err.message}`, err);
+      }
+      if (res.status === 400 || res.status === 413) {
+        // The hub will never take this batch: drop it rather than stall the buffer behind it.
+        this.buffer.shift(count);
+        this.d.log(`push rejected (${res.status} ${err.error}): ${count} samples dropped`);
+      }
+      return this.#failed(err);
+    } finally {
+      if (this.#phase.status === "active" && this.#phase.inFlight) {
+        this.#phase = { ...this.#phase, inFlight: false };
+      }
     }
-    const err = await hubError(res);
-    if (res.status === 401 && FATAL_ERRORS.has(err.error)) {
-      return this.#stop(`the hub answered ${err.error}: ${err.message}`, err);
-    }
-    if (res.status === 400 || res.status === 413) {
-      // The hub will never take this batch: drop it rather than stall the buffer behind it.
-      this.buffer.shift(count);
-      this.d.log(`push rejected (${res.status} ${err.error}): ${count} samples dropped`);
-    }
-    return this.#failed(err);
   }
 
   #failed(err: HubError): PushResult {
-    this.failures++;
-    const wait = backoffMs(this.failures, this.d.random);
-    this.nextAt = this.d.now() + wait;
+    const failures = (this.#phase.status === "active" ? this.#phase.failures : 0) + 1;
+    const wait = backoffMs(failures, this.d.random);
+    const at = this.d.now();
+    this.#phase = { status: "active", failures, nextPushAt: at + wait, inFlight: false };
     this.d.log(
       `push failed (${err.status ?? "no answer"} ${err.error}: ${err.message}); ` +
         `${this.buffer.size} buffered, retrying in ${Math.round(wait / 1000)} s`,
     );
     return this.#report({
-      at: this.d.now(),
+      at,
       ok: false,
       status: err.status,
       error: `${err.error}: ${err.message}`,
@@ -345,10 +412,11 @@ export class Pusher {
   }
 
   #stop(why: string, err?: HubError): PushResult {
-    this.stopped = why;
+    const at = this.d.now();
+    this.#phase = { status: "stopped", reason: why, at };
     this.d.log(`pushing stopped: ${why}. Run \`fleet-agent join\` again to rejoin.`);
     return this.#report({
-      at: this.d.now(),
+      at,
       ok: false,
       status: err?.status ?? null,
       error: err ? `${err.error}: ${err.message}` : why,

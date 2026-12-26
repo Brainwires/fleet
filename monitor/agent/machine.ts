@@ -50,10 +50,21 @@ export async function run(
       stderr: "piped",
       signal: AbortSignal.timeout(timeoutMs),
     }).output();
-    if (out.signal) return null; // killed at the timeout
+    if (out.signal) return { code: -1, stdout: "", stderr: "", error: "timeout" };
     return { code: out.code, stdout: dec.decode(out.stdout), stderr: dec.decode(out.stderr) };
-  } catch {
-    return null;
+  } catch (e) {
+    if (e instanceof Deno.errors.NotFound) {
+      return { code: -1, stdout: "", stderr: "", error: "not_found" };
+    }
+    if (e instanceof DOMException && (e.name === "TimeoutError" || e.name === "AbortError")) {
+      return { code: -1, stdout: "", stderr: "", error: "timeout" };
+    }
+    return {
+      code: -1,
+      stdout: "",
+      stderr: e instanceof Error ? e.message : String(e),
+      error: "error",
+    };
   }
 }
 
@@ -151,6 +162,13 @@ export const stateFs: StateFs = {
   chmod: (path, mode) => Deno.chmod(path, mode),
   rename: (from, to) => Deno.rename(from, to),
   mkdir: (path, mode) => Deno.mkdir(path, { recursive: true, mode }),
+  async remove(path) {
+    try {
+      await Deno.remove(path);
+    } catch (e) {
+      if (!(e instanceof Deno.errors.NotFound)) throw e;
+    }
+  },
 };
 
 export function applyDeps(log: (line: string) => void): ApplyDeps {

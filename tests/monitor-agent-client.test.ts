@@ -21,13 +21,18 @@ import { runAgent } from "../monitor/agent/run.ts";
 import {
   type AgentState,
   type AgentStatus,
+  commitPendingState,
   defaultStateDir,
+  type EnrolledAgentState,
   parseState,
+  PENDING_STATE_FILE,
+  type PendingAgentState,
   readState,
+  removePendingState,
   sanitizeName,
   STATE_FILE,
   statusText,
-  writeState,
+  writePendingState,
 } from "../monitor/agent/state.ts";
 import { stateFs } from "../monitor/agent/machine.ts";
 import { emptySample, type Prober } from "../monitor/agent/probes/common.ts";
@@ -125,11 +130,12 @@ function fakeHub(): FakeHub {
   return hub;
 }
 
-async function enrolledState(hub: FakeHub): Promise<AgentState> {
+async function enrolledState(hub: FakeHub): Promise<EnrolledAgentState> {
   const k = await generateAgentKeys();
   hub.publicKey = k.publicKey;
   return {
     v: 1,
+    status: "enrolled",
     agentId: "web-1",
     hub: hub.url,
     privateKey: k.privatePkcs8,
@@ -208,18 +214,24 @@ Deno.test("join: refuses http:// to another host without --allow-http, before an
 
 // ---- join and the state file ----
 
-Deno.test("join: state written 0600 before enroll and again after; a bad token is the hub's 401", async () => {
+Deno.test("join: pending staged 0600 before enroll, committed atomically after; a bad token preserves prior identity", async () => {
   const hub = fakeHub();
   const dir = await Deno.makeTempDir();
   try {
-    const saved: AgentState[] = [];
+    const staged: PendingAgentState[] = [];
+    const saved: EnrolledAgentState[] = [];
     const deps = {
       fetch,
       now: () => 1_000,
-      saveState: async (s: AgentState) => {
-        saved.push(s);
-        await writeState(stateFs, Deno.build.os, `${dir}/state`, s);
+      stagePending: async (s: PendingAgentState) => {
+        staged.push(s);
+        await writePendingState(stateFs, Deno.build.os, `${dir}/state`, s);
       },
+      saveState: async (s: EnrolledAgentState) => {
+        saved.push(s);
+        await commitPendingState(stateFs, Deno.build.os, `${dir}/state`, s);
+      },
+      discardPending: () => removePendingState(stateFs, Deno.build.os, `${dir}/state`),
     };
     const r = await join(deps, {
       hub: hub.url,
@@ -229,8 +241,9 @@ Deno.test("join: state written 0600 before enroll and again after; a bad token i
       allowHttp: false,
     });
     assert(!("error" in r), JSON.stringify(r));
-    assertEquals(saved.map((s) => s.enrolled), [false, true]);
-    assertEquals(hub.publicKey, saved[0].publicKey);
+    assertEquals(staged.map((s) => s.enrolled), [false]);
+    assertEquals(saved.map((s) => s.enrolled), [true]);
+    assertEquals(hub.publicKey, staged[0].publicKey);
     const back = await readState(stateFs, Deno.build.os, `${dir}/state`);
     assert(back && typeof back !== "string");
     assertEquals(back.agentId, "web-1");
@@ -239,6 +252,7 @@ Deno.test("join: state written 0600 before enroll and again after; a bad token i
       const st = await Deno.stat(`${dir}/state/${STATE_FILE}`);
       assertEquals((st.mode ?? 0) & 0o777, 0o600);
     }
+    const originalKey = back.privateKey;
     const bad = await join(deps, {
       hub: hub.url,
       token: `fj_${"B".repeat(43)}`,
@@ -248,6 +262,16 @@ Deno.test("join: state written 0600 before enroll and again after; a bad token i
     });
     assert("error" in bad);
     assertEquals([bad.status, bad.error], [401, "invalid_token"]);
+    // Failed re-join MUST NOT clobber the existing enrolled agent.json or leave a pending file behind!
+    const preserved = await readState(stateFs, Deno.build.os, `${dir}/state`);
+    assert(preserved && typeof preserved !== "string");
+    assert(preserved.enrolled);
+    assertEquals(preserved.privateKey, originalKey);
+    assertEquals(
+      await stateFs.readTextFile(`${dir}/state/${PENDING_STATE_FILE}`),
+      null,
+      "pending file cleaned up after failed join",
+    );
   } finally {
     await hub.close();
     await Deno.remove(dir, { recursive: true });
@@ -582,5 +606,174 @@ Deno.test("run: refuses an unfinished join or no state", async () => {
   assertStringIncludes(
     await runAgent({ ...deps, loadState: () => Promise.resolve(half) }),
     "didn't finish",
+  );
+});
+
+Deno.test("B-10: parseState accepts legacy enrolled boolean and join preserves identity on 409/network", async () => {
+  const k = await generateAgentKeys();
+  const legacy = parseState(JSON.stringify({
+    v: 1,
+    agentId: "web-1",
+    hub: "https://monitor.example.com",
+    privateKey: k.privatePkcs8,
+    publicKey: k.publicKey,
+    allowHttp: false,
+    enrolled: true,
+    joinedAt: 123,
+  }));
+  assert(typeof legacy !== "string");
+  assertEquals([legacy.enrolled, legacy.status], [true, "enrolled"]);
+
+  const dir = await Deno.makeTempDir();
+  try {
+    const stateDir = `${dir}/state`;
+    await commitPendingState(stateFs, Deno.build.os, stateDir, legacy as EnrolledAgentState);
+    const joinDeps = (f: typeof fetch) => ({
+      fetch: f,
+      now: () => 2_000,
+      stagePending: (s: PendingAgentState) =>
+        writePendingState(stateFs, Deno.build.os, stateDir, s),
+      saveState: (s: EnrolledAgentState) => commitPendingState(stateFs, Deno.build.os, stateDir, s),
+      discardPending: () => removePendingState(stateFs, Deno.build.os, stateDir),
+    });
+    // 409 name_taken preserves existing enrolled identity.
+    const conflict = await join(
+      joinDeps(() =>
+        Promise.resolve(
+          new Response(JSON.stringify({ ok: false, error: "name_taken", message: "taken" }), {
+            status: 409,
+          }),
+        )
+      ),
+      {
+        hub: "https://monitor.example.com",
+        token: TOKEN,
+        name: "web-1",
+        info: INFO,
+        allowHttp: false,
+      },
+    );
+    assert("error" in conflict && conflict.error === "name_taken");
+    const after409 = await readState(stateFs, Deno.build.os, stateDir);
+    assert(after409 && typeof after409 !== "string" && after409.enrolled);
+    assertEquals(after409.privateKey, k.privatePkcs8);
+
+    // Network error preserves existing enrolled identity too.
+    const netErr = await join(
+      joinDeps(() => Promise.reject(new Error("connection refused"))),
+      {
+        hub: "https://monitor.example.com",
+        token: TOKEN,
+        name: "web-1",
+        info: INFO,
+        allowHttp: false,
+      },
+    );
+    assert("error" in netErr && netErr.error === "network");
+    const afterNet = await readState(stateFs, Deno.build.os, stateDir);
+    assert(afterNet && typeof afterNet !== "string" && afterNet.enrolled);
+    assertEquals(afterNet.privateKey, k.privatePkcs8);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("B-15: Pusher single-flight pushNow guard and PusherPhase transitions", async () => {
+  let fetchCalls = 0;
+  let releaseFetch!: () => void;
+  const slowFetch: typeof fetch = () => {
+    fetchCalls++;
+    return new Promise<Response>((resolve) => {
+      releaseFetch = () =>
+        resolve(new Response(JSON.stringify({ ok: true, pushIntervalS: 10, accepted: 1 })));
+    });
+  };
+  const k = await generateAgentKeys();
+  const st: EnrolledAgentState = {
+    v: 1,
+    status: "enrolled",
+    agentId: "web-1",
+    hub: "https://monitor.example.com",
+    privateKey: k.privatePkcs8,
+    publicKey: k.publicKey,
+    allowHttp: false,
+    enrolled: true,
+    joinedAt: 0,
+  };
+  let now = 1_800_000_000_000;
+  const p = new Pusher(st, {
+    fetch: slowFetch,
+    now: () => now,
+    random: () => 0.5,
+    log: () => {},
+  });
+  p.add(sampleAt(now));
+  const first = p.pushNow();
+  // Yield until fetch is in flight.
+  await new Promise((r) => setTimeout(r, 10));
+  assertEquals(p.phase.status, "active");
+  assert(p.phase.status === "active" && p.phase.inFlight);
+  // Second concurrent pushNow and tick are skipped while inFlight.
+  assertEquals(await p.pushNow(), null);
+  assertFalse(await p.tick());
+  assertEquals(fetchCalls, 1);
+
+  releaseFetch();
+  const res = await first;
+  assert(res && res.ok && res.accepted === 1);
+  assert(p.phase.status === "active" && !p.phase.inFlight);
+  now += 10_000;
+});
+
+Deno.test("B-15: runAgent ignores in-flight samples after stop and reloads hub/agentId changes", async () => {
+  let now = 1_800_000_000_000;
+  const t0 = now;
+  const pushedHubs: string[] = [];
+  const fakeFetch: typeof fetch = (url, init) => {
+    pushedHubs.push(String(url));
+    const v = JSON.parse(new TextDecoder().decode(init!.body as Uint8Array));
+    return Promise.resolve(
+      new Response(JSON.stringify({ ok: true, pushIntervalS: 10, accepted: v.samples.length })),
+    );
+  };
+  const k = await generateAgentKeys();
+  let state: EnrolledAgentState = {
+    v: 1,
+    status: "enrolled",
+    agentId: "web-1",
+    hub: "https://hub-a.example.com",
+    privateKey: k.privatePkcs8,
+    publicKey: k.publicKey,
+    allowHttp: false,
+    enrolled: true,
+    joinedAt: 0,
+  };
+  const stop = new AbortController();
+  const prober = fakeProber(() => now);
+  const sleep = async (ms: number) => {
+    await new Promise((r) => setTimeout(r, 0));
+    now += ms;
+    // Same privateKey, but hub and agentId changed!
+    if (now - t0 === 60_000) {
+      state = { ...state, hub: "https://hub-b.example.com", agentId: "web-2" };
+    }
+    if (now - t0 >= 90_000) stop.abort();
+  };
+  const why = await runAgent({
+    prober,
+    loadState: () => Promise.resolve(state),
+    saveStatus: () => Promise.resolve(),
+    fetch: fakeFetch,
+    now: () => now,
+    random: () => 0.5,
+    log: () => {},
+    sleep,
+    signal: stop.signal,
+  });
+  assertEquals(why, "stopped");
+  assert(pushedHubs.some((u) => u.startsWith("https://hub-a.example.com/")));
+  assert(
+    pushedHubs.some((u) => u.startsWith("https://hub-b.example.com/")),
+    "reloaded when hub/agentId changed without key change",
   );
 });

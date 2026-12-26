@@ -130,22 +130,55 @@ export interface IdlePoolOut {
   readonly state: string;
 }
 
-/** What one step of the tracker saw. */
-export interface IdleView {
-  /** The condition holds now (maybe not for long enough yet). */
-  readonly holding: boolean;
+/** Explicit lifecycle phase of the idle condition. */
+export type IdlePhase =
+  | { readonly status: "busy" }
+  | { readonly status: "holding"; readonly idleSince: number | null; readonly dueAt: number }
+  | {
+    readonly status: "triggered";
+    readonly idlePools: readonly string[];
+    readonly idleSince: number;
+    readonly dueAt: number | null;
+  };
+
+interface IdleViewBase {
   /** The watched pools idle now, however long. */
   readonly idleNow: readonly string[];
-  /** It has held for `idle_for_s`. */
-  readonly triggered: boolean;
-  /** The pools it triggered for (all watched in mode `all`; each pool idle long enough in `any`). */
-  readonly idlePools: readonly string[];
-  /** Since when the condition held for those pools (local ms), or `null`. */
-  readonly idleSince: number | null;
-  /** When it would trigger if nothing changes (local ms), or `null` (not holding / triggered). */
-  readonly dueAt: number | null;
   readonly pools: readonly IdlePoolOut[];
+  readonly phase: IdlePhase;
 }
+
+/** What one step of the tracker saw (discriminated on `status`: busy | holding | triggered). */
+export type IdleView =
+  | (IdleViewBase & {
+    readonly status: "busy";
+    /** The condition holds now (maybe not for long enough yet). */
+    readonly holding: false;
+    /** It has held for `idle_for_s`. */
+    readonly triggered: false;
+    /** The pools it triggered for (all watched in mode `all`; each pool idle long enough in `any`). */
+    readonly idlePools: readonly [];
+    /** Since when the condition held for those pools (local ms), or `null`. */
+    readonly idleSince: null;
+    /** When it would trigger if nothing changes (local ms), or `null` (not holding / triggered). */
+    readonly dueAt: null;
+  })
+  | (IdleViewBase & {
+    readonly status: "holding";
+    readonly holding: true;
+    readonly triggered: false;
+    readonly idlePools: readonly [];
+    readonly idleSince: number | null;
+    readonly dueAt: number;
+  })
+  | (IdleViewBase & {
+    readonly status: "triggered";
+    readonly holding: true;
+    readonly triggered: true;
+    readonly idlePools: readonly string[];
+    readonly idleSince: number;
+    readonly dueAt: number | null;
+  });
 
 /** Follows the idle condition across snapshots; one per waiter or watch. */
 export class IdleTracker {
@@ -199,7 +232,9 @@ export class IdleTracker {
       const holding = ws.length > 0 && idle.length === ws.length;
       if (!holding) {
         return {
-          holding,
+          status: "busy",
+          phase: { status: "busy" },
+          holding: false,
           idleNow,
           triggered: false,
           idlePools: [],
@@ -209,27 +244,75 @@ export class IdleTracker {
         };
       }
       const since = Math.max(...idle.map((p) => this.#since.get(p.id)!));
-      const triggered = now - since >= forMs;
+      if (now - since >= forMs) {
+        const idlePools = ws.map((p) => p.id);
+        return {
+          status: "triggered",
+          phase: { status: "triggered", idlePools, idleSince: since, dueAt: null },
+          holding: true,
+          idleNow,
+          triggered: true,
+          idlePools,
+          idleSince: since,
+          dueAt: null,
+          pools,
+        };
+      }
+      const dueAt = since + forMs;
       return {
-        holding,
+        status: "holding",
+        phase: { status: "holding", idleSince: since, dueAt },
+        holding: true,
         idleNow,
-        triggered,
-        idlePools: triggered ? ws.map((p) => p.id) : [],
+        triggered: false,
+        idlePools: [],
         idleSince: since,
-        dueAt: triggered ? null : since + forMs,
+        dueAt,
+        pools,
+      };
+    }
+    if (idle.length === 0) {
+      return {
+        status: "busy",
+        phase: { status: "busy" },
+        holding: false,
+        idleNow,
+        triggered: false,
+        idlePools: [],
+        idleSince: null,
+        dueAt: null,
         pools,
       };
     }
     const ready = idle.filter((p) => now - this.#since.get(p.id)! >= forMs);
     const waiting = idle.filter((p) => !ready.includes(p));
     const dues = waiting.map((p) => this.#since.get(p.id)! + forMs);
+    if (ready.length > 0) {
+      const idlePools = ready.map((p) => p.id);
+      const idleSince = Math.min(...ready.map((p) => this.#since.get(p.id)!));
+      const dueAt = dues.length ? Math.min(...dues) : null;
+      return {
+        status: "triggered",
+        phase: { status: "triggered", idlePools, idleSince, dueAt },
+        holding: true,
+        idleNow,
+        triggered: true,
+        idlePools,
+        idleSince,
+        dueAt,
+        pools,
+      };
+    }
+    const dueAt = Math.min(...dues);
     return {
-      holding: idle.length > 0,
+      status: "holding",
+      phase: { status: "holding", idleSince: null, dueAt },
+      holding: true,
       idleNow,
-      triggered: ready.length > 0,
-      idlePools: ready.map((p) => p.id),
-      idleSince: ready.length ? Math.min(...ready.map((p) => this.#since.get(p.id)!)) : null,
-      dueAt: dues.length ? Math.min(...dues) : null,
+      triggered: false,
+      idlePools: [],
+      idleSince: null,
+      dueAt,
       pools,
     };
   }

@@ -660,3 +660,70 @@ Deno.test("windows: the child is reused, restarted after it exits or hangs past 
   sh.close();
   assertFalse(log.some((l) => l.startsWith("spawn ") && l !== "spawn powershell"));
 });
+
+Deno.test("B-16: LinuxProber GPU backs off on transient timeout and recovers; only ENOENT is permanent absent", async () => {
+  let now = 1_000_000;
+  let gpuCalls = 0;
+  let gpuResponse: RunResult | null = { code: -1, stdout: "", stderr: "", error: "timeout" };
+  const d: ProbeDeps = {
+    readFile: () => Promise.resolve(null),
+    readDir: () => Promise.resolve(null),
+    run: (cmd) => {
+      if (cmd === "nvidia-smi") {
+        gpuCalls++;
+        return Promise.resolve(gpuResponse);
+      }
+      return Promise.resolve(null);
+    },
+    now: () => now,
+    log: () => {},
+    hostname: () => "gpu-1",
+    arch: "x86_64",
+  };
+  const p = createLinuxProber(d);
+  // First sample times out: enters 30s backoff, does NOT become permanently absent.
+  assertEquals((await p.sample()).gpu, null);
+  assertEquals(gpuCalls, 1);
+  // Within backoff window: skipped.
+  now += 10_000;
+  assertEquals((await p.sample()).gpu, null);
+  assertEquals(gpuCalls, 1);
+  // Past backoff window: retries and recovers when nvidia-smi answers again.
+  gpuResponse = ok("64\n");
+  now += 25_000;
+  assertEquals((await p.sample()).gpu, { pct: 64 });
+  assertEquals(gpuCalls, 2);
+
+  // Explicit not_found transitions permanently to absent.
+  gpuResponse = { code: -1, stdout: "", stderr: "", error: "not_found" };
+  now += 10_000;
+  assertEquals((await p.sample()).gpu, null);
+  assertEquals(gpuCalls, 3);
+  gpuResponse = ok("99\n");
+  now += 1_000_000;
+  assertEquals((await p.sample()).gpu, null);
+  assertEquals(gpuCalls, 3, "permanent absent stops polling nvidia-smi");
+});
+
+Deno.test("B-16: WinShell close() rejects queued requests cleanly without respawning PowerShell", async () => {
+  const log: string[] = [];
+  const d = {
+    ...fakeMachine({}, {}, {}),
+    spawnLines: (cmd: string) => {
+      log.push(`spawn ${cmd}`);
+      return fakeChild("hang", log);
+    },
+    delay: (_ms: number, _signal: AbortSignal) => new Promise<void>(() => {}),
+  } satisfies WinDeps;
+  const sh = new WinShell(d);
+  const first = sh.request("sample");
+  const queued = sh.request("info");
+  await new Promise((r) => setTimeout(r, 0));
+  assertEquals(sh.starts, 1);
+  sh.close();
+  assertEquals(sh.state.status, "closed");
+  await assertRejects(() => first, Error, "closed");
+  await assertRejects(() => queued, Error, "closed");
+  await assertRejects(() => sh.request("sample"), Error, "closed");
+  assertEquals(sh.starts, 1, "must never respawn PowerShell after close()");
+});

@@ -18,6 +18,8 @@ export interface RunResult {
   code: number;
   stdout: string;
   stderr: string;
+  /** Set when the command did not finish cleanly: missing binary (`not_found`), timed out, or spawn error. */
+  error?: "not_found" | "timeout" | "error";
 }
 
 /**
@@ -89,7 +91,7 @@ export async function guarded<T>(
 /** The text of a command, or throws (for `guarded`) when it didn't run or failed. */
 export async function runText(run: Run, cmd: string, args: string[], timeoutMs = PROBE_TIMEOUT_MS) {
   const r = await run(cmd, args, timeoutMs);
-  if (!r) throw new Error(`${cmd} didn't run (missing or timed out)`);
+  if (!r || r.error) throw new Error(`${cmd} didn't run (${r?.error ?? "missing or timed out"})`);
   if (r.code !== 0 && !r.stdout.trim()) {
     throw new Error(`${cmd} exited ${r.code}: ${r.stderr.trim().slice(0, 200)}`);
   }

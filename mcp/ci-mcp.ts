@@ -412,7 +412,6 @@ interface Watch {
   readonly expiresAt: number;
   readonly send: Send;
   last: (RunState | null)[];
-  fired: "failure" | "completed" | "expired" | null;
 }
 
 const LOG_LEVELS = [
@@ -441,6 +440,7 @@ export function createCiMcp(tools: CiTools, options: CiServerOptions = {}) {
   const ghEvery = options.ghEveryMs ?? GH_EVERY_MS;
   const deadlineMs = options.toolDeadlineMs ?? TOOL_DEADLINE_MS;
   const newId = options.newId ?? (() => crypto.randomUUID().slice(0, 8));
+  const serverAc = new AbortController();
   const inflight = new Map<string | number, AbortController>();
   const watches = new Map<string, Watch>();
   let logLevel: number | null = null;
@@ -455,7 +455,7 @@ export function createCiMcp(tools: CiTools, options: CiServerOptions = {}) {
 
   /** A watch reached its end: the notification (when asked for), then a notice per run. */
   async function fire(w: Watch, outcome: "failure" | "completed" | "expired") {
-    w.fired = outcome;
+    if (serverAc.signal.aborted || !watches.has(w.id)) return;
     watches.delete(w.id);
     const level = NOTIFY_LEVEL[outcome];
     if (w.notify && (logLevel === null || LOG_LEVELS.indexOf(level) >= logLevel)) {
@@ -467,6 +467,7 @@ export function createCiMcp(tools: CiTools, options: CiServerOptions = {}) {
       });
     }
     for (const s of noticeRuns(w.last, outcome)) {
+      if (serverAc.signal.aborted) return;
       await tools.notice({
         watch_id: w.id,
         owner: w.owner,
@@ -482,13 +483,16 @@ export function createCiMcp(tools: CiTools, options: CiServerOptions = {}) {
 
   /** One pass over the watches (a pass already running is awaited first, then a new one runs). */
   async function pass() {
+    if (serverAc.signal.aborted) return;
     for (const w of [...watches.values()]) {
-      w.last = await states(w.repo, w.runIds, ghEvery);
+      if (serverAc.signal.aborted || !watches.has(w.id)) break;
+      w.last = await states(w.repo, w.runIds, ghEvery, serverAc.signal);
+      if (serverAc.signal.aborted || !watches.has(w.id)) break;
       const v = verdict(w.last, w.until);
       if (v) await fire(w, v);
       else if (deps.now() >= w.expiresAt) await fire(w, "expired");
     }
-    if (watches.size === 0 && ticker !== null) {
+    if ((watches.size === 0 || serverAc.signal.aborted) && ticker !== null) {
       clearInterval(ticker);
       ticker = null;
     }
@@ -496,16 +500,20 @@ export function createCiMcp(tools: CiTools, options: CiServerOptions = {}) {
 
   let running: Promise<void> | null = null;
   async function tick(): Promise<void> {
+    if (serverAc.signal.aborted) return;
     while (running) await running.catch(() => {});
+    if (serverAc.signal.aborted) return;
     running = pass().finally(() => (running = null));
     await running;
   }
 
   async function watch(args: Json, send: Send) {
+    if (serverAc.signal.aborted) throw new ArgError("the ci server is closed");
     const owner = ownerArg(args);
     const ids = runIdsArg(args, true)!;
     const until = untilArg(args);
     const repo = await tools.resolveRepo(args, ids[0]);
+    if (serverAc.signal.aborted) throw new ArgError("the ci server is closed");
     const ttl = Math.min(optInt(args, "expires_in_s") ?? DEFAULT_WATCH_S, MAX_WATCH_S);
     if (watches.size >= MAX_WATCHES) {
       throw new ArgError(`at most ${MAX_WATCHES} watches per server`);
@@ -520,15 +528,16 @@ export function createCiMcp(tools: CiTools, options: CiServerOptions = {}) {
       expiresAt: deps.now() + ttl * 1000,
       send,
       last: [],
-      fired: null,
     };
     watches.set(w.id, w);
     // The interval skips a beat while a pass is still running.
     ticker ??= setInterval(() => {
-      if (!running) void tick().catch(() => {});
+      if (!running && !serverAc.signal.aborted) void tick().catch(() => {});
     }, tickMs) as unknown as number;
     // The first look right away (in the background: this call returns at once).
-    queueMicrotask(() => void tick().catch(() => {}));
+    queueMicrotask(() => {
+      if (!serverAc.signal.aborted) void tick().catch(() => {});
+    });
     return {
       watch_id: w.id,
       owner,
@@ -697,6 +706,7 @@ export function createCiMcp(tools: CiTools, options: CiServerOptions = {}) {
     tick,
     /** Abort everything and drop the watches (stdin closed). */
     close: () => {
+      serverAc.abort();
       inflight.forEach((ac) => ac.abort());
       watches.clear();
       if (ticker !== null) clearInterval(ticker);

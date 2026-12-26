@@ -31,12 +31,23 @@ import {
   STREAM_TOKEN_FILE,
 } from "../lib/agent-files.ts";
 import type { AgentSnapshot } from "../lib/agent-snapshot.ts";
-import { formatLine, isWireMessage, type WireMessage } from "../lib/stream-format.ts";
+import {
+  formatLine,
+  isWireMessage,
+  type WireEvent,
+  type WireMessage,
+} from "../lib/stream-format.ts";
 import { repoGlob } from "../lib/repo-glob.ts";
 import { type EnvGet, fleetDataDir, grantedEnv, homeDir } from "../lib/data-dir.ts";
 
 /** Stop condition for `--until` (paired with `--run-id`). */
 export type StreamUntil = "any_failure" | "completed";
+
+/** Explicit, mutually-exclusive stop condition for `fleet-stream`. */
+export type StopCondition =
+  | { readonly kind: "unbounded" }
+  | { readonly kind: "count"; readonly limit: number }
+  | { readonly kind: "until"; readonly until: StreamUntil; readonly runIds: readonly number[] };
 
 /** Exit code returned when `--timeout` elapses before a matching event arrives. */
 export const TIMEOUT_EXIT_CODE = 8;
@@ -56,6 +67,8 @@ export interface StreamCliOptions {
   /** Workflow run ids to keep (`null`: any). */
   readonly runIds?: readonly number[] | null;
   readonly sinceSeq: number | null;
+  /** Explicit stop condition (`unbounded`, `count`, or `until`). */
+  readonly stop?: StopCondition;
   /** Exit 0 after printing this many matching events (`null`: stream forever). */
   readonly count?: number | null;
   /** Exit 0 once watched `--run-id` runs fail (`any_failure`) or all complete (`completed`). */
@@ -193,6 +206,9 @@ export function parseCliArgs(
     }
     until = normalized;
   }
+  if (until !== null && count !== null) {
+    return `--until cannot be combined with --once or --count\n${USAGE}`;
+  }
 
   let timeoutMs: number | null = null;
   const rawTimeout = vals.get("--timeout");
@@ -207,6 +223,11 @@ export function parseCliArgs(
   if (owner !== null && !/^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,63}$/.test(owner)) {
     return `--owner must be an agent id (letters, digits and ._:@/-)\n${USAGE}`;
   }
+  const stop: StopCondition = until !== null && runIds !== null
+    ? { kind: "until", until, runIds }
+    : count !== null
+    ? { kind: "count", limit: count }
+    : { kind: "unbounded" };
   return {
     dataDir,
     kinds: vals.get("--kinds") ?? null,
@@ -217,13 +238,34 @@ export function parseCliArgs(
     branch: vals.get("--branch") ?? null,
     runIds,
     sinceSeq: since,
+    stop,
     count,
     until,
     timeoutMs,
     json: flags.has("--json"),
-    status: !flags.has("--no-status") && count === null && until === null,
+    status: !flags.has("--no-status") && stop.kind === "unbounded",
     port,
   };
+}
+
+/** Resolve the effective stop condition (supports callers constructing `StreamCliOptions` directly). */
+function stopConditionOf(o: StreamCliOptions): StopCondition {
+  if (o.stop) return o.stop;
+  if (o.until && o.runIds?.length) {
+    return { kind: "until", until: o.until, runIds: o.runIds };
+  }
+  if (o.count != null) return { kind: "count", limit: o.count };
+  return { kind: "unbounded" };
+}
+
+/** Whether a live event matches `FAILED_CONCLUSIONS` (aligned with pre-connect snapshot checks). */
+export function isLiveFailureEvent(msg: Pick<WireEvent, "sev" | "kind" | "text">): boolean {
+  if (msg.sev === "bad" || msg.kind === "run-cancelled") return true;
+  if (msg.kind === "finished" || msg.kind === "run-completed") {
+    const m = /(?:finished|completed):\s*([a-z_]+)/i.exec(msg.text);
+    if (m && FAILED_CONCLUSIONS.has(m[1].toLowerCase())) return true;
+  }
+  return false;
 }
 
 /** The stream's URL for these options and a cursor. */
@@ -438,8 +480,9 @@ async function checkSnapshotUntil(
  * message as JSON); connection notes go to `io.err`.
  */
 export async function runStreamCli(o: StreamCliOptions, io: CliIo): Promise<number> {
+  const stop = stopConditionOf(o);
   const completedRuns = new Set<number>();
-  if (o.until) {
+  if (stop.kind === "until") {
     const snap = await checkSnapshotUntil(o);
     for (const id of snap.completedIds) completedRuns.add(id);
     if (snap.triggered && snap.line) {
@@ -537,7 +580,7 @@ export async function runStreamCli(o: StreamCliOptions, io: CliIo): Promise<numb
             note(`connected (127.0.0.1:${port}, last_seq ${msg.last_seq})`);
             lastNote = "";
             if (cursor === null) cursor = msg.last_seq;
-            if (o.until) {
+            if (stop.kind === "until") {
               const snap = await checkSnapshotUntil(o);
               for (const id of snap.completedIds) completedRuns.add(id);
               if (snap.triggered && snap.line) {
@@ -554,13 +597,12 @@ export async function runStreamCli(o: StreamCliOptions, io: CliIo): Promise<numb
           if (msg.type === "status" && !o.status) continue;
           if (!cliPasses(o, msg)) continue;
 
-          if (o.until && msg.type === "event") {
-            const isFailure = msg.sev === "bad" || msg.kind === "run-cancelled";
+          if (stop.kind === "until" && msg.type === "event") {
+            const isFailure = isLiveFailureEvent(msg);
             const isRunDone = msg.kind === "run-completed" || msg.kind === "run-cancelled";
             if (isRunDone && msg.run_id !== undefined) completedRuns.add(msg.run_id);
-            const allDone = o.runIds !== undefined && o.runIds !== null &&
-              completedRuns.size >= o.runIds.length;
-            if ((o.until === "any_failure" && isFailure) || allDone) {
+            const allDone = completedRuns.size >= stop.runIds.length;
+            if ((stop.until === "any_failure" && isFailure) || allDone) {
               io.out(o.json ? JSON.stringify(msg) : formatLine(msg));
               return 0;
             }
@@ -573,7 +615,7 @@ export async function runStreamCli(o: StreamCliOptions, io: CliIo): Promise<numb
           io.out(o.json ? JSON.stringify(msg) : formatLine(msg));
           if (msg.type === "event" || (countHooks && msg.type === "hooks")) {
             emitted++;
-            if (o.count != null && emitted >= o.count) return 0;
+            if (stop.kind === "count" && emitted >= stop.limit) return 0;
           }
           if (msg.type === "dropped" && msg.first_seq !== null) {
             // This client lagged: reconnect from before the gap so the replay refills it.

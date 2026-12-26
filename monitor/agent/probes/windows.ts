@@ -176,30 +176,61 @@ export interface WinDeps extends ProbeDeps {
 
 export const WIN_ANSWER_TIMEOUT_MS = 5_000;
 
-/** Requests to the PowerShell child: one at a time, restarted when it dies or hangs. */
+/** Explicit lifecycle state of the long-lived PowerShell child. */
+export type WinShellState =
+  | { readonly status: "idle" }
+  | { readonly status: "running"; readonly child: LineChild; readonly queue: Promise<unknown> }
+  | { readonly status: "closed" };
+
+/** Requests to the PowerShell child: one at a time, restarted when it dies or hangs, never after close(). */
 export class WinShell {
-  #child: LineChild | null = null;
+  #state: WinShellState = { status: "idle" };
   #id = 0;
-  #busy: Promise<unknown> = Promise.resolve();
+  #queue: Promise<unknown> = Promise.resolve();
   starts = 0;
   constructor(private readonly d: WinDeps) {}
 
+  get state(): WinShellState {
+    return this.#state;
+  }
+
   request(kind: "sample" | "info"): Promise<WinLine> {
-    const next = this.#busy.then(() => this.#ask(kind), () => this.#ask(kind));
-    this.#busy = next.catch(() => {});
+    if (this.#state.status === "closed") {
+      return Promise.reject(new Error("powershell shell is closed"));
+    }
+    const next = this.#queue.then(() => this.#ask(kind), () => this.#ask(kind));
+    this.#queue = next.catch(() => {});
+    if (this.#state.status === "running") {
+      this.#state = { status: "running", child: this.#state.child, queue: this.#queue };
+    }
     return next;
   }
 
+  #isClosed(): boolean {
+    return this.#state.status === "closed";
+  }
+
   async #ask(kind: string): Promise<WinLine> {
-    if (!this.#child) {
-      this.#child = this.d.spawnLines("powershell", powershellArgs());
-      this.starts++;
+    if (this.#isClosed()) {
+      throw new Error("powershell shell is closed");
     }
-    const child = this.#child;
+    let child: LineChild;
+    if (this.#state.status === "running") {
+      child = this.#state.child;
+    } else {
+      child = this.d.spawnLines("powershell", powershellArgs());
+      this.starts++;
+      this.#state = { status: "running", child, queue: this.#queue };
+    }
     const id = ++this.#id;
     const fail = (why: string): never => {
+      if (this.#isClosed()) {
+        throw new Error("powershell shell is closed");
+      }
       child.kill();
-      if (this.#child === child) this.#child = null;
+      if (this.#state.status === "running" && this.#state.child === child) {
+        this.#state = { status: "idle" };
+      }
       throw new Error(why);
     };
     try {
@@ -207,11 +238,17 @@ export class WinShell {
     } catch {
       return fail("powershell isn't accepting requests");
     }
+    if (this.#isClosed()) {
+      throw new Error("powershell shell is closed");
+    }
     const stop = new AbortController();
     const timeout = this.d.delay(WIN_ANSWER_TIMEOUT_MS, stop.signal).then(() => "timeout" as const);
     try {
       for (;;) {
         const line = await Promise.race([child.readLine(), timeout]);
+        if (this.#isClosed()) {
+          throw new Error("powershell shell is closed");
+        }
         if (line === "timeout") return fail("powershell didn't answer within 5 s");
         if (line === null) return fail("powershell exited");
         let parsed: WinLine;
@@ -229,8 +266,10 @@ export class WinShell {
   }
 
   close(): void {
-    this.#child?.kill();
-    this.#child = null;
+    if (this.#state.status === "running") {
+      this.#state.child.kill();
+    }
+    this.#state = { status: "closed" };
   }
 }
 

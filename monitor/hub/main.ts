@@ -21,7 +21,7 @@ import { deliver } from "./channels.ts";
 import { type HubConfig, LiveConfig } from "./config.ts";
 import { runRetention, runRollup } from "./rollup.ts";
 import { Broadcaster, createHandler, mintJoinToken, nonceCutoff } from "./server.ts";
-import { Store } from "./store.ts";
+import { agentAuthStatus, Store } from "./store.ts";
 import { SERVER_VERSION } from "./version.ts";
 
 const USAGE = `fleet-hub ${SERVER_VERSION}: the hub of Fleet Monitor
@@ -195,12 +195,13 @@ export interface StartOptions {
 /** Run the hub until `shutdown()`. */
 export async function startHub(opts: StartOptions): Promise<RunningHub> {
   const live = await openConfig(opts.configPath);
+  const boot = live.bootConfig();
   const cfg0 = live.current();
-  const store = await openStore(cfg0);
-  await ensureAdminToken(cfg0.adminTokenFile);
-  const auditSink = auditAppender(cfg0.dataDir);
+  const store = await openStore(boot);
+  await ensureAdminToken(boot.adminTokenFile);
+  const auditSink = auditAppender(boot.dataDir);
   const audit = auditSink.write;
-  const readToken = adminTokenReader(cfg0.adminTokenFile);
+  const readToken = adminTokenReader(boot.adminTokenFile);
   const bus = new Broadcaster();
   const config = () => live.current();
 
@@ -276,11 +277,11 @@ export async function startHub(opts: StartOptions): Promise<RunningHub> {
         `; ${Math.round(r.bytes / 1048576)} MB`,
     );
   });
-  const listen = opts.listen ?? { hostname: cfg0.listen.host, port: cfg0.listen.port };
+  const listen = opts.listen ?? { hostname: boot.listen.host, port: boot.listen.port };
   let tls: { cert: string; key: string } | null = null;
-  if (cfg0.listen.cert && cfg0.listen.key) {
-    const cert = await readFileOrNull(cfg0.listen.cert),
-      key = await readFileOrNull(cfg0.listen.key);
+  if (boot.listen.cert && boot.listen.key) {
+    const cert = await readFileOrNull(boot.listen.cert),
+      key = await readFileOrNull(boot.listen.key);
     if (cert === null || key === null) {
       store.close();
       throw new Error("listen.cert / listen.key: can't read the files");
@@ -408,7 +409,7 @@ async function cmdAgents(flags: Record<string, string>): Promise<void> {
     }
     console.log(["id".padEnd(32), "last push".padEnd(26), "online".padEnd(8), "version"].join(" "));
     for (const a of rows) {
-      const online = a.revokedAt !== null
+      const online = agentAuthStatus(a).status === "revoked"
         ? "revoked"
         : now - a.lastAt <= cfg.offlineAfterS * 1000
         ? "yes"
@@ -439,6 +440,9 @@ async function cmdRevoke(id: string | undefined, flags: Record<string, string>):
     if (!store.revoke(id, now)) {
       console.log(`${id} was revoked already`);
       return;
+    }
+    for (const a of store.firingAlerts()) {
+      if (a.host === id) store.resolveAlert(a.id, now, a.value, `${id}: agent revoked`, false);
     }
     const auditSink = auditAppender(cfg.dataDir);
     auditSink.write({ at: now, actor: "cli", action: "revoke", agent: id });

@@ -12,9 +12,17 @@
 // notifications through an injected callback, so the tests need no channel and no clock.
 
 import type { Rule, ThresholdRule } from "./config.ts";
-import type { AgentRow, AlertRow, Delivery, Store } from "./store.ts";
+import {
+  type ActiveAgentRow,
+  agentAuthStatus,
+  type AgentRow,
+  type AlertRow,
+  type Delivery,
+  type FiringAlertRow,
+  type Store,
+  usedPct,
+} from "./store.ts";
 import type { Sample } from "../shared/sample.ts";
-import { usedPct } from "./store.ts";
 
 export const HYSTERESIS_MS = 60_000;
 export const FLAP_WINDOW_MS = 30 * 60_000;
@@ -32,9 +40,9 @@ export interface Notification {
 }
 
 /** An alert as the API and the stream show it. */
-export interface AlertView extends AlertRow {
+export type AlertView = AlertRow & {
   readonly silenced: boolean;
-}
+};
 
 export interface AlertsDoc {
   readonly at: number;
@@ -116,22 +124,49 @@ export function compare(value: number, op: ThresholdRule["op"], target: number):
 
 const fmt = (v: number): string => (Number.isInteger(v) ? String(v) : v.toFixed(1));
 
-interface Track {
-  trueSince: number | null;
-  falseSince: number | null;
-}
+/** Explicit lifecycle state of one threshold (rule, key) pair. */
+export type RuleTrack =
+  | { readonly state: "ok" }
+  | { readonly state: "pending-fire"; readonly since: number }
+  | { readonly state: "firing" }
+  | { readonly state: "pending-resolve"; readonly since: number };
 
 const trackKey = (rule: string, key: string): string => `${rule}\u0000${key}`;
+const keyMatchesHost = (k: string, host: string): boolean => {
+  const sep = k.indexOf("\u0000");
+  if (sep < 0) return false;
+  const key = k.slice(sep + 1);
+  return key === host || key.startsWith(`${host}/`);
+};
 
 export class AlertEngine {
-  /** Firing alerts by rule + key (what the store says, kept here to avoid a query per sample). */
-  private readonly firing = new Map<string, AlertRow>();
-  private readonly tracks = new Map<string, Track>();
+  /** Firing alerts by rule + key (kept strictly synchronized with SQLite). */
+  private readonly firing = new Map<string, FiringAlertRow>();
+  private readonly tracks = new Map<string, RuleTrack>();
   /** State-change times per rule + key, for flapping. */
   private readonly changes = new Map<string, number[]>();
+  /** Last seen active agent generation (`enrolledAt:publicKey`) per host id. */
+  private readonly agentGens = new Map<string, string>();
 
   constructor(private readonly d: AlertDeps) {
-    for (const a of d.store.firingAlerts()) this.firing.set(trackKey(a.rule, a.key), a);
+    const now = d.now();
+    for (let a of d.store.firingAlerts()) {
+      if (a.flapping && now - a.startedAt >= FLAP_WINDOW_MS) {
+        d.store.setAlertFlapping(a.id, false);
+        const fresh = d.store.alert(a.id);
+        if (fresh && fresh.state === "firing") a = fresh;
+        else a = { ...a, flapping: false };
+      }
+      const k = trackKey(a.rule, a.key);
+      this.firing.set(k, a);
+      this.tracks.set(k, { state: "firing" });
+    }
+  }
+
+  /** Current threshold track state for one (rule, key) pair (useful for inspection and tests). */
+  trackState(rule: string, key: string): RuleTrack {
+    const k = trackKey(rule, key);
+    return this.tracks.get(k) ?? (this.firing.has(k) ? { state: "firing" } : { state: "ok" });
   }
 
   private silenced(a: AlertRow, now: number): boolean {
@@ -146,6 +181,29 @@ export class AlertEngine {
     list.push(at);
     this.changes.set(k, list);
     return list.length > FLAP_CHANGES;
+  }
+
+  /** Clear `flapping` in SQLite once the flap window has settled without new transitions. */
+  private settleFlapping(alert: FiringAlertRow, k: string, now: number): FiringAlertRow {
+    const raw = this.changes.get(k);
+    let settled: boolean;
+    if (raw !== undefined) {
+      const recent = raw.filter((t) => t > now - FLAP_WINDOW_MS);
+      if (recent.length > 0) this.changes.set(k, recent);
+      else this.changes.delete(k);
+      settled = recent.length <= FLAP_CHANGES;
+    } else {
+      settled = now - alert.startedAt >= FLAP_WINDOW_MS;
+    }
+    if (!alert.flapping || !settled) return alert;
+    this.d.store.setAlertFlapping(alert.id, false);
+    const fresh = this.d.store.alert(alert.id);
+    const updated: FiringAlertRow = fresh && fresh.state === "firing"
+      ? fresh
+      : { ...alert, flapping: false };
+    this.firing.set(k, updated);
+    this.d.onChange();
+    return updated;
   }
 
   private fire(
@@ -170,13 +228,14 @@ export class AlertEngine {
       flapping,
     });
     this.firing.set(k, alert);
+    this.tracks.set(k, { state: "firing" });
     this.send("firing", alert, rule, flapping);
     this.d.onChange();
   }
 
   private resolve(
     rule: Rule | null,
-    alert: AlertRow,
+    alert: FiringAlertRow,
     at: number,
     value: number | null,
     message: string,
@@ -196,14 +255,43 @@ export class AlertEngine {
     if (flapping || this.silenced(alert, now)) return;
     this.d.store.setAlertNotified(alert.id, now);
     const fresh = this.d.store.alert(alert.id) ?? alert;
-    if (fresh.state === "firing") this.firing.set(trackKey(fresh.rule, fresh.key), fresh);
+    if (fresh.state === "firing") {
+      const k = trackKey(fresh.rule, fresh.key);
+      if (this.firing.get(k)?.id === fresh.id) this.firing.set(k, fresh);
+    }
     this.d.notify({ kind, alert: fresh, rule });
   }
 
-  /** The channels' answers, shown on the alert. */
+  /** The channels' answers, shown on the alert; keeps the firing cache in sync with SQLite. */
   recordDelivery(alertId: number, delivery: Delivery): void {
     this.d.store.addDelivery(alertId, delivery);
+    const fresh = this.d.store.alert(alertId);
+    if (fresh && fresh.state === "firing") {
+      const k = trackKey(fresh.rule, fresh.key);
+      if (this.firing.get(k)?.id === fresh.id) this.firing.set(k, fresh);
+    }
     this.d.onChange();
+  }
+
+  /**
+   * Immediately resolve all firing alerts and clear threshold / flap state for a revoked (or
+   * newly re-enrolled) host so a subsequent re-enrollment with the same ID never inherits stale
+   * alerts or pending timers.
+   */
+  revokeHost(host: string): void {
+    const now = this.d.now();
+    const byId = new Map(this.d.rules().map((r) => [r.id, r]));
+    for (const alert of [...this.firing.values()]) {
+      if (alert.host !== host) continue;
+      this.resolve(byId.get(alert.rule) ?? null, alert, now, alert.value, `${host}: agent revoked`);
+    }
+    for (const k of [...this.tracks.keys()]) {
+      if (keyMatchesHost(k, host)) this.tracks.delete(k);
+    }
+    for (const k of [...this.changes.keys()]) {
+      if (keyMatchesHost(k, host)) this.changes.delete(k);
+    }
+    this.agentGens.delete(host);
   }
 
   private evaluate(
@@ -216,39 +304,47 @@ export class AlertEngine {
   ): void {
     const k = trackKey(rule.id, key);
     const firing = this.firing.get(k);
-    const track = this.tracks.get(k) ?? { trueSince: null, falseSince: null };
-    this.tracks.set(k, track);
+    const cur: RuleTrack = this.tracks.get(k) ??
+      (firing ? { state: "firing" } : { state: "ok" });
     const cond = value !== null && compare(value, rule.op, rule.value);
     if (cond) {
-      track.falseSince = null;
-      if (track.trueSince === null || track.trueSince > t) track.trueSince = t;
       if (firing) {
+        this.tracks.set(k, { state: "firing" });
         if (firing.value !== value) {
           this.d.store.updateAlertValue(firing.id, value);
           this.firing.set(k, { ...firing, value });
         }
-      } else if (t - track.trueSince >= rule.forS * 1000) {
-        this.fire(
-          rule,
-          host,
-          key,
-          t,
-          value,
-          `${label} ${fmt(value!)} ${rule.op} ${fmt(rule.value)} for ${Math.round(rule.forS)} s`,
-        );
+      } else {
+        const since = cur.state === "pending-fire" && cur.since <= t ? cur.since : t;
+        if (t - since >= rule.forS * 1000) {
+          this.fire(
+            rule,
+            host,
+            key,
+            t,
+            value,
+            `${label} ${fmt(value!)} ${rule.op} ${fmt(rule.value)} for ${Math.round(rule.forS)} s`,
+          );
+        } else {
+          this.tracks.set(k, { state: "pending-fire", since });
+        }
       }
     } else {
-      track.trueSince = null;
-      if (track.falseSince === null || track.falseSince > t) track.falseSince = t;
-      if (!firing && value === null) this.tracks.delete(k); // a vanished volume with nothing firing
-      if (firing && t - track.falseSince >= HYSTERESIS_MS) {
-        this.resolve(
-          rule,
-          firing,
-          t,
-          value,
-          value === null ? `${label} no longer reported` : `${label} back to ${fmt(value)}`,
-        );
+      if (firing) {
+        const since = cur.state === "pending-resolve" && cur.since <= t ? cur.since : t;
+        if (t - since >= HYSTERESIS_MS) {
+          this.resolve(
+            rule,
+            firing,
+            t,
+            value,
+            value === null ? `${label} no longer reported` : `${label} back to ${fmt(value)}`,
+          );
+        } else {
+          this.tracks.set(k, { state: "pending-resolve", since });
+        }
+      } else {
+        this.tracks.delete(k);
       }
     }
   }
@@ -300,8 +396,19 @@ export class AlertEngine {
     const now = this.d.now();
     const rules = this.d.rules();
     const byId = new Map(rules.map((r) => [r.id, r]));
+    const live = new Map<string, ActiveAgentRow>();
     for (const a of agents) {
-      if (a.revokedAt !== null) continue;
+      const auth = agentAuthStatus(a);
+      if (auth.status !== "active") continue;
+      live.set(a.id, a as ActiveAgentRow);
+      const gen = `${a.enrolledAt}:${auth.publicKey}`;
+      const prevGen = this.agentGens.get(a.id);
+      if (prevGen !== undefined && prevGen !== gen) {
+        this.revokeHost(a.id);
+      }
+      this.agentGens.set(a.id, gen);
+    }
+    for (const a of live.values()) {
       for (const rule of rules) {
         if (rule.kind !== "absence" || !hostMatches(rule.hosts, a.id)) continue;
         const k = trackKey(rule.id, a.id);
@@ -317,36 +424,50 @@ export class AlertEngine {
         } else if (firing) this.resolve(rule, firing, now, silentS, `${a.id}: reporting again`);
       }
     }
-    const live = new Set(agents.filter((a) => a.revokedAt === null).map((a) => a.id));
     for (const alert of [...this.firing.values()]) {
-      const rule = byId.get(alert.rule);
+      const k = trackKey(alert.rule, alert.key);
+      const stored = this.d.store.alert(alert.id);
+      if (!stored || stored.state !== "firing") {
+        this.firing.delete(k);
+        this.tracks.delete(k);
+        continue;
+      }
+      let current: FiringAlertRow = stored;
+      this.firing.set(k, current);
+      const rule = byId.get(current.rule);
       if (!rule) {
-        this.resolve(null, alert, now, alert.value, `${alert.message} (rule removed)`);
+        this.resolve(null, current, now, current.value, `${current.message} (rule removed)`);
         continue;
       }
-      if (!live.has(alert.host)) {
-        this.resolve(rule, alert, now, alert.value, `${alert.host}: agent revoked`);
-        continue;
-      }
-      if (
-        rule.renotifyS !== null && alert.ackedAt === null && alert.notifiedAt !== null &&
-        now - alert.notifiedAt >= rule.renotifyS * 1000
-      ) {
-        const fresh = this.d.store.alert(alert.id);
-        if (fresh && !fresh.flapping) {
-          this.send("renotify", fresh, rule, false);
-          this.firing.set(trackKey(alert.rule, alert.key), this.d.store.alert(alert.id) ?? fresh);
+      const liveAgent = live.get(current.host);
+      if (!liveAgent || liveAgent.enrolledAt > current.startedAt) {
+        this.resolve(rule, current, now, current.value, `${current.host}: agent revoked`);
+        for (const tk of [...this.tracks.keys()]) {
+          if (keyMatchesHost(tk, current.host)) this.tracks.delete(tk);
         }
+        continue;
       }
+      current = this.settleFlapping(current, k, now);
+      const since = current.notifiedAt ?? current.startedAt;
+      if (
+        rule.renotifyS !== null && current.ackedAt === null && !current.flapping &&
+        now - since >= rule.renotifyS * 1000
+      ) {
+        this.send("renotify", current, rule, false);
+      }
+    }
+    for (const id of [...this.agentGens.keys()]) {
+      if (!live.has(id)) this.agentGens.delete(id);
     }
   }
 
-  /** Acknowledge a firing alert (no more re-notifications); null when there is no such alert. */
-  ack(id: number, by: string): AlertRow | null {
+  /** Acknowledge a firing alert (no more re-notifications); null when missing or already resolved. */
+  ack(id: number, by: string): FiringAlertRow | null {
     const a = this.d.store.alert(id);
-    if (!a) return null;
+    if (!a || a.state !== "firing") return null;
     const acked = this.d.store.ackAlert(id, by, this.d.now());
-    if (acked && acked.state === "firing") this.firing.set(trackKey(acked.rule, acked.key), acked);
+    if (!acked) return null;
+    this.firing.set(trackKey(acked.rule, acked.key), acked);
     this.d.onChange();
     return acked;
   }

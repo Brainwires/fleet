@@ -406,7 +406,24 @@ export interface GateWorkflowStatus {
   readonly status: string;
   readonly conclusion: string | null;
   readonly html_url: string | null;
+  /** Set on a `passed` entry when a newer rerun of the same workflow is still active on this SHA. */
+  readonly active_rerun_id?: number;
+  /** Set on an `in_progress` entry when an earlier run of this workflow already passed on this SHA. */
+  readonly prior_passed_run_id?: number;
 }
+
+/** Explicit discriminated verdict for one required workflow in `evaluateGate`. */
+export type GateWorkflowVerdict =
+  | { readonly state: "missing"; readonly workflow: string }
+  | { readonly state: "failed"; readonly workflow: string; readonly run: GateWorkflowStatus }
+  | { readonly state: "in-progress"; readonly workflow: string; readonly run: GateWorkflowStatus }
+  | { readonly state: "passed"; readonly workflow: string; readonly run: GateWorkflowStatus }
+  | {
+    readonly state: "passed-with-active-rerun";
+    readonly workflow: string;
+    readonly passed: GateWorkflowStatus;
+    readonly active: GateWorkflowStatus;
+  };
 
 /** Result of `evaluateGate`. */
 export interface GateCheckResult {
@@ -417,6 +434,7 @@ export interface GateCheckResult {
   readonly in_progress: readonly GateWorkflowStatus[];
   readonly failed: readonly GateWorkflowStatus[];
   readonly missing: readonly string[];
+  readonly verdicts: readonly GateWorkflowVerdict[];
   readonly required_jobs_missing?: readonly string[];
   readonly blocking_reasons: readonly string[];
 }
@@ -446,7 +464,16 @@ export function evaluateGate(
   const inProgress: GateWorkflowStatus[] = [];
   const failed: GateWorkflowStatus[] = [];
   const missing: string[] = [];
+  const verdicts: GateWorkflowVerdict[] = [];
   const reasons: string[] = [];
+
+  const toStatus = (wf: string, r: GhRun, fallbackStatus: string): GateWorkflowStatus => ({
+    workflow: wf,
+    run_id: r.id,
+    status: r.status ?? fallbackStatus,
+    conclusion: r.conclusion ?? null,
+    html_url: r.html_url,
+  });
 
   for (const wf of workflows) {
     const matching = runs
@@ -454,6 +481,7 @@ export function evaluateGate(
       .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
     if (matching.length === 0) {
       missing.push(wf);
+      verdicts.push({ state: "missing", workflow: wf });
       reasons.push(`missing workflow run: ${wf}`);
       continue;
     }
@@ -465,48 +493,49 @@ export function evaluateGate(
     const active = matching.find((r) => r.status !== "completed");
 
     if (requireNoFailures && anyFailed) {
-      failed.push({
-        workflow: wf,
-        run_id: anyFailed.id,
-        status: anyFailed.status ?? "unknown",
-        conclusion: anyFailed.conclusion ?? null,
-        html_url: anyFailed.html_url,
-      });
+      const run = toStatus(wf, anyFailed, "unknown");
+      failed.push(run);
+      verdicts.push({ state: "failed", workflow: wf, run });
       reasons.push(`${wf} has failed run ${anyFailed.id} (${anyFailed.conclusion})`);
       continue;
     }
     if (active && !anyPassed) {
-      inProgress.push({
-        workflow: wf,
-        run_id: active.id,
-        status: active.status ?? "unknown",
-        conclusion: active.conclusion ?? null,
-        html_url: active.html_url,
-      });
+      const run = toStatus(wf, active, "unknown");
+      inProgress.push(run);
+      verdicts.push({ state: "in-progress", workflow: wf, run });
       reasons.push(`${wf} still ${active.status} (run ${active.id})`);
       continue;
     }
-    if (anyPassed) {
-      passed.push({
+    if (anyPassed && active) {
+      const passedStatus: GateWorkflowStatus = {
+        ...toStatus(wf, anyPassed, "completed"),
+        active_rerun_id: active.id,
+      };
+      const activeStatus: GateWorkflowStatus = {
+        ...toStatus(wf, active, "unknown"),
+        prior_passed_run_id: anyPassed.id,
+      };
+      passed.push(passedStatus);
+      inProgress.push(activeStatus);
+      verdicts.push({
+        state: "passed-with-active-rerun",
         workflow: wf,
-        run_id: anyPassed.id,
-        status: anyPassed.status ?? "completed",
-        conclusion: anyPassed.conclusion ?? null,
-        html_url: anyPassed.html_url,
+        passed: passedStatus,
+        active: activeStatus,
       });
-      if (active) {
-        reasons.push(`${wf} still has active run ${active.id}`);
-      }
+      reasons.push(`${wf} still has active run ${active.id} (prior passed run ${anyPassed.id})`);
+      continue;
+    }
+    if (anyPassed) {
+      const run = toStatus(wf, anyPassed, "completed");
+      passed.push(run);
+      verdicts.push({ state: "passed", workflow: wf, run });
       continue;
     }
     const latest = matching[0];
-    failed.push({
-      workflow: wf,
-      run_id: latest.id,
-      status: latest.status ?? "unknown",
-      conclusion: latest.conclusion ?? null,
-      html_url: latest.html_url,
-    });
+    const run = toStatus(wf, latest, "unknown");
+    failed.push(run);
+    verdicts.push({ state: "failed", workflow: wf, run });
     reasons.push(`${wf} ended with ${latest.conclusion ?? latest.status} (run ${latest.id})`);
   }
 
@@ -538,6 +567,7 @@ export function evaluateGate(
     in_progress: inProgress,
     failed,
     missing,
+    verdicts,
     ...(opts.requiredJobs?.length ? { required_jobs_missing: requiredJobsMissing } : {}),
     blocking_reasons: reasons,
   };

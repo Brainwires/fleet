@@ -9,6 +9,7 @@ import { AGENT_SNAPSHOT_FILE } from "../lib/agent-files.ts";
 import { appendJournal } from "../lib/deno-host.ts";
 import type { FleetEvent } from "../lib/events.ts";
 import { createFleetMcp, EVENTS_URI, FleetFiles, STATUS_URI } from "../mcp/fleet-mcp.ts";
+import { HistoryStore } from "../lib/history.ts";
 import { NOW } from "./helpers.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -202,5 +203,98 @@ Deno.test("mcp realtime: problem events as notifications/message after logging/s
   } finally {
     t.server.abortAll();
     await Deno.remove(t.root, { recursive: true });
+  }
+});
+
+Deno.test("B-11: rapid subscribe/unsubscribe/resubscribe serializes realtime loop without duplicates", async () => {
+  const t = await setup();
+  try {
+    // Rapidly toggle subscription before the old loop finishes unwinding.
+    for (let i = 0; i < 5; i++) {
+      await t.rpc("resources/subscribe", { uri: EVENTS_URI });
+      await t.rpc("resources/unsubscribe", { uri: EVENTS_URI });
+    }
+    await t.rpc("resources/subscribe", { uri: EVENTS_URI });
+    await settle();
+    assertEquals(t.sent, []);
+    await appendJournal(t.root, [ev(3)]);
+    await t.until(() => t.sent.length === 1, "exactly one update after rapid toggles");
+    await settle();
+    assertEquals(t.sent.length, 1, "no overlapping realtime loops emitting duplicate notices");
+  } finally {
+    t.server.abortAll();
+    await Deno.remove(t.root, { recursive: true });
+  }
+});
+
+Deno.test("B-11: FleetFiles #history and #ledger caches invalidate on atomic rename (new inode)", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    const files = new FleetFiles({ dataDir: root, hooksDir: null, healthFile: null });
+    const histPath = `${root}/fleet-history.json`;
+    const auditPath = `${root}/ci-audit.log`;
+
+    // Write history v1 via atomic rename, read it, then replace with identical length + mtime (new inode!).
+    const hs1 = new HistoryStore();
+    hs1.sample(NOW, [{ key: "linux-x64", busy: 1, slots: 2, queued: 0, waitMs: 0 }]);
+    const hs2 = new HistoryStore();
+    hs2.sample(NOW, [{ key: "linux-x64", busy: 2, slots: 2, queued: 0, waitMs: 0 }]);
+    const h1 = JSON.stringify(hs1.toJSON(NOW));
+    const h2 = JSON.stringify(hs2.toJSON(NOW));
+    assertEquals(h1.length, h2.length);
+    await Deno.writeTextFile(histPath, h1);
+    const st1 = await Deno.stat(histPath);
+    const firstHist = await files.history();
+    assertEquals((firstHist?.toJSON(NOW) as Any).series["linux-x64"].fine[0].busy, 1);
+
+    // Atomic rename to a new inode with the exact same mtime and byte size!
+    await Deno.writeTextFile(`${histPath}.tmp`, h2);
+    if (st1.mtime) await Deno.utime(`${histPath}.tmp`, st1.mtime, st1.mtime);
+    await Deno.rename(`${histPath}.tmp`, histPath);
+    const secondHist = await files.history();
+    assertEquals(
+      (secondHist?.toJSON(NOW) as Any).series["linux-x64"].fine[0].busy,
+      2,
+      "history cache must detect new inode even when mtime and size match",
+    );
+
+    // Same for ci-audit.log ledger cache!
+    const l1 = JSON.stringify({
+      v: 1,
+      kind: "audit",
+      at: NOW,
+      op: "dispatch",
+      ok: true,
+      owner: "agent-a",
+      purpose: "pre-test",
+      repo: "Brainwires/denext",
+      run_id: 77,
+    }) + "\n";
+    const l2 = JSON.stringify({
+      v: 1,
+      kind: "audit",
+      at: NOW,
+      op: "dispatch",
+      ok: true,
+      owner: "agent-b",
+      purpose: "pre-test",
+      repo: "Brainwires/denext",
+      run_id: 77,
+    }) + "\n";
+    assertEquals(l1.length, l2.length);
+    await Deno.writeTextFile(auditPath, l1);
+    const lst1 = await Deno.stat(auditPath);
+    assertEquals((await files.ledgerOwners()).get(77), "agent-a");
+
+    await Deno.writeTextFile(`${auditPath}.tmp`, l2);
+    if (lst1.mtime) await Deno.utime(`${auditPath}.tmp`, lst1.mtime, lst1.mtime);
+    await Deno.rename(`${auditPath}.tmp`, auditPath);
+    assertEquals(
+      (await files.ledgerOwners()).get(77),
+      "agent-b",
+      "ledger cache must detect new inode even when mtime and size match",
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
   }
 });

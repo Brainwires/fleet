@@ -50,7 +50,7 @@ import { HOST_GLOB, RULE_ID } from "./config.ts";
 import type { ConfigCheck } from "./config.ts";
 import { installPs1, installSh, joinCommands } from "./install-script.ts";
 import { history, isRange } from "./rollup.ts";
-import type { AgentRow, Store } from "./store.ts";
+import { agentAuthStatus, type AgentRow, type Store } from "./store.ts";
 
 export const TELEMETRY_API = "/api/telemetry";
 export const ADMIN_API = "/api/monitor/v1";
@@ -361,7 +361,7 @@ export function machinesDocument(
 ): Record<string, unknown> {
   return {
     at: now,
-    machines: store.agents().filter((a) => a.revokedAt === null).map((a) =>
+    machines: store.agents().filter((a) => agentAuthStatus(a).status === "active").map((a) =>
       machineOf(a, store, cfg.offlineAfterS, now)
     ),
   };
@@ -373,6 +373,7 @@ export function agentView(
   offlineAfterS: number,
   now: number,
 ): Record<string, unknown> {
+  const auth = agentAuthStatus(a);
   return {
     id: a.id,
     name: a.name,
@@ -380,8 +381,8 @@ export function agentView(
     version: a.info?.agentVersion ?? null,
     enrolledAt: a.enrolledAt,
     lastAt: a.lastAt,
-    online: a.revokedAt === null && now - a.lastAt <= offlineAfterS * 1000,
-    revokedAt: a.revokedAt,
+    online: auth.status === "active" && now - a.lastAt <= offlineAfterS * 1000,
+    revokedAt: auth.status === "revoked" ? auth.revokedAt : null,
   };
 }
 
@@ -390,7 +391,6 @@ export function agentView(
 export function createHandler(d: ServerDeps): HubHandler {
   const enrolls = new RateLimiter(ENROLL_RATE.max, ENROLL_RATE.windowMs);
   const openStreams = new Set<() => void>();
-  let streams = 0;
 
   const actorOf = (req: Request, fallback = "admin"): string => {
     const h = req.headers.get(ACTOR_HEADER) ?? "";
@@ -453,6 +453,8 @@ export function createHandler(d: ServerDeps): HubHandler {
         ? fail(409, "name_taken", `an agent named ${name} is enrolled already`)
         : fail(401, "invalid_token", "the join token is unknown, used or expired");
     }
+    // Clear any stale alerts or pending tracks from a previous revoked incarnation of the same ID.
+    d.alerts.revokeHost(r.agentId);
     d.log(`enrolled ${r.agentId} (${info.os} ${info.arch}, agent ${info.agentVersion || "?"})`);
     d.audit({ at: now, actor: r.agentId, action: "enroll", agent: r.agentId, remote });
     const answer: EnrollAnswer = {
@@ -482,10 +484,11 @@ export function createHandler(d: ServerDeps): HubHandler {
     }
     const agent = d.store.agent(parts.agentId);
     if (!agent) return { ok: false, res: fail(401, "unknown_agent", "no such agent") };
-    if (agent.revokedAt !== null) {
+    const auth = agentAuthStatus(agent);
+    if (auth.status === "revoked") {
       return { ok: false, res: fail(401, "revoked", "this agent was revoked") };
     }
-    const key = await importPublicKey(agent.publicKey);
+    const key = await importPublicKey(auth.publicKey);
     if (!key) return { ok: false, res: fail(401, "revoked", "this agent was revoked") };
     const now = d.now();
     if (Math.abs(now - parts.time) > MAX_CLOCK_SKEW_MS) {
@@ -558,7 +561,7 @@ export function createHandler(d: ServerDeps): HubHandler {
   // ---- machines API ----
 
   function stream(url: URL): Response {
-    if (streams >= MAX_STREAMS) return fail(429, "invalid", "too many live streams open");
+    if (openStreams.size >= MAX_STREAMS) return fail(429, "invalid", "too many live streams open");
     const sinceText = url.searchParams.get("since");
     const since = sinceText !== null && /^\d{1,16}$/.test(sinceText) ? Number(sinceText) : null;
     let unsubscribe: (() => void) | null = null;
@@ -568,7 +571,6 @@ export function createHandler(d: ServerDeps): HubHandler {
     const cleanup = () => {
       if (closed) return;
       closed = true;
-      streams = Math.max(0, streams - 1);
       if (closer) {
         openStreams.delete(closer);
         closer = null;
@@ -580,7 +582,6 @@ export function createHandler(d: ServerDeps): HubHandler {
     };
     const body = new ReadableStream<Uint8Array>({
       start: (ctl) => {
-        streams++;
         closer = () => {
           cleanup();
           try {
@@ -602,7 +603,7 @@ export function createHandler(d: ServerDeps): HubHandler {
         machines();
         if (since !== null) {
           for (const a of d.store.agents()) {
-            if (a.revokedAt !== null) continue;
+            if (agentAuthStatus(a).status !== "active") continue;
             const samples = d.store.samplesSince(a.id, since, REPLAY_MAX);
             if (samples.length) send("samples", { host: a.id, samples });
           }
@@ -654,6 +655,7 @@ export function createHandler(d: ServerDeps): HubHandler {
       const changed = d.store.revoke(id, now);
       const actor = actorOf(req);
       if (changed) {
+        d.alerts.revokeHost(id);
         d.log(`revoked ${id} (by ${actor})`);
         d.audit({ at: now, actor, action: "revoke", agent: id });
       }
@@ -696,8 +698,14 @@ export function createHandler(d: ServerDeps): HubHandler {
       if (b instanceof Response) return b;
       const by = typeof b.by === "string" && ACTOR.test(b.by) ? b.by : null;
       if (!by) return fail(400, "invalid", "by: who acknowledges (letters, digits, . _ @ + -)");
-      const alert = d.alerts.ack(Number(m[1]), by);
-      if (!alert) return fail(404, "not_found", "no such alert");
+      const alertId = Number(m[1]);
+      const existing = d.store.alert(alertId);
+      if (!existing) return fail(404, "not_found", "no such alert");
+      if (existing.state !== "firing") {
+        return fail(409, "invalid", "resolved alerts cannot be acknowledged");
+      }
+      const alert = d.alerts.ack(alertId, by);
+      if (!alert) return fail(409, "invalid", "resolved alerts cannot be acknowledged");
       d.audit({
         at: now,
         actor: by,
@@ -834,7 +842,7 @@ export function createHandler(d: ServerDeps): HubHandler {
         return fail(500, "internal", "internal error");
       }
     },
-    streams: () => streams,
+    streams: () => openStreams.size,
     closeStreams: () => {
       for (const close of [...openStreams]) close();
     },

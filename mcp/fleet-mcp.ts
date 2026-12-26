@@ -186,15 +186,18 @@ const isEvent = (e: unknown): e is FleetEvent =>
   typeof e === "object" && e !== null && typeof (e as FleetEvent).seq === "number" &&
   typeof (e as FleetEvent).text === "string" && typeof (e as FleetEvent).at === "number";
 
-/** The files, read on demand: the snapshot by mtime, the journal incrementally (appends only). */
+const statKey = (st: Deno.FileInfo): string =>
+  `${st.mtime?.getTime() ?? 0}:${st.size}:${st.ino ?? 0}`;
+
+/** The files, read on demand: the snapshot by mtime/size/ino, the journal incrementally (appends only). */
 export class FleetFiles {
   readonly paths: FleetPaths;
-  // keyed on mtime, size and inode: Fleet replaces the file by rename (a new inode), and two writes
+  // keyed on mtime, size and inode: Fleet replaces files by rename (a new inode), and two writes
   // inside one mtime tick served the first one again (a flaky test, a stale answer in principle)
   #snap: { key: string; snap: AgentSnapshot | null } | null = null;
   #journals = new Map<string, JournalCache>();
-  #history: { mtime: number; store: HistoryStore } | null = null;
-  #ledger: { mtime: number; size: number; owners: Map<number, string> } | null = null;
+  #history: { key: string; store: HistoryStore } | null = null;
+  #ledger: { key: string; owners: Map<number, string> } | null = null;
 
   constructor(paths: FleetPaths) {
     this.paths = paths;
@@ -205,8 +208,7 @@ export class FleetFiles {
     const path = join(this.paths.dataDir, AGENT_SNAPSHOT_FILE);
     let key: string;
     try {
-      const st = await Deno.stat(path);
-      key = `${st.mtime?.getTime() ?? 0}:${st.size}:${st.ino ?? 0}`;
+      key = statKey(await Deno.stat(path));
     } catch {
       this.#snap = null;
       return null;
@@ -289,18 +291,18 @@ export class FleetFiles {
   /** The usage history (fleet-history.json), or `null` when Fleet hasn't written one. */
   async history(): Promise<HistoryStore | null> {
     const path = join(this.paths.dataDir, HISTORY_FILE);
-    let mtime: number;
+    let key: string;
     try {
-      mtime = (await Deno.stat(path)).mtime?.getTime() ?? 0;
+      key = statKey(await Deno.stat(path));
     } catch {
       this.#history = null;
       return null;
     }
-    if (this.#history?.mtime === mtime) return this.#history.store;
+    if (this.#history?.key === key) return this.#history.store;
     const raw = await readJson(path);
     if (raw === null) return this.#history?.store ?? null;
     const store = HistoryStore.from(raw);
-    this.#history = { mtime, store };
+    this.#history = { key, store };
     return store;
   }
 
@@ -418,7 +420,7 @@ export class FleetFiles {
 
   /**
    * Run id → `ci` owner from the ci server's audit log (in `--runners-dir`, else in the data
-   * folder, as the ci server writes it), cached by mtime.
+   * folder, as the ci server writes it), cached by mtime, size and inode.
    */
   async ledgerOwners(): Promise<Map<number, string>> {
     const dir = (this.paths.runnersDir ?? this.paths.dataDir).replace(/\/$/, "");
@@ -430,8 +432,8 @@ export class FleetFiles {
       this.#ledger = null;
       return new Map();
     }
-    const mtime = st.mtime?.getTime() ?? 0;
-    if (this.#ledger && this.#ledger.mtime === mtime && this.#ledger.size === st.size) {
+    const key = statKey(st);
+    if (this.#ledger?.key === key) {
       return this.#ledger.owners;
     }
     let text: string;
@@ -444,7 +446,7 @@ export class FleetFiles {
     }
     const owners = new Map<number, string>();
     for (const [id, o] of ownershipOf(parseCiText(text))) owners.set(id, o.owner);
-    this.#ledger = { mtime, size: st.size, owners };
+    this.#ledger = { key, owners };
     return owners;
   }
 
@@ -1021,18 +1023,36 @@ export interface ServerOptions {
   readonly newId?: () => string;
 }
 
-/** One fleet_watch_idle subscription. */
-interface IdleWatch {
+interface IdleWatchBase {
   readonly id: string;
   readonly tracker: IdleTracker;
   readonly notify: boolean;
   readonly expiresAt: number;
   readonly send: Send;
-  /** Mode `all`: the next idle episode may notify (false from a notice until a pool is busy). */
-  armed: boolean;
-  /** Mode `any`: the pools notified in their current idle episode. */
-  readonly notified: Set<string>;
 }
+
+/** One fleet_watch_idle subscription, discriminated by mode (`all` vs `any`). */
+type IdleWatch =
+  | (IdleWatchBase & {
+    readonly mode: "all";
+    /** Mode `all`: the next idle episode may notify (false from a notice until a pool is busy). */
+    armed: boolean;
+  })
+  | (IdleWatchBase & {
+    readonly mode: "any";
+    /** Mode `any`: the pools notified in their current idle episode. */
+    readonly notified: Set<string>;
+  });
+
+/** Lifecycle of the single serialized realtime watcher loop. */
+type RealtimeLoop =
+  | { readonly status: "idle" }
+  | {
+    readonly status: "running";
+    readonly gen: number;
+    readonly ac: AbortController;
+    kick: (() => void) | null;
+  };
 
 /** One fleet_watch_health subscription. */
 interface HealthWatch {
@@ -1171,7 +1191,9 @@ export function createFleetMcp(files: FleetFiles, options: ServerOptions = {}) {
   /** The lowest level sent as notifications/message (`null`: the client didn't opt in). */
   let logLevel: number | null = null;
   let notify: Send = () => {};
-  let watching: AbortController | null = null;
+  let loop: RealtimeLoop = { status: "idle" };
+  let loopGen = 0;
+  let loopDone: Promise<void> = Promise.resolve();
   const idleWatches = new Map<string, IdleWatch>();
   const healthWatches = new Map<string, HealthWatch>();
   const newId = options.newId ?? (() => crypto.randomUUID().slice(0, 8));
@@ -1215,16 +1237,18 @@ export function createFleetMcp(files: FleetFiles, options: ServerOptions = {}) {
         const v = w.tracker.step(snap, events, t);
         if (v.dueAt !== null) next = Math.min(next, v.dueAt - t);
         let pools: readonly string[] = [];
-        if (w.tracker.args.mode === "all") {
-          if (!v.holding) w.armed = true;
-          else if (v.triggered && w.armed) {
+        if (w.mode === "all") {
+          if (v.status === "busy") w.armed = true;
+          else if (v.status === "triggered" && w.armed) {
             w.armed = false;
             pools = v.idlePools;
           }
         } else {
           for (const id of [...w.notified]) if (!v.idleNow.includes(id)) w.notified.delete(id);
-          pools = v.idlePools.filter((id) => !w.notified.has(id));
-          for (const id of pools) w.notified.add(id);
+          if (v.status === "triggered") {
+            pools = v.idlePools.filter((id) => !w.notified.has(id));
+            for (const id of pools) w.notified.add(id);
+          }
         }
         if (pools.length && w.notify && levelOk("warning")) {
           w.send({
@@ -1236,7 +1260,7 @@ export function createFleetMcp(files: FleetFiles, options: ServerOptions = {}) {
               data: {
                 watch_id: w.id,
                 outcome: "idle",
-                mode: w.tracker.args.mode,
+                mode: w.mode,
                 ...idleNotice(v, t),
                 idle_pools: pools,
               },
@@ -1253,13 +1277,13 @@ export function createFleetMcp(files: FleetFiles, options: ServerOptions = {}) {
         if (v.dueAt !== null) next = Math.min(next, v.dueAt - t);
         let sev: "warn" | "info" | null = null;
         let text = "";
-        if (!idleEvent.idle && v.triggered) {
+        if (!idleEvent.idle && v.status === "triggered") {
           idleEvent.idle = true;
           sev = "warn";
           text = `IDLE: every self-hosted pool has had nothing to do for ${
-            Math.round((t - v.idleSince!) / 60_000)
+            Math.round((t - v.idleSince) / 60_000)
           } min (${v.idlePools.join(", ")})`;
-        } else if (idleEvent.idle && !v.holding) {
+        } else if (idleEvent.idle && v.status === "busy") {
           idleEvent.idle = false;
           sev = "info";
           const took = v.pools.filter((p) => !v.idleNow.includes(p.id)).map((p) => p.id);
@@ -1391,7 +1415,7 @@ export function createFleetMcp(files: FleetFiles, options: ServerOptions = {}) {
     };
     healthWatches.set(w.id, w);
     notify = send;
-    if (watching) watchKick?.();
+    if (loop.status === "running") loop.kick?.();
     else updateWatch();
     return {
       watch_id: w.id,
@@ -1422,18 +1446,19 @@ export function createFleetMcp(files: FleetFiles, options: ServerOptions = {}) {
     if (idleWatches.size >= MAX_IDLE_WATCHES) {
       throw new ArgError(`at most ${MAX_IDLE_WATCHES} idle watches per server`);
     }
-    const w: IdleWatch = {
+    const base: IdleWatchBase = {
       id: `idle-${newId()}`,
       tracker: new IdleTracker(a),
       notify: args.notify !== false,
       expiresAt: now() + ttl * 1000,
       send,
-      armed: true,
-      notified: new Set(),
     };
+    const w: IdleWatch = a.mode === "all"
+      ? { ...base, mode: "all", armed: true }
+      : { ...base, mode: "any", notified: new Set() };
     idleWatches.set(w.id, w);
     notify = send;
-    if (watching) watchKick?.();
+    if (loop.status === "running") loop.kick?.();
     else updateWatch();
     return {
       watch_id: w.id,
@@ -1446,23 +1471,33 @@ export function createFleetMcp(files: FleetFiles, options: ServerOptions = {}) {
     };
   }
 
-  /** Wakes the running realtime loop now (a new watch wants its first look). */
-  let watchKick: (() => void) | null = null;
-
-  /** Watch the files while anything is subscribed (or logging is on); stop when nothing is. */
+  /**
+   * Watch the files while anything is subscribed (or logging is on); stop when nothing is.
+   * Serialized through `loopDone` so a restarted loop waits for the prior `Deno.watchFs` loop to
+   * exit cleanly before opening a new watcher or installing `kick`.
+   */
   function updateWatch(): void {
     const wanted = subscribed.size > 0 || logLevel !== null || idleWatches.size > 0 ||
       healthWatches.size > 0;
-    if (wanted && !watching) {
-      watching = new AbortController();
-      void realtime(watching.signal);
-    } else if (!wanted && watching) {
-      watching.abort();
-      watching = null;
+    if (wanted && loop.status === "idle") {
+      const gen = ++loopGen;
+      const ac = new AbortController();
+      const prev = loopDone;
+      loop = { status: "running", gen, ac, kick: null };
+      loopDone = prev.then(() => {
+        if (ac.signal.aborted || gen !== loopGen) return;
+        return realtime(ac.signal, gen);
+      }).catch(() => {});
+    } else if (!wanted && loop.status === "running") {
+      loopGen++;
+      loop.ac.abort();
+      loop = { status: "idle" };
     }
   }
 
-  async function realtime(signal: AbortSignal): Promise<void> {
+  async function realtime(signal: AbortSignal, gen: number): Promise<void> {
+    if (signal.aborted || gen !== loopGen) return;
+    const isCurrent = () => !signal.aborted && gen === loopGen;
     const wakers = new Set<() => void>();
     const watch = options.watch !== false
       ? watchDirs(wakeTargets(files.paths, false), wakers)
@@ -1471,8 +1506,9 @@ export function createFleetMcp(files: FleetFiles, options: ServerOptions = {}) {
     const kick = () => {
       for (const fn of [...wakers]) fn();
     };
-    watchKick = kick;
+    if (loop.status === "running" && loop.gen === gen) loop.kick = kick;
     const idleDue = async () => {
+      if (!isCurrent()) return null;
       try {
         return await idlePass();
       } catch {
@@ -1481,13 +1517,16 @@ export function createFleetMcp(files: FleetFiles, options: ServerOptions = {}) {
     };
     try {
       let seen = (await files.events()).at(-1)?.seq ?? 0;
+      if (!isCurrent()) return;
       let status = statusSignature(await files.snapshot(), now());
+      if (!isCurrent()) return;
       let due = await idleDue();
-      while (!signal.aborted) {
+      while (isCurrent()) {
         await wakeAfter(due === null ? pollMs : Math.min(pollMs, due), signal, wakers);
-        if (signal.aborted) break;
+        if (!isCurrent()) break;
         try {
           const fresh = (await files.events()).filter((e) => e.seq > seen);
+          if (!isCurrent()) break;
           if (fresh.length > 0) {
             seen = fresh.at(-1)!.seq;
             if (subscribed.has(EVENTS_URI)) {
@@ -1499,6 +1538,7 @@ export function createFleetMcp(files: FleetFiles, options: ServerOptions = {}) {
             }
             if (logLevel !== null) {
               for (const e of fresh) {
+                if (!isCurrent()) break;
                 if (!inProblems(e)) continue;
                 // A health line's RECOVERED (ok) is a notice: the problem it ended was sent.
                 const level = e.sev === "bad" ? "error" : isProblem(e) ? "warning" : "notice";
@@ -1512,6 +1552,7 @@ export function createFleetMcp(files: FleetFiles, options: ServerOptions = {}) {
             }
           }
           const sig = statusSignature(await files.snapshot(), now());
+          if (!isCurrent()) break;
           if (sig !== status) {
             status = sig;
             if (subscribed.has(STATUS_URI)) {
@@ -1528,7 +1569,7 @@ export function createFleetMcp(files: FleetFiles, options: ServerOptions = {}) {
         due = await idleDue();
       }
     } finally {
-      if (watchKick === kick) watchKick = null;
+      if (loop.status === "running" && loop.gen === gen) loop.kick = null;
       watch.close();
     }
   }
