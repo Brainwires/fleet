@@ -2,16 +2,21 @@
 //! GitHub App authentication, ephemeral JIT runner minting, and conditional-ETag
 //! queue reconciliation for `fleet-hookd`.
 //!
-//! Security properties:
+//! Security & state-machine properties:
 //! - Prefers a GitHub App installation token (independent 5,000+/hr rate limit,
-//!   auto-refreshed 10 min before expiry and on 401).
+//!   auto-refreshed 10 min before GitHub's returned `expires_at` and on 401 with
+//!   stampede protection via `rejected_token`).
+//! - Per-organization `QuotaStatus` (`Unknown | Available | BackedOff`) backed by
+//!   monotonic `Instant` so one org's rate limit never poisons or clears another org.
+//! - Two-phase `PendingEtagBatch` so partial/errored scans never poison ETags, plus
+//!   cached `in_progress` run tracking so `304` on `/actions/runs?status=in_progress`
+//!   never masks newly queued Stage-2 jobs.
 //! - Neither private keys, JWTs, tokens, nor `encoded_jit_config` are ever logged.
-//! - Reconciliation uses `If-None-Match` ETags so unchanged polls return free 304s.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
@@ -19,24 +24,24 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, warn};
 
 use crate::config::{GitHubConfig, RunTrust};
-use crate::pool::QueuedJob;
+use crate::pool::UnverifiedJob;
 use crate::state::now_epoch_s;
 
 const API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
 const API_VERSION: &str = "2022-11-28";
 const UA: &str = "fleet-hookd/0.2";
-/// Refresh cached installation tokens this many seconds before GitHub's 1-hour expiry.
-const REFRESH_MARGIN_S: u64 = 600;
+/// Refresh cached installation tokens this many seconds before GitHub's expiry.
+const REFRESH_MARGIN: Duration = Duration::from_secs(600);
 /// Cache verified workflow run trust metadata for 10 minutes per `run_id`.
-const RUN_TRUST_TTL_S: u64 = 600;
+const RUN_TRUST_TTL: Duration = Duration::from_secs(600);
 /// Cap in-memory conditional ETag entries to prevent unbounded growth.
 const MAX_ETAGS: usize = 2048;
 
-/// Snapshot of the GitHub API rate-limit headers seen by this client.
+/// Snapshot of the GitHub API rate-limit headers seen by this client (wire-compatible).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RateLimitSnapshot {
     pub remaining: Option<u64>,
@@ -46,12 +51,109 @@ pub struct RateLimitSnapshot {
     pub is_limited: bool,
 }
 
-#[derive(Default)]
-struct RateLimitState {
-    remaining: Option<u64>,
-    limit: Option<u64>,
-    reset_at_s: Option<u64>,
-    limited_until_s: Option<u64>,
+/// Explicit per-organization rate-limit quota state backed by monotonic `Instant`.
+#[derive(Debug, Clone)]
+enum QuotaStatus {
+    Unknown,
+    Available {
+        remaining: Option<u64>,
+        limit: Option<u64>,
+        reset_at_s: Option<u64>,
+    },
+    BackedOff {
+        until: Instant,
+        until_epoch_s: u64,
+        remaining: Option<u64>,
+        limit: Option<u64>,
+        reset_at_s: Option<u64>,
+    },
+}
+
+impl QuotaStatus {
+    fn snapshot(&self, now_mono: Instant) -> RateLimitSnapshot {
+        match self {
+            Self::Unknown => RateLimitSnapshot::default(),
+            Self::Available {
+                remaining,
+                limit,
+                reset_at_s,
+            } => RateLimitSnapshot {
+                remaining: *remaining,
+                limit: *limit,
+                reset_at_s: *reset_at_s,
+                limited_until_s: None,
+                is_limited: false,
+            },
+            Self::BackedOff {
+                until,
+                until_epoch_s,
+                remaining,
+                limit,
+                reset_at_s,
+            } => {
+                let is_limited = now_mono < *until;
+                RateLimitSnapshot {
+                    remaining: *remaining,
+                    limit: *limit,
+                    reset_at_s: *reset_at_s,
+                    limited_until_s: if is_limited {
+                        Some(*until_epoch_s)
+                    } else {
+                        None
+                    },
+                    is_limited,
+                }
+            }
+        }
+    }
+
+    fn limited_until_epoch(&self, now_mono: Instant) -> Option<u64> {
+        match self {
+            Self::BackedOff {
+                until,
+                until_epoch_s,
+                ..
+            } if now_mono < *until => Some(*until_epoch_s),
+            _ => None,
+        }
+    }
+}
+
+/// Staged ETag updates grouped by repository. Committed only after a repo's entire scan
+/// (and downstream verification) succeeds cleanly without rate-limit or 5xx errors.
+#[derive(Debug, Default)]
+pub struct PendingEtagBatch {
+    per_repo: HashMap<String, Vec<(String, String)>>,
+    in_progress_runs: HashMap<String, Vec<WorkflowRunSummary>>,
+}
+
+impl PendingEtagBatch {
+    pub fn stage_etag(&mut self, repo: &str, url: String, etag: String) {
+        self.per_repo
+            .entry(repo.to_string())
+            .or_default()
+            .push((url, etag));
+    }
+
+    fn stage_in_progress_runs(&mut self, repo: &str, runs: Vec<WorkflowRunSummary>) {
+        self.in_progress_runs.insert(repo.to_string(), runs);
+    }
+
+    /// Drop staged ETags for a single repo (e.g. when downstream `get_run_trust` failed).
+    pub fn drop_repo(&mut self, repo: &str) {
+        self.per_repo.remove(repo);
+        self.in_progress_runs.remove(repo);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.per_repo.is_empty() && self.in_progress_runs.is_empty()
+    }
+}
+
+/// Output of a staged reconciliation scan: discovered jobs plus uncommitted ETags.
+pub struct ReconcileBatch {
+    pub jobs: Vec<UnverifiedJob>,
+    pub pending_etags: PendingEtagBatch,
 }
 
 /// Single-use JIT runner registration returned by GitHub.
@@ -62,25 +164,34 @@ pub struct JitRegistration {
     pub encoded_jit_config: String,
 }
 
+/// Explicit installation token cache state.
+enum TokenCache {
+    Empty,
+    Valid { token: String, expires_at: Instant },
+}
+
 enum AuthMode {
     App {
         app_id: u64,
         installation_id: u64,
         encoding_key: Arc<EncodingKey>,
-        cached: Mutex<Option<CachedToken>>,
+        cached: RwLock<TokenCache>,
+        refresh_lock: Mutex<()>,
     },
     StaticToken(String),
     Unconfigured,
 }
 
+impl AuthMode {
+    fn can_refresh(&self) -> bool {
+        matches!(self, Self::App { .. })
+    }
+}
+
 struct OrgAuthEntry {
     auth: AuthMode,
     runner_group_id: u64,
-}
-
-struct CachedToken {
-    token: String,
-    expires_at_s: u64,
+    quota: Mutex<QuotaStatus>,
 }
 
 #[derive(Serialize)]
@@ -93,6 +204,8 @@ struct AppJwtClaims {
 #[derive(Deserialize)]
 struct AccessTokenResponse {
     token: String,
+    #[serde(default)]
+    expires_at: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -126,14 +239,14 @@ struct WorkflowRunsResponse {
     workflow_runs: Vec<WorkflowRunSummary>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct RepoRef {
     full_name: String,
     #[serde(default)]
     default_branch: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct WorkflowRunSummary {
     id: u64,
     #[serde(default)]
@@ -170,16 +283,27 @@ struct WorkflowJobSummary {
     labels: Vec<String>,
 }
 
+enum ConditionalGet<T> {
+    Modified { data: T, etag: Option<String> },
+    NotModified,
+    RateLimited,
+    Error(StatusCode),
+}
+
 pub struct GitHubClient {
     http: Client,
     api_url: String,
     auth: AuthMode,
+    default_quota: Mutex<QuotaStatus>,
     org_auths: HashMap<String, OrgAuthEntry>,
     runner_group_id: u64,
     runner_name_prefix: String,
     etags: Mutex<HashMap<String, String>>,
-    run_trust_cache: Mutex<HashMap<u64, (RunTrust, u64)>>,
-    rate_limit: Mutex<RateLimitState>,
+    /// Cached `in_progress` runs per repo so `304 Not Modified` on
+    /// `/actions/runs?status=in_progress` still polls `/runs/{id}/jobs` for newly
+    /// queued Stage-2 jobs.
+    cached_in_progress_runs: Mutex<HashMap<String, Vec<WorkflowRunSummary>>>,
+    run_trust_cache: Mutex<HashMap<u64, (RunTrust, Instant)>>,
 }
 
 impl GitHubClient {
@@ -226,7 +350,8 @@ impl GitHubClient {
                     app_id,
                     installation_id,
                     encoding_key,
-                    cached: Mutex::new(None),
+                    cached: RwLock::new(TokenCache::Empty),
+                    refresh_lock: Mutex::new(()),
                 }
             } else {
                 let token =
@@ -239,6 +364,7 @@ impl GitHubClient {
                 OrgAuthEntry {
                     auth: org_auth,
                     runner_group_id: org_cfg.runner_group_id.unwrap_or(cfg.runner_group_id),
+                    quota: Mutex::new(QuotaStatus::Unknown),
                 },
             );
         }
@@ -253,7 +379,8 @@ impl GitHubClient {
                 app_id,
                 installation_id,
                 encoding_key,
-                cached: Mutex::new(None),
+                cached: RwLock::new(TokenCache::Empty),
+                refresh_lock: Mutex::new(()),
             }
         } else if cfg.token_env.is_some() || cfg.token_file.is_some() || org_auths.is_empty() {
             let token = load_static_token(cfg.token_env.as_deref(), cfg.token_file.as_deref())?;
@@ -266,45 +393,128 @@ impl GitHubClient {
             http,
             api_url: cfg.api_url.trim_end_matches('/').to_string(),
             auth,
+            default_quota: Mutex::new(QuotaStatus::Unknown),
             org_auths,
             runner_group_id: cfg.runner_group_id,
             runner_name_prefix: cfg.runner_name_prefix.clone(),
             etags: Mutex::new(HashMap::new()),
+            cached_in_progress_runs: Mutex::new(HashMap::new()),
             run_trust_cache: Mutex::new(HashMap::new()),
-            rate_limit: Mutex::new(RateLimitState::default()),
         }))
     }
 
-    fn resolve_org(&self, org: Option<&str>) -> (&AuthMode, u64) {
+    fn resolve_org(&self, org: Option<&str>) -> (&AuthMode, u64, &Mutex<QuotaStatus>) {
         if let Some(o) = org {
             if let Some(entry) = self.org_auths.get(&o.to_ascii_lowercase()) {
-                return (&entry.auth, entry.runner_group_id);
+                return (&entry.auth, entry.runner_group_id, &entry.quota);
             }
         }
-        (&self.auth, self.runner_group_id)
+        (&self.auth, self.runner_group_id, &self.default_quota)
     }
 
-    /// Current GitHub API rate-limit status for `/health` and `/state`.
-    pub async fn rate_limit_snapshot(&self) -> RateLimitSnapshot {
-        let now = now_epoch_s();
-        let rl = self.rate_limit.lock().await;
-        let is_limited = rl.limited_until_s.is_some_and(|u| now < u);
-        RateLimitSnapshot {
-            remaining: rl.remaining,
-            limit: rl.limit,
-            reset_at_s: rl.reset_at_s,
-            limited_until_s: if is_limited { rl.limited_until_s } else { None },
-            is_limited,
+    /// Clear all cached conditional ETags and cached in-progress runs (e.g. when a paused
+    /// pool resumes so stranded jobs behind `304 Not Modified` are fetched immediately).
+    pub async fn clear_etags(&self) {
+        self.etags.lock().await.clear();
+        self.cached_in_progress_runs.lock().await.clear();
+    }
+
+    /// Commit a staged `PendingEtagBatch` after a clean reconciliation pass.
+    pub async fn commit_etags(&self, batch: PendingEtagBatch) {
+        if batch.is_empty() {
+            return;
+        }
+        if !batch.per_repo.is_empty() {
+            let mut map = self.etags.lock().await;
+            for (_, entries) in batch.per_repo {
+                for (url, etag) in entries {
+                    if map.len() >= MAX_ETAGS {
+                        map.clear();
+                    }
+                    map.insert(url, etag);
+                }
+            }
+        }
+        if !batch.in_progress_runs.is_empty() {
+            let mut cached = self.cached_in_progress_runs.lock().await;
+            for (repo, runs) in batch.in_progress_runs {
+                if runs.is_empty() {
+                    cached.remove(&repo);
+                } else {
+                    cached.insert(repo, runs);
+                }
+            }
         }
     }
 
-    async fn rate_limited_until(&self, now: u64) -> Option<u64> {
-        let rl = self.rate_limit.lock().await;
-        rl.limited_until_s.filter(|&u| now < u)
+    /// Rate-limit snapshot for a specific org (or default auth if `None`).
+    #[cfg(test)]
+    pub async fn rate_limit_snapshot_for(&self, org: Option<&str>) -> RateLimitSnapshot {
+        let (_, _, quota) = self.resolve_org(org);
+        let q = quota.lock().await;
+        q.snapshot(Instant::now())
     }
 
-    async fn record_rate_limit(&self, status: StatusCode, headers: &reqwest::header::HeaderMap) {
-        let now = now_epoch_s();
+    /// Aggregate GitHub API rate-limit status across all configured orgs for `/health` and `/state`.
+    pub async fn rate_limit_snapshot(&self) -> RateLimitSnapshot {
+        let now_mono = Instant::now();
+        let mut snapshots = Vec::with_capacity(1 + self.org_auths.len());
+        snapshots.push(self.default_quota.lock().await.snapshot(now_mono));
+        for entry in self.org_auths.values() {
+            snapshots.push(entry.quota.lock().await.snapshot(now_mono));
+        }
+
+        // Prefer reporting any limited org; otherwise report the most constrained known org.
+        let mut best: Option<RateLimitSnapshot> = None;
+        for snap in snapshots {
+            let has_data = snap.is_limited
+                || snap.remaining.is_some()
+                || snap.limit.is_some()
+                || snap.reset_at_s.is_some();
+            if !has_data {
+                continue;
+            }
+            best = match best {
+                None => Some(snap),
+                Some(cur) => {
+                    if snap.is_limited && !cur.is_limited {
+                        Some(snap)
+                    } else if snap.is_limited && cur.is_limited {
+                        // Report the furthest backoff expiry
+                        if snap.limited_until_s > cur.limited_until_s {
+                            Some(snap)
+                        } else {
+                            Some(cur)
+                        }
+                    } else if !cur.is_limited {
+                        match (snap.remaining, cur.remaining) {
+                            (Some(a), Some(b)) if a < b => Some(snap),
+                            (Some(_), None) => Some(snap),
+                            _ => Some(cur),
+                        }
+                    } else {
+                        Some(cur)
+                    }
+                }
+            };
+        }
+        best.unwrap_or_default()
+    }
+
+    async fn rate_limited_until(&self, org: Option<&str>) -> Option<u64> {
+        let (_, _, quota) = self.resolve_org(org);
+        let q = quota.lock().await;
+        q.limited_until_epoch(Instant::now())
+    }
+
+    async fn record_rate_limit(
+        &self,
+        org: Option<&str>,
+        status: StatusCode,
+        headers: &reqwest::header::HeaderMap,
+    ) {
+        let now_mono = Instant::now();
+        let now_s = now_epoch_s();
         let header_u64 = |name: &str| {
             headers
                 .get(name)
@@ -316,43 +526,71 @@ impl GitHubClient {
         let reset_at = header_u64("x-ratelimit-reset");
         let retry_after = header_u64("retry-after");
 
-        let mut rl = self.rate_limit.lock().await;
-        if let Some(r) = remaining {
-            rl.remaining = Some(r);
-        }
-        if let Some(l) = limit {
-            rl.limit = Some(l);
-        }
-        if let Some(ts) = reset_at {
-            rl.reset_at_s = Some(ts);
-        }
+        let (_, _, quota_mutex) = self.resolve_org(org);
+        let mut q = quota_mutex.lock().await;
+
+        let (prev_rem, prev_lim, prev_reset) = match &*q {
+            QuotaStatus::Unknown => (None, None, None),
+            QuotaStatus::Available {
+                remaining,
+                limit,
+                reset_at_s,
+            }
+            | QuotaStatus::BackedOff {
+                remaining,
+                limit,
+                reset_at_s,
+                ..
+            } => (*remaining, *limit, *reset_at_s),
+        };
+        let merged_rem = remaining.or(prev_rem);
+        let merged_lim = limit.or(prev_lim);
+        let merged_reset = reset_at.or(prev_reset);
 
         let is_rate_error = status == StatusCode::TOO_MANY_REQUESTS
             || (status == StatusCode::FORBIDDEN && (remaining == Some(0) || retry_after.is_some()));
+
         if is_rate_error || remaining == Some(0) {
-            let until = retry_after
-                .map(|s| now.saturating_add(s.clamp(5, 3600)))
-                .or(reset_at)
-                .unwrap_or_else(|| now.saturating_add(60));
-            // Bound backoff to at most 1 hour + 60s in case of clock skew.
-            let capped = until.min(now.saturating_add(3660));
-            if capped > now {
-                rl.limited_until_s = Some(capped);
-            }
-        } else if status.is_success() && remaining.is_some_and(|r| r > 0) {
-            rl.limited_until_s = None;
+            // Safe against clock skew (`reset_at <= now_s` falls back to 60s instead of 0).
+            let wait_s = if let Some(ra) = retry_after {
+                ra.clamp(5, 3600)
+            } else if let Some(reset) = reset_at {
+                if reset > now_s {
+                    (reset - now_s).clamp(5, 3660)
+                } else {
+                    60
+                }
+            } else {
+                60
+            };
+            *q = QuotaStatus::BackedOff {
+                until: now_mono + Duration::from_secs(wait_s),
+                until_epoch_s: now_s.saturating_add(wait_s),
+                remaining: merged_rem,
+                limit: merged_lim,
+                reset_at_s: merged_reset,
+            };
+        } else if (status.is_success() && remaining.is_some_and(|r| r > 0))
+            || (matches!(&*q, QuotaStatus::Unknown | QuotaStatus::Available { .. })
+                && (remaining.is_some() || limit.is_some() || reset_at.is_some()))
+        {
+            *q = QuotaStatus::Available {
+                remaining: merged_rem,
+                limit: merged_lim,
+                reset_at_s: merged_reset,
+            };
         }
     }
 
     /// Seed the `run_trust_cache` from an HMAC-verified `workflow_run` webhook payload so
     /// subsequent `workflow_job` deliveries for the same run require zero GitHub API calls.
     pub async fn cache_run_trust(&self, run_id: u64, trust: RunTrust) {
-        let now = now_epoch_s();
+        let now_mono = Instant::now();
         let mut cache = self.run_trust_cache.lock().await;
         if cache.len() > 1024 {
-            cache.retain(|_, (_, exp)| *exp > now);
+            cache.retain(|_, (_, exp)| *exp > now_mono);
         }
-        cache.insert(run_id, (trust, now.saturating_add(RUN_TRUST_TTL_S)));
+        cache.insert(run_id, (trust, now_mono + RUN_TRUST_TTL));
     }
 
     pub fn runner_name_for(&self, pool: &str, slot: usize, now_s: u64) -> String {
@@ -367,11 +605,19 @@ impl GitHubClient {
         labels: &[String],
         work_folder: &str,
     ) -> Result<JitRegistration> {
+        if let Some(until) = self.rate_limited_until(Some(org)).await {
+            let now = now_epoch_s();
+            bail!(
+                "GitHub API rate-limited for org '{org}' until epoch {until} ({}s remaining)",
+                until.saturating_sub(now)
+            );
+        }
         let url = format!(
             "{}/orgs/{org}/actions/runners/generate-jitconfig",
             self.api_url
         );
-        let (_, runner_group_id) = self.resolve_org(Some(org));
+        let (auth, runner_group_id, _) = self.resolve_org(Some(org));
+        let max_attempts = if auth.can_refresh() { 2 } else { 1 };
         let body = JitRequest {
             name: runner_name,
             runner_group_id,
@@ -379,8 +625,11 @@ impl GitHubClient {
             work_folder,
         };
 
-        for attempt in 0..2 {
-            let token = self.bearer_token_for(Some(org), attempt > 0).await?;
+        let mut rejected: Option<String> = None;
+        for attempt in 0..max_attempts {
+            let token = self
+                .bearer_token_for(Some(org), rejected.as_deref())
+                .await?;
             let resp = self
                 .http
                 .post(&url)
@@ -392,9 +641,11 @@ impl GitHubClient {
                 .send()
                 .await
                 .context("calling generate-jitconfig")?;
-            self.record_rate_limit(resp.status(), resp.headers()).await;
+            self.record_rate_limit(Some(org), resp.status(), resp.headers())
+                .await;
 
-            if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+            if resp.status() == StatusCode::UNAUTHORIZED && attempt + 1 < max_attempts {
+                rejected = Some(token);
                 continue;
             }
             if !resp.status().is_success() {
@@ -416,11 +667,23 @@ impl GitHubClient {
     }
 
     /// Best-effort cleanup of a minted JIT runner that never connected (only deletes
-    /// while GitHub still reports it `offline` and `!busy`).
+    /// while GitHub still reports it `offline` and `!busy`). Retries 401 on BOTH GET and DELETE
+    /// for refreshable GitHub App tokens.
     pub async fn delete_runner_if_offline(&self, org: &str, runner_id: u64) -> Result<bool> {
+        if self.rate_limited_until(Some(org)).await.is_some() {
+            return Ok(false);
+        }
         let url = format!("{}/orgs/{org}/actions/runners/{runner_id}", self.api_url);
-        for attempt in 0..2 {
-            let token = self.bearer_token_for(Some(org), attempt > 0).await?;
+        let (auth, _, _) = self.resolve_org(Some(org));
+        let max_attempts = if auth.can_refresh() { 2 } else { 1 };
+
+        // Step 1: GET runner status (retry 401 on refreshable App token).
+        let mut rejected: Option<String> = None;
+        let mut detail_opt: Option<RunnerDetail> = None;
+        for attempt in 0..max_attempts {
+            let token = self
+                .bearer_token_for(Some(org), rejected.as_deref())
+                .await?;
             let get_resp = self
                 .http
                 .get(&url)
@@ -430,20 +693,37 @@ impl GitHubClient {
                 .header(AUTHORIZATION, format!("Bearer {token}"))
                 .send()
                 .await?;
-            self.record_rate_limit(get_resp.status(), get_resp.headers())
+            self.record_rate_limit(Some(org), get_resp.status(), get_resp.headers())
                 .await;
 
-            if get_resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+            if get_resp.status() == StatusCode::UNAUTHORIZED && attempt + 1 < max_attempts {
+                rejected = Some(token);
                 continue;
             }
             if get_resp.status() == StatusCode::NOT_FOUND || !get_resp.status().is_success() {
                 return Ok(false);
             }
-            let detail: RunnerDetail = get_resp.json().await?;
-            if detail.busy || !detail.status.eq_ignore_ascii_case("offline") {
-                return Ok(false);
-            }
+            detail_opt = Some(get_resp.json().await?);
+            break;
+        }
 
+        let Some(detail) = detail_opt else {
+            return Ok(false);
+        };
+        if detail.busy || !detail.status.eq_ignore_ascii_case("offline") {
+            return Ok(false);
+        }
+
+        if self.rate_limited_until(Some(org)).await.is_some() {
+            return Ok(false);
+        }
+
+        // Step 2: DELETE offline runner (also retries 401 on refreshable App token!).
+        let mut del_rejected: Option<String> = None;
+        for attempt in 0..max_attempts {
+            let token = self
+                .bearer_token_for(Some(org), del_rejected.as_deref())
+                .await?;
             let del_resp = self
                 .http
                 .delete(&url)
@@ -453,8 +733,13 @@ impl GitHubClient {
                 .header(AUTHORIZATION, format!("Bearer {token}"))
                 .send()
                 .await?;
-            self.record_rate_limit(del_resp.status(), del_resp.headers())
+            self.record_rate_limit(Some(org), del_resp.status(), del_resp.headers())
                 .await;
+
+            if del_resp.status() == StatusCode::UNAUTHORIZED && attempt + 1 < max_attempts {
+                del_rejected = Some(token);
+                continue;
+            }
             return Ok(del_resp.status().is_success());
         }
         Ok(false)
@@ -463,29 +748,33 @@ impl GitHubClient {
     /// Fetch (and cache) trust metadata for a parent `workflow_run` so the host can
     /// reject fork PRs and disallowed events while allowing any same-repo branch.
     pub async fn get_run_trust(&self, repo_full_name: &str, run_id: u64) -> Result<RunTrust> {
-        let now = now_epoch_s();
+        let now_mono = Instant::now();
         {
             let cache = self.run_trust_cache.lock().await;
             if let Some((trust, expires_at)) = cache.get(&run_id) {
-                if now < *expires_at {
+                if now_mono < *expires_at {
                     return Ok(trust.clone());
                 }
             }
         }
-        if let Some(until) = self.rate_limited_until(now).await {
+        let org = repo_full_name.split('/').next();
+        if let Some(until) = self.rate_limited_until(org).await {
+            let now = now_epoch_s();
             bail!(
                 "GitHub API rate-limited until epoch {until} ({}s remaining)",
                 until.saturating_sub(now)
             );
         }
 
-        let org = repo_full_name.split('/').next();
+        let (auth, _, _) = self.resolve_org(org);
+        let max_attempts = if auth.can_refresh() { 2 } else { 1 };
         let url = format!(
             "{}/repos/{repo_full_name}/actions/runs/{run_id}",
             self.api_url
         );
-        for attempt in 0..2 {
-            let token = self.bearer_token_for(org, attempt > 0).await?;
+        let mut rejected: Option<String> = None;
+        for attempt in 0..max_attempts {
+            let token = self.bearer_token_for(org, rejected.as_deref()).await?;
             let resp = self
                 .http
                 .get(&url)
@@ -496,8 +785,10 @@ impl GitHubClient {
                 .send()
                 .await
                 .context("fetching workflow_run trust metadata")?;
-            self.record_rate_limit(resp.status(), resp.headers()).await;
-            if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+            self.record_rate_limit(org, resp.status(), resp.headers())
+                .await;
+            if resp.status() == StatusCode::UNAUTHORIZED && attempt + 1 < max_attempts {
+                rejected = Some(token);
                 continue;
             }
             if !resp.status().is_success() {
@@ -528,41 +819,94 @@ impl GitHubClient {
         bail!("GET {url} failed after token refresh")
     }
 
-    /// Conditional-ETag scan of active `queued` and `in_progress` workflow runs across `repos`
-    /// to recover any `workflow_job` `queued` events missed during downtime or webhook drops.
-    pub async fn reconcile_queued_jobs(&self, repos: &[String]) -> Result<Vec<QueuedJob>> {
+    /// Two-phase conditional-ETag scan of active `queued` and `in_progress` workflow runs across
+    /// `repos`. ETags are staged in `ReconcileBatch.pending_etags` and ONLY included for repos
+    /// whose entire scan completed without rate-limit aborts or HTTP errors.
+    pub async fn reconcile_queued_jobs_staged(&self, repos: &[String]) -> Result<ReconcileBatch> {
         let mut found = Vec::new();
+        let mut batch = PendingEtagBatch::default();
         let now = now_epoch_s();
-        if let Some(until) = self.rate_limited_until(now).await {
-            warn!(
-                reset_at_s = until,
-                wait_s = until.saturating_sub(now),
-                "skipping reconcile: GitHub API rate-limited"
-            );
-            return Ok(found);
-        }
 
         for full_name in repos {
             let org = full_name.split('/').next();
             let short = full_name.split('/').nth(1).unwrap_or(full_name).to_string();
-            for status in ["queued", "in_progress"] {
-                if self.rate_limited_until(now_epoch_s()).await.is_some() {
-                    return Ok(found);
+
+            // Per-org rate-limit check: skip rate-limited orgs without blocking other orgs.
+            if let Some(until) = self.rate_limited_until(org).await {
+                warn!(
+                    repo = %full_name,
+                    reset_at_s = until,
+                    wait_s = until.saturating_sub(now),
+                    "skipping reconcile for repo: org GitHub API rate-limited"
+                );
+                continue;
+            }
+
+            let mut repo_etags: Vec<(String, String)> = Vec::new();
+            let mut repo_in_progress_runs: Option<Vec<WorkflowRunSummary>> = None;
+            let mut seen_run_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+            let mut repo_clean = true;
+
+            'status_loop: for status in ["queued", "in_progress"] {
+                if self.rate_limited_until(org).await.is_some() {
+                    repo_clean = false;
+                    break;
                 }
                 let runs_url = format!(
                     "{}/repos/{full_name}/actions/runs?status={status}&per_page=30",
                     self.api_url
                 );
-                let Some(runs) = self
+                let runs_to_scan: Vec<WorkflowRunSummary> = match self
                     .get_conditional::<WorkflowRunsResponse>(org, &runs_url)
-                    .await?
-                else {
-                    // 304 Not Modified — nothing changed for this repo/status.
-                    continue;
+                    .await
+                {
+                    Ok(ConditionalGet::Modified { data, etag }) => {
+                        if let Some(et) = etag {
+                            repo_etags.push((runs_url.clone(), et));
+                        }
+                        if status == "in_progress" {
+                            repo_in_progress_runs = Some(data.workflow_runs.clone());
+                        }
+                        data.workflow_runs
+                    }
+                    Ok(ConditionalGet::NotModified) => {
+                        if status == "in_progress" {
+                            // Never let a 304 on `/actions/runs?status=in_progress` mask newly
+                            // queued Stage-2 jobs: still conditionally poll `/runs/{id}/jobs`
+                            // for each cached active run!
+                            self.cached_in_progress_runs
+                                .lock()
+                                .await
+                                .get(full_name)
+                                .cloned()
+                                .unwrap_or_default()
+                        } else {
+                            continue;
+                        }
+                    }
+                    Ok(ConditionalGet::RateLimited) => {
+                        repo_clean = false;
+                        break;
+                    }
+                    Ok(ConditionalGet::Error(status)) => {
+                        debug!(repo = %full_name, %status, "reconcile runs GET error status");
+                        repo_clean = false;
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(repo = %full_name, status, "reconcile runs GET error: {e}");
+                        repo_clean = false;
+                        break;
+                    }
                 };
-                for run in runs.workflow_runs {
-                    if self.rate_limited_until(now_epoch_s()).await.is_some() {
-                        return Ok(found);
+
+                for run in runs_to_scan {
+                    if !seen_run_ids.insert(run.id) {
+                        continue;
+                    }
+                    if self.rate_limited_until(org).await.is_some() {
+                        repo_clean = false;
+                        break 'status_loop;
                     }
                     if let Some(event) = run.event.clone() {
                         let base_name = run
@@ -586,15 +930,35 @@ impl GitHubClient {
                         "{}/repos/{full_name}/actions/runs/{}/jobs?per_page=100",
                         self.api_url, run.id
                     );
-                    let Some(jobs) = self
+                    let jobs = match self
                         .get_conditional::<WorkflowJobsResponse>(org, &jobs_url)
-                        .await?
-                    else {
-                        continue;
+                        .await
+                    {
+                        Ok(ConditionalGet::Modified { data, etag }) => {
+                            if let Some(et) = etag {
+                                repo_etags.push((jobs_url.clone(), et));
+                            }
+                            data
+                        }
+                        Ok(ConditionalGet::NotModified) => continue,
+                        Ok(ConditionalGet::RateLimited) => {
+                            repo_clean = false;
+                            break 'status_loop;
+                        }
+                        Ok(ConditionalGet::Error(status)) => {
+                            debug!(repo = %full_name, run_id = run.id, %status, "reconcile jobs GET error status");
+                            repo_clean = false;
+                            break 'status_loop;
+                        }
+                        Err(e) => {
+                            warn!(repo = %full_name, run_id = run.id, "reconcile jobs GET error: {e}");
+                            repo_clean = false;
+                            break 'status_loop;
+                        }
                     };
                     for job in jobs.jobs {
                         if job.status == "queued" {
-                            found.push(QueuedJob {
+                            found.push(UnverifiedJob {
                                 job_id: job.id,
                                 run_id: job.run_id,
                                 repo_name: short.clone(),
@@ -603,28 +967,57 @@ impl GitHubClient {
                                 head_sha: run.head_sha.clone(),
                                 job_name: job.name,
                                 labels: job.labels,
-                                queued_at_s: now,
-                                run_verified: false,
                             });
                         }
                     }
                 }
             }
+
+            // Two-phase commit: ONLY stage ETags for repos whose entire scan completed cleanly!
+            if repo_clean {
+                for (url, etag) in repo_etags {
+                    batch.stage_etag(full_name, url, etag);
+                }
+                if let Some(runs) = repo_in_progress_runs {
+                    batch.stage_in_progress_runs(full_name, runs);
+                }
+            } else {
+                debug!(
+                    repo = %full_name,
+                    "discarding staged ETags for incomplete/errored repo scan"
+                );
+            }
         }
-        Ok(found)
+
+        Ok(ReconcileBatch {
+            jobs: found,
+            pending_etags: batch,
+        })
+    }
+
+    /// Convenience wrapper that reconciles and immediately commits clean repo ETags.
+    #[cfg(test)]
+    pub async fn reconcile_queued_jobs(&self, repos: &[String]) -> Result<Vec<UnverifiedJob>> {
+        let batch = self.reconcile_queued_jobs_staged(repos).await?;
+        self.commit_etags(batch.pending_etags).await;
+        Ok(batch.jobs)
     }
 
     async fn get_conditional<T: for<'de> Deserialize<'de>>(
         &self,
         org: Option<&str>,
         url: &str,
-    ) -> Result<Option<T>> {
-        if self.rate_limited_until(now_epoch_s()).await.is_some() {
-            return Ok(None);
+    ) -> Result<ConditionalGet<T>> {
+        if self.rate_limited_until(org).await.is_some() {
+            return Ok(ConditionalGet::RateLimited);
         }
         let prev_etag = self.etags.lock().await.get(url).cloned();
-        for attempt in 0..2 {
-            let token = self.bearer_token_for(org, attempt > 0).await?;
+        let (auth, _, _) = self.resolve_org(org);
+        let max_attempts = if auth.can_refresh() { 2 } else { 1 };
+        let mut rejected: Option<String> = None;
+
+        for attempt in 0..max_attempts {
+            let token = self.bearer_token_for(org, rejected.as_deref()).await?;
             let mut req = self
                 .http
                 .get(url)
@@ -636,33 +1029,45 @@ impl GitHubClient {
                 req = req.header(IF_NONE_MATCH, etag);
             }
             let resp = req.send().await?;
-            self.record_rate_limit(resp.status(), resp.headers()).await;
-            if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+            let status = resp.status();
+            self.record_rate_limit(org, status, resp.headers()).await;
+            if status == StatusCode::UNAUTHORIZED && attempt + 1 < max_attempts {
+                rejected = Some(token);
                 continue;
             }
-            if resp.status() == StatusCode::NOT_MODIFIED {
+            if status == StatusCode::NOT_MODIFIED {
                 debug!(%url, "304 Not Modified");
-                return Ok(None);
+                return Ok(ConditionalGet::NotModified);
             }
-            if !resp.status().is_success() {
-                warn!(%url, status = %resp.status(), "reconcile GET failed");
-                return Ok(None);
+            if self.rate_limited_until(org).await.is_some()
+                && (status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::FORBIDDEN)
+            {
+                return Ok(ConditionalGet::RateLimited);
             }
-            if let Some(etag) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
-                let mut map = self.etags.lock().await;
-                if map.len() >= MAX_ETAGS {
-                    map.clear();
-                }
-                map.insert(url.to_string(), etag.to_string());
+            if !status.is_success() {
+                warn!(%url, %status, "reconcile GET failed");
+                return Ok(ConditionalGet::Error(status));
             }
+            let new_etag = resp
+                .headers()
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
             let parsed = resp.json::<T>().await?;
-            return Ok(Some(parsed));
+            return Ok(ConditionalGet::Modified {
+                data: parsed,
+                etag: new_etag,
+            });
         }
-        Ok(None)
+        Ok(ConditionalGet::Error(StatusCode::UNAUTHORIZED))
     }
 
-    async fn bearer_token_for(&self, org: Option<&str>, force_refresh: bool) -> Result<String> {
-        let (auth, _) = self.resolve_org(org);
+    async fn bearer_token_for(
+        &self,
+        org: Option<&str>,
+        rejected_token: Option<&str>,
+    ) -> Result<String> {
+        let (auth, _, _) = self.resolve_org(org);
         match auth {
             AuthMode::StaticToken(t) => Ok(t.clone()),
             AuthMode::Unconfigured => {
@@ -676,17 +1081,42 @@ impl GitHubClient {
                 installation_id,
                 encoding_key,
                 cached,
+                refresh_lock,
             } => {
-                let mut guard = cached.lock().await;
-                let now = now_epoch_s();
-                if !force_refresh {
-                    if let Some(ref c) = *guard {
-                        if now + REFRESH_MARGIN_S < c.expires_at_s {
-                            return Ok(c.token.clone());
+                // Fast path: non-blocking read lock; reuse cached token if valid and not rejected.
+                {
+                    let guard = cached.read().await;
+                    if let TokenCache::Valid { token, expires_at } = &*guard {
+                        let not_rejected = rejected_token != Some(token.as_str());
+                        if not_rejected && Instant::now() + REFRESH_MARGIN < *expires_at {
+                            return Ok(token.clone());
                         }
                     }
                 }
-                let jwt = sign_app_jwt(*app_id, encoding_key, now)?;
+
+                // Slow path: serialize refresh per-org and double-check cache to prevent
+                // concurrent 401 refresh stampedes without holding `cached` across HTTP I/O.
+                let _refresh_guard = refresh_lock.lock().await;
+                {
+                    let guard = cached.read().await;
+                    if let TokenCache::Valid { token, expires_at } = &*guard {
+                        let not_rejected = rejected_token != Some(token.as_str());
+                        if not_rejected && Instant::now() + REFRESH_MARGIN < *expires_at {
+                            return Ok(token.clone());
+                        }
+                    }
+                }
+
+                if let Some(until) = self.rate_limited_until(org).await {
+                    let now = now_epoch_s();
+                    bail!(
+                        "GitHub API rate-limited until epoch {until} ({}s remaining)",
+                        until.saturating_sub(now)
+                    );
+                }
+
+                let now_s = now_epoch_s();
+                let jwt = sign_app_jwt(*app_id, encoding_key, now_s)?;
                 let url = format!(
                     "{}/app/installations/{installation_id}/access_tokens",
                     self.api_url
@@ -701,22 +1131,65 @@ impl GitHubClient {
                     .send()
                     .await
                     .context("exchanging GitHub App JWT for installation token")?;
+                self.record_rate_limit(org, resp.status(), resp.headers())
+                    .await;
                 if !resp.status().is_success() {
                     let status = resp.status();
                     let text = resp.text().await.unwrap_or_default();
                     bail!("GitHub App token exchange failed ({status}): {text}");
                 }
                 let parsed: AccessTokenResponse = resp.json().await?;
-                let expires_at_s = now.saturating_add(3600);
+                let ttl_s = parsed
+                    .expires_at
+                    .as_deref()
+                    .and_then(parse_iso8601_utc_secs)
+                    .and_then(|exp| exp.checked_sub(now_s))
+                    .map(|s| s.clamp(60, 7200))
+                    .unwrap_or(3600);
                 let token = parsed.token;
-                *guard = Some(CachedToken {
+                let expires_at = Instant::now() + Duration::from_secs(ttl_s);
+                *cached.write().await = TokenCache::Valid {
                     token: token.clone(),
-                    expires_at_s,
-                });
+                    expires_at,
+                };
                 Ok(token)
             }
         }
     }
+}
+
+/// Parse an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ` or `.sssZ` or `+00:00`) into Unix seconds.
+fn parse_iso8601_utc_secs(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let s = s.strip_suffix('Z').or_else(|| s.strip_suffix("+00:00"))?;
+    let (date, time_raw) = s.split_once('T')?;
+    let time = time_raw.split('.').next()?;
+    let mut d_parts = date.split('-');
+    let year: i64 = d_parts.next()?.parse().ok()?;
+    let month: u32 = d_parts.next()?.parse().ok()?;
+    let day: u32 = d_parts.next()?.parse().ok()?;
+    if d_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut t_parts = time.split(':');
+    let hour: u64 = t_parts.next()?.parse().ok()?;
+    let minute: u64 = t_parts.next()?.parse().ok()?;
+    let second: u64 = t_parts.next()?.parse().ok()?;
+    if t_parts.next().is_some() || hour >= 24 || minute >= 60 || second >= 60 {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil algorithm (days since 1970-01-01).
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3_600 + minute * 60 + second)
 }
 
 fn sign_app_jwt(app_id: u64, key: &EncodingKey, now_s: u64) -> Result<String> {
@@ -780,8 +1253,38 @@ fn load_static_token(env_name: Option<&str>, file: Option<&Path>) -> Result<Stri
         );
         return Ok(trimmed);
     }
-    let _ = SystemTime::now().duration_since(UNIX_EPOCH);
     bail!("no GitHub App credentials and neither ${env_key} nor github.token_file is set")
+}
+
+#[cfg(test)]
+pub(crate) fn test_client(
+    api_url: String,
+    default_token: &str,
+    org_tokens: Vec<(&str, &str, u64)>,
+) -> Arc<GitHubClient> {
+    let mut org_auths = HashMap::new();
+    for (org, tok, group_id) in org_tokens {
+        org_auths.insert(
+            org.to_ascii_lowercase(),
+            OrgAuthEntry {
+                auth: AuthMode::StaticToken(tok.to_string()),
+                runner_group_id: group_id,
+                quota: Mutex::new(QuotaStatus::Unknown),
+            },
+        );
+    }
+    Arc::new(GitHubClient {
+        http: Client::new(),
+        api_url,
+        auth: AuthMode::StaticToken(default_token.to_string()),
+        default_quota: Mutex::new(QuotaStatus::Unknown),
+        org_auths,
+        runner_group_id: 3,
+        runner_name_prefix: "acme".to_string(),
+        etags: Mutex::new(HashMap::new()),
+        cached_in_progress_runs: Mutex::new(HashMap::new()),
+        run_trust_cache: Mutex::new(HashMap::new()),
+    })
 }
 
 #[cfg(test)]
@@ -792,7 +1295,7 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use axum::{Json, Router};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::net::TcpListener;
 
     #[test]
@@ -802,6 +1305,20 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD.encode(pem.as_bytes());
         assert_eq!(decode_pem_bytes(&b64).unwrap(), pem.as_bytes());
         assert!(decode_pem_bytes("not-a-key").is_err());
+    }
+
+    #[test]
+    fn parses_iso8601_utc_timestamps() {
+        assert_eq!(parse_iso8601_utc_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_iso8601_utc_secs("2026-11-18T10:00:00.123Z"),
+            Some(1_794_996_000)
+        );
+        assert_eq!(
+            parse_iso8601_utc_secs("2026-11-18T10:00:00+00:00"),
+            Some(1_794_996_000)
+        );
+        assert_eq!(parse_iso8601_utc_secs("not-a-date"), None);
     }
 
     #[tokio::test]
@@ -847,13 +1364,25 @@ mod tests {
             )
             .route(
                 "/repos/acme/app/actions/runs/500/jobs",
-                get(|| async {
-                    Json(serde_json::json!({
-                        "jobs": [
-                            { "id": 901, "run_id": 500, "name": "build", "status": "queued", "labels": ["self-hosted", "acme-linux-arm64"] },
-                            { "id": 902, "run_id": 500, "name": "done", "status": "completed", "labels": ["self-hosted", "acme-linux-arm64"] }
-                        ]
-                    }))
+                get(|headers: HeaderMap| async move {
+                    if headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+                        == Some("\"etag-jobs-1\"")
+                    {
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    let mut out_headers = HeaderMap::new();
+                    out_headers.insert(ETAG, "\"etag-jobs-1\"".parse().unwrap());
+                    (
+                        StatusCode::OK,
+                        out_headers,
+                        Json(serde_json::json!({
+                            "jobs": [
+                                { "id": 901, "run_id": 500, "name": "build", "status": "queued", "labels": ["self-hosted", "acme-linux-arm64"] },
+                                { "id": 902, "run_id": 500, "name": "done", "status": "completed", "labels": ["self-hosted", "acme-linux-arm64"] }
+                            ]
+                        })),
+                    )
+                        .into_response()
                 }),
             )
             .with_state(hits_clone);
@@ -864,17 +1393,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = Arc::new(GitHubClient {
-            http: Client::new(),
-            api_url: format!("http://{addr}"),
-            auth: AuthMode::StaticToken("test-pat".to_string()),
-            org_auths: HashMap::new(),
-            runner_group_id: 3,
-            runner_name_prefix: "acme".to_string(),
-            etags: Mutex::new(HashMap::new()),
-            run_trust_cache: Mutex::new(HashMap::new()),
-            rate_limit: Mutex::new(RateLimitState::default()),
-        });
+        let client = test_client(format!("http://{addr}"), "test-pat", vec![]);
 
         let jit = client
             .generate_jit_config(
@@ -902,6 +1421,279 @@ mod tests {
             .unwrap();
         assert!(second.is_empty());
         assert!(hits.load(Ordering::SeqCst) >= 4);
+
+        // Clearing ETags forces a fresh fetch returning job 901 again!
+        client.clear_etags().await;
+        let third = client
+            .reconcile_queued_jobs(&["acme/app".to_string()])
+            .await
+            .unwrap();
+        assert!(third.iter().any(|j| j.job_id == 901));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn in_progress_304_still_discovers_stage2_queued_jobs() {
+        let stage2_ready = Arc::new(AtomicBool::new(false));
+        let stage2_flag = stage2_ready.clone();
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/app/actions/runs",
+                get(
+                    |axum::extract::RawQuery(q): axum::extract::RawQuery, headers: HeaderMap| async move {
+                        if q.as_deref().unwrap_or("").contains("status=queued") {
+                            return Json(serde_json::json!({ "workflow_runs": [] })).into_response();
+                        }
+                        if headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+                            == Some("\"etag-inprog\"")
+                        {
+                            return StatusCode::NOT_MODIFIED.into_response();
+                        }
+                        let mut out_headers = HeaderMap::new();
+                        out_headers.insert(ETAG, "\"etag-inprog\"".parse().unwrap());
+                        (
+                            StatusCode::OK,
+                            out_headers,
+                            Json(serde_json::json!({
+                                "workflow_runs": [
+                                    { "id": 600, "head_branch": "main", "head_sha": "abc123" }
+                                ]
+                            })),
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/app/actions/runs/600/jobs",
+                get(move |headers: HeaderMap| {
+                    let stage2_flag = stage2_flag.clone();
+                    async move {
+                        let is_stage2 = stage2_flag.load(Ordering::SeqCst);
+                        let expected_etag = if is_stage2 {
+                            "\"etag-jobs-stage2\""
+                        } else {
+                            "\"etag-jobs-stage1\""
+                        };
+                        if headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+                            == Some(expected_etag)
+                        {
+                            return StatusCode::NOT_MODIFIED.into_response();
+                        }
+                        let mut out_headers = HeaderMap::new();
+                        out_headers.insert(ETAG, expected_etag.parse().unwrap());
+                        let jobs = if is_stage2 {
+                            serde_json::json!([
+                                { "id": 601, "run_id": 600, "name": "stage1", "status": "completed", "labels": ["self-hosted", "linux"] },
+                                { "id": 602, "run_id": 600, "name": "stage2", "status": "queued", "labels": ["self-hosted", "linux"] }
+                            ])
+                        } else {
+                            serde_json::json!([
+                                { "id": 601, "run_id": 600, "name": "stage1", "status": "in_progress", "labels": ["self-hosted", "linux"] }
+                            ])
+                        };
+                        (
+                            StatusCode::OK,
+                            out_headers,
+                            Json(serde_json::json!({ "jobs": jobs })),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = test_client(format!("http://{addr}"), "test-pat", vec![]);
+
+        // Poll 1: run 600 is in_progress with stage1 in_progress (no queued jobs).
+        let first = client
+            .reconcile_queued_jobs(&["acme/app".to_string()])
+            .await
+            .unwrap();
+        assert!(first.is_empty());
+
+        // Stage 2 queues inside run 600; `/actions/runs?status=in_progress` STILL returns 304!
+        stage2_ready.store(true, Ordering::SeqCst);
+        let second = client
+            .reconcile_queued_jobs(&["acme/app".to_string()])
+            .await
+            .unwrap();
+        assert!(
+            second.iter().any(|j| j.job_id == 602),
+            "Stage-2 job must be discovered even when /actions/runs?status=in_progress returns 304"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn partial_scan_error_does_not_poison_etag_cache() {
+        let fail_jobs = Arc::new(AtomicBool::new(true));
+        let fail_flag = fail_jobs.clone();
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/app/actions/runs",
+                get(|headers: HeaderMap| async move {
+                    if headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+                        == Some("\"etag-runs-partial\"")
+                    {
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    let mut out_headers = HeaderMap::new();
+                    out_headers.insert(ETAG, "\"etag-runs-partial\"".parse().unwrap());
+                    (
+                        StatusCode::OK,
+                        out_headers,
+                        Json(serde_json::json!({
+                            "workflow_runs": [
+                                { "id": 700, "head_branch": "main", "head_sha": "abc" }
+                            ]
+                        })),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/repos/acme/app/actions/runs/700/jobs",
+                get(move || {
+                    let fail_flag = fail_flag.clone();
+                    async move {
+                        if fail_flag.load(Ordering::SeqCst) {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "github 500")
+                                .into_response();
+                        }
+                        Json(serde_json::json!({
+                            "jobs": [
+                                { "id": 701, "run_id": 700, "name": "build", "status": "queued", "labels": ["self-hosted", "linux"] }
+                            ]
+                        }))
+                        .into_response()
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = test_client(format!("http://{addr}"), "test-pat", vec![]);
+
+        // First scan: `/runs` returned 200 + ETag, but `/runs/700/jobs` returned 500.
+        // ETag MUST NOT be committed!
+        let first = client
+            .reconcile_queued_jobs(&["acme/app".to_string()])
+            .await
+            .unwrap();
+        assert!(first.is_empty());
+
+        // Second scan after GitHub recovers: must NOT get stuck on 304; must discover job 701!
+        fail_jobs.store(false, Ordering::SeqCst);
+        let second = client
+            .reconcile_queued_jobs(&["acme/app".to_string()])
+            .await
+            .unwrap();
+        assert!(
+            second.iter().any(|j| j.job_id == 701),
+            "ETag from failed partial scan must not hide job 701 on retry"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn per_org_rate_limit_isolation_between_brainwires_and_rtci_dev() {
+        let reset_at = now_epoch_s() + 300;
+        let bw_hits = Arc::new(AtomicUsize::new(0));
+        let rtci_hits = Arc::new(AtomicUsize::new(0));
+        let bw_hits_c = bw_hits.clone();
+        let rtci_hits_c = rtci_hits.clone();
+
+        let app = Router::new()
+            .route(
+                "/repos/Brainwires/app/actions/runs",
+                get(move || {
+                    let bw_hits_c = bw_hits_c.clone();
+                    async move {
+                        bw_hits_c.fetch_add(1, Ordering::SeqCst);
+                        let mut headers = HeaderMap::new();
+                        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+                        headers.insert("x-ratelimit-limit", "5000".parse().unwrap());
+                        headers.insert("x-ratelimit-reset", reset_at.to_string().parse().unwrap());
+                        (StatusCode::FORBIDDEN, headers, "rate limit exceeded").into_response()
+                    }
+                }),
+            )
+            .route(
+                "/repos/rtci-dev/rtci/actions/runs",
+                get(move || {
+                    let rtci_hits_c = rtci_hits_c.clone();
+                    async move {
+                        rtci_hits_c.fetch_add(1, Ordering::SeqCst);
+                        let mut headers = HeaderMap::new();
+                        headers.insert("x-ratelimit-remaining", "4999".parse().unwrap());
+                        headers.insert("x-ratelimit-limit", "5000".parse().unwrap());
+                        (
+                            StatusCode::OK,
+                            headers,
+                            Json(serde_json::json!({ "workflow_runs": [] })),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = test_client(
+            format!("http://{addr}"),
+            "tok-brainwires",
+            vec![("rtci-dev", "tok-rtci", 7)],
+        );
+
+        // Scan Brainwires (hits 403 rate limit) AND rtci-dev (returns 200 with remaining=4999).
+        let _ = client
+            .reconcile_queued_jobs(&["Brainwires/app".to_string(), "rtci-dev/rtci".to_string()])
+            .await
+            .unwrap();
+
+        // rtci-dev MUST have been scanned despite Brainwires being rate-limited!
+        assert_eq!(bw_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(rtci_hits.load(Ordering::SeqCst), 2); // queued + in_progress
+
+        // Brainwires MUST STILL be rate-limited (rtci-dev's 200 did NOT clear Brainwires' backoff!).
+        let bw_snap = client.rate_limit_snapshot_for(Some("Brainwires")).await;
+        assert!(bw_snap.is_limited);
+        let rtci_snap = client.rate_limit_snapshot_for(Some("rtci-dev")).await;
+        assert!(!rtci_snap.is_limited);
+        assert_eq!(rtci_snap.remaining, Some(4999));
+
+        // Second scan skips Brainwires (0 new hits) while still scanning rtci-dev.
+        let _ = client
+            .reconcile_queued_jobs(&["Brainwires/app".to_string(), "rtci-dev/rtci".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(bw_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(rtci_hits.load(Ordering::SeqCst), 4);
+
+        // generate_jit_config for Brainwires also respects Brainwires' rate limit without hitting HTTP.
+        assert!(client
+            .generate_jit_config("Brainwires", "r-1", &["self-hosted".into()], "_work")
+            .await
+            .is_err());
 
         srv.abort();
     }
@@ -963,17 +1755,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = GitHubClient {
-            http: Client::new(),
-            api_url: format!("http://{addr}"),
-            auth: AuthMode::StaticToken("test-pat".to_string()),
-            org_auths: HashMap::new(),
-            runner_group_id: 3,
-            runner_name_prefix: "acme".to_string(),
-            etags: Mutex::new(HashMap::new()),
-            run_trust_cache: Mutex::new(HashMap::new()),
-            rate_limit: Mutex::new(RateLimitState::default()),
-        };
+        let client = test_client(format!("http://{addr}"), "test-pat", vec![]);
 
         let runner = RunnerConfig {
             org: Some("acme".to_string()),
@@ -1008,17 +1790,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backs_off_on_rate_limit_without_hammering_api() {
-        use axum::http::HeaderMap;
-        use axum::response::IntoResponse;
-        use axum::routing::get;
-        use axum::Router;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::net::TcpListener;
-
+    async fn backs_off_on_rate_limit_without_hammering_api_even_with_clock_skew() {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = hits.clone();
-        let reset_at = now_epoch_s() + 300;
+        // Simulate clock skew: x-ratelimit-reset is in the past (reset_at <= now)!
+        let skewed_reset_at = now_epoch_s().saturating_sub(10);
 
         let app = Router::new()
             .route(
@@ -1030,7 +1806,10 @@ mod tests {
                         let mut headers = HeaderMap::new();
                         headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
                         headers.insert("x-ratelimit-limit", "5000".parse().unwrap());
-                        headers.insert("x-ratelimit-reset", reset_at.to_string().parse().unwrap());
+                        headers.insert(
+                            "x-ratelimit-reset",
+                            skewed_reset_at.to_string().parse().unwrap(),
+                        );
                         (StatusCode::FORBIDDEN, headers, "rate limit exceeded").into_response()
                     }
                 }),
@@ -1046,19 +1825,9 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = GitHubClient {
-            http: Client::new(),
-            api_url: format!("http://{addr}"),
-            auth: AuthMode::StaticToken("test-pat".to_string()),
-            org_auths: HashMap::new(),
-            runner_group_id: 3,
-            runner_name_prefix: "acme".to_string(),
-            etags: Mutex::new(HashMap::new()),
-            run_trust_cache: Mutex::new(HashMap::new()),
-            rate_limit: Mutex::new(RateLimitState::default()),
-        };
+        let client = test_client(format!("http://{addr}"), "test-pat", vec![]);
 
-        // First reconcile hits 403 on the first repo/status and immediately stops.
+        // First reconcile hits 403 on the first repo/status and backs off even with clock skew.
         let _ = client
             .reconcile_queued_jobs(&["acme/app".to_string(), "acme/other".to_string()])
             .await
@@ -1093,6 +1862,39 @@ mod tests {
         assert!(cached.same_repo);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn static_token_does_not_retry_on_401() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        let app = Router::new().route(
+            "/orgs/acme/actions/runners/generate-jitconfig",
+            post(move || {
+                let hits_c = hits_c.clone();
+                async move {
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::UNAUTHORIZED
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = test_client(format!("http://{addr}"), "bad-pat", vec![]);
+        assert!(client
+            .generate_jit_config("acme", "r-1", &["self-hosted".into()], "_work")
+            .await
+            .is_err());
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "StaticToken must not retry identical token on 401"
+        );
         srv.abort();
     }
 
@@ -1138,25 +1940,11 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let mut org_auths = HashMap::new();
-        org_auths.insert(
-            "rtci-dev".to_string(),
-            OrgAuthEntry {
-                auth: AuthMode::StaticToken("tok-rtci".to_string()),
-                runner_group_id: 7,
-            },
+        let client = test_client(
+            format!("http://{addr}"),
+            "tok-brainwires",
+            vec![("rtci-dev", "tok-rtci", 7)],
         );
-        let client = GitHubClient {
-            http: Client::new(),
-            api_url: format!("http://{addr}"),
-            auth: AuthMode::StaticToken("tok-brainwires".to_string()),
-            org_auths,
-            runner_group_id: 3,
-            runner_name_prefix: "denext".to_string(),
-            etags: Mutex::new(HashMap::new()),
-            run_trust_cache: Mutex::new(HashMap::new()),
-            rate_limit: Mutex::new(RateLimitState::default()),
-        };
 
         let bw = client
             .generate_jit_config(
@@ -1179,6 +1967,89 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rtci.runner_id, 22);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn staged_etag_drop_repo_prevents_commit_on_downstream_verification_failure() {
+        let app = Router::new()
+            .route(
+                "/repos/acme/app/actions/runs",
+                get(|headers: HeaderMap| async move {
+                    if headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+                        == Some("\"etag-drop\"")
+                    {
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    let mut h = HeaderMap::new();
+                    h.insert(ETAG, "\"etag-drop\"".parse().unwrap());
+                    (
+                        StatusCode::OK,
+                        h,
+                        Json(serde_json::json!({
+                            "workflow_runs": [
+                                { "id": 800, "head_branch": "main", "head_sha": "abc" }
+                            ]
+                        })),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/repos/acme/app/actions/runs/800/jobs",
+                get(|headers: HeaderMap| async move {
+                    if headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+                        == Some("\"etag-drop-jobs\"")
+                    {
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    let mut h = HeaderMap::new();
+                    h.insert(ETAG, "\"etag-drop-jobs\"".parse().unwrap());
+                    (
+                        StatusCode::OK,
+                        h,
+                        Json(serde_json::json!({
+                            "jobs": [
+                                { "id": 801, "run_id": 800, "name": "build", "status": "queued", "labels": ["self-hosted", "linux"] }
+                            ]
+                        })),
+                    )
+                        .into_response()
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = test_client(format!("http://{addr}"), "test-pat", vec![]);
+
+        // Scan 1 succeeds, but downstream verification fails -> caller drops repo before commit.
+        let mut batch1 = client
+            .reconcile_queued_jobs_staged(&["acme/app".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(batch1.jobs.len(), 1);
+        batch1.pending_etags.drop_repo("acme/app");
+        client.commit_etags(batch1.pending_etags).await;
+
+        // Scan 2 MUST re-discover job 801 (no poisoned 304!), and once committed, Scan 3 gets 304.
+        let batch2 = client
+            .reconcile_queued_jobs_staged(&["acme/app".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(batch2.jobs.len(), 1);
+        assert_eq!(batch2.jobs[0].job_id, 801);
+        client.commit_etags(batch2.pending_etags).await;
+
+        let batch3 = client
+            .reconcile_queued_jobs_staged(&["acme/app".to_string()])
+            .await
+            .unwrap();
+        assert!(batch3.jobs.is_empty());
 
         srv.abort();
     }

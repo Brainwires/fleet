@@ -8,10 +8,52 @@
 //!    runner pools with GitHub App JIT minting, host RAM/VM budgets, ref allowlists,
 //!    warm-slot run affinity, and conditional-ETag safety-net reconciliation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use anyhow::bail;
 use serde::Deserialize;
+
+use crate::spool::SpoolRotation;
+
+/// Explicit resource limit replacing raw `0 = unlimited` sentinels internally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit<T> {
+    Unlimited,
+    Cap(T),
+}
+
+impl Limit<NonZeroU32> {
+    pub fn from_raw_u32(raw: u32) -> Self {
+        match NonZeroU32::new(raw) {
+            Some(cap) => Self::Cap(cap),
+            None => Self::Unlimited,
+        }
+    }
+}
+
+/// Explicit trust verification policy derived from `[runner]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustPolicy {
+    RefAllowlist,
+    SameRepoRun {
+        allowed_events: Vec<String>,
+        any_ref_events: Vec<String>,
+    },
+}
+
+/// Explicit pool operating mode derived from `[[pools]]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PoolMode {
+    Direct,
+    JitSandbox {
+        ready_marker: String,
+        ready_timeout: Duration,
+        work_folder: String,
+    },
+}
 
 /// Top-level `fleet-hookd` configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -36,7 +78,101 @@ pub struct WebhookConfig {
 impl WebhookConfig {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        Ok(toml::from_str(&content)?)
+        Self::from_toml_str(&content)
+    }
+
+    /// Parse TOML and enforce startup invariants fail-fast.
+    pub fn from_toml_str(content: &str) -> anyhow::Result<Self> {
+        let cfg: Self = toml::from_str(content)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validate cross-section and per-pool invariants at startup so misconfigurations
+    /// fail fast instead of silently rejecting or starving jobs at runtime.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.runner.verify_same_repo_run && self.github.is_none() {
+            bail!(
+                "runner.verify_same_repo_run = true requires a [github] section for workflow_run trust verification"
+            );
+        }
+
+        if let Some(gh) = &self.github {
+            let mut seen_orgs = HashSet::new();
+            for org_cfg in &gh.orgs {
+                let normalized = org_cfg.org.trim().to_ascii_lowercase();
+                if normalized.is_empty() {
+                    bail!("github.orgs[].org must not be empty");
+                }
+                if !seen_orgs.insert(normalized.clone()) {
+                    bail!("duplicate github.orgs entry for '{normalized}'");
+                }
+                if org_cfg.installation_id.is_some() && gh.app_id.is_none() {
+                    bail!(
+                        "github.orgs ({}) sets installation_id but github.app_id is unset",
+                        org_cfg.org
+                    );
+                }
+            }
+        }
+
+        let ram_limit = self.runner.ram_limit();
+        let mut seen_pools = HashSet::new();
+        for pool in &self.pools {
+            if pool.name.trim().is_empty() {
+                bail!("pool name must not be empty");
+            }
+            if !seen_pools.insert(pool.name.clone()) {
+                bail!("duplicate pool name '{}'", pool.name);
+            }
+            if pool.labels.is_empty() || pool.labels.iter().any(|l| l.trim().is_empty()) {
+                bail!(
+                    "pool '{}' must define at least one non-empty label",
+                    pool.name
+                );
+            }
+            if NonZeroUsize::new(pool.slots).is_none() {
+                bail!("pool '{}' must configure slots >= 1 (got 0)", pool.name);
+            }
+            if let Limit::Cap(max_ram) = ram_limit {
+                if pool.mem_gb > max_ram.get() {
+                    bail!(
+                        "pool '{}' mem_gb ({}) exceeds runner.max_ram_gb ({}); jobs would starve permanently",
+                        pool.name,
+                        pool.mem_gb,
+                        max_ram.get()
+                    );
+                }
+            }
+            match pool.mode() {
+                PoolMode::Direct => {}
+                PoolMode::JitSandbox {
+                    ready_marker,
+                    ready_timeout,
+                    ..
+                } => {
+                    if self.github.is_none() {
+                        bail!(
+                            "pool '{}' has jit = true but [github] is not configured",
+                            pool.name
+                        );
+                    }
+                    if ready_marker.trim().is_empty() {
+                        bail!(
+                            "pool '{}' has jit = true but ready_marker is empty",
+                            pool.name
+                        );
+                    }
+                    if ready_timeout.is_zero() {
+                        bail!(
+                            "pool '{}' has jit = true but ready_timeout_seconds is 0",
+                            pool.name
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Deployment for a repo + ref. Checks `full_name` first, then short `repo` name.
@@ -108,9 +244,15 @@ pub struct ServerConfig {
     /// Optional JSONL spool file where verified webhook envelopes are appended for Fleet.
     #[serde(default)]
     pub spool_file: Option<PathBuf>,
-    /// Rotate the spool file to `<spool_file>.1` once it exceeds this size (bytes).
+    /// Rotate the spool file to `<spool_file>.1` once it exceeds this size (bytes; 0 = disabled).
     #[serde(default = "default_spool_max_bytes")]
     pub spool_max_bytes: u64,
+}
+
+impl ServerConfig {
+    pub fn spool_rotation(&self) -> SpoolRotation {
+        SpoolRotation::from_raw(self.spool_max_bytes)
+    }
 }
 
 impl Default for ServerConfig {
@@ -196,6 +338,16 @@ pub struct GitHubConfig {
     /// Optional per-organization auth & runner group overrides for multi-org hosts.
     #[serde(default)]
     pub orgs: Vec<GitHubOrgConfig>,
+}
+
+impl GitHubConfig {
+    pub fn reconcile_interval(&self) -> Option<Duration> {
+        if self.reconcile_seconds == 0 || self.reconcile_repos.is_empty() {
+            None
+        } else {
+            Some(Duration::from_secs(self.reconcile_seconds))
+        }
+    }
 }
 
 fn default_github_api_url() -> String {
@@ -303,6 +455,33 @@ impl Default for RunnerConfig {
 }
 
 impl RunnerConfig {
+    pub fn ram_limit(&self) -> Limit<NonZeroU32> {
+        Limit::from_raw_u32(self.max_ram_gb)
+    }
+
+    pub fn vm_limit(&self) -> Limit<NonZeroU32> {
+        Limit::from_raw_u32(self.max_vms)
+    }
+
+    pub fn warm_hold(&self) -> Option<Duration> {
+        if self.warm_hold_seconds == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(self.warm_hold_seconds))
+        }
+    }
+
+    pub fn trust_policy(&self) -> TrustPolicy {
+        if self.verify_same_repo_run {
+            TrustPolicy::SameRepoRun {
+                allowed_events: self.allowed_events.clone(),
+                any_ref_events: self.any_ref_events.clone(),
+            }
+        } else {
+            TrustPolicy::RefAllowlist
+        }
+    }
+
     /// Check organization and repository allowlist without evaluating branch rules.
     pub fn allows_org_and_repo(&self, repo_full_name: &str) -> bool {
         if self.org.is_some() || !self.orgs.is_empty() {
@@ -443,6 +622,24 @@ pub struct PoolConfig {
 }
 
 impl PoolConfig {
+    /// Explicit operating mode (`Direct` vs `JitSandbox`).
+    pub fn mode(&self) -> PoolMode {
+        if self.jit {
+            PoolMode::JitSandbox {
+                ready_marker: self.ready_marker.clone(),
+                ready_timeout: Duration::from_secs(self.ready_timeout_seconds),
+                work_folder: self.work_folder.clone(),
+            }
+        } else {
+            PoolMode::Direct
+        }
+    }
+
+    /// Validated non-zero slot count (defaults to 1 if called on an unvalidated test struct).
+    pub fn slot_count(&self) -> NonZeroUsize {
+        NonZeroUsize::new(self.slots).unwrap_or(NonZeroUsize::MIN)
+    }
+
     /// True if all of this pool's required `labels` are present in `job_labels`.
     pub fn matches_labels(&self, job_labels: &[String]) -> bool {
         !self.labels.is_empty()
@@ -575,7 +772,7 @@ jit = true
 working_dir = "/srv/runners"
 command = { cmd = "bash", args = ["launch.sh", "--slot", "${SLOT}", "--job", "${JOB_ID}"] }
 "#;
-        let config: WebhookConfig = toml::from_str(toml_str).unwrap();
+        let config = WebhookConfig::from_toml_str(toml_str).unwrap();
         assert_eq!(config.server.port, 3033);
         let gh = config.github.as_ref().expect("github config");
         assert_eq!(gh.app_id, Some(12345));
@@ -584,7 +781,10 @@ command = { cmd = "bash", args = ["launch.sh", "--slot", "${SLOT}", "--job", "${
         assert_eq!(gh.reconcile_repos, vec!["acme/app"]);
         assert_eq!(config.runner.host_id, "arm-box");
         assert_eq!(config.pools.len(), 1);
-        assert!(config.pools[0].jit);
+        assert!(matches!(
+            config.pools[0].mode(),
+            PoolMode::JitSandbox { .. }
+        ));
         assert_eq!(
             config.pools[0].jit_labels(),
             vec!["self-hosted", "acme-linux-arm64"]
@@ -626,7 +826,7 @@ host_id = "multi-org-host"
 org = "Brainwires"
 orgs = ["rtci-dev"]
 "#;
-        let config: WebhookConfig = toml::from_str(toml_str).unwrap();
+        let config = WebhookConfig::from_toml_str(toml_str).unwrap();
         let gh = config.github.as_ref().unwrap();
         assert_eq!(gh.orgs.len(), 1);
         assert_eq!(gh.orgs[0].org, "rtci-dev");
@@ -638,5 +838,111 @@ orgs = ["rtci-dev"]
         assert!(config.runner.allows_org_and_repo("Brainwires/deno"));
         assert!(config.runner.allows_org_and_repo("RTCI-DEV/rtci"));
         assert!(!config.runner.allows_org_and_repo("evil/rtci"));
+    }
+
+    #[test]
+    fn validates_startup_invariants_fail_fast() {
+        // verify_same_repo_run = true without [github]
+        let err = WebhookConfig::from_toml_str(
+            r#"
+[runner]
+verify_same_repo_run = true
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("verify_same_repo_run"));
+
+        // jit = true without [github]
+        let err = WebhookConfig::from_toml_str(
+            r#"
+[[pools]]
+name = "linux"
+labels = ["linux"]
+jit = true
+working_dir = "/tmp"
+command = { cmd = "true" }
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("jit = true"));
+
+        // slots = 0 rejected
+        let err = WebhookConfig::from_toml_str(
+            r#"
+[[pools]]
+name = "linux"
+labels = ["linux"]
+slots = 0
+working_dir = "/tmp"
+command = { cmd = "true" }
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("slots >= 1"));
+
+        // empty labels rejected
+        let err = WebhookConfig::from_toml_str(
+            r#"
+[[pools]]
+name = "linux"
+labels = []
+working_dir = "/tmp"
+command = { cmd = "true" }
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("label"));
+
+        // mem_gb > max_ram_gb rejected
+        let err = WebhookConfig::from_toml_str(
+            r#"
+[runner]
+max_ram_gb = 8
+
+[[pools]]
+name = "linux"
+labels = ["linux"]
+mem_gb = 16
+working_dir = "/tmp"
+command = { cmd = "true" }
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds runner.max_ram_gb"));
+
+        // empty ready_marker / zero ready_timeout_seconds on JIT pool rejected
+        let err = WebhookConfig::from_toml_str(
+            r#"
+[github]
+token_env = "TOK"
+
+[[pools]]
+name = "linux"
+labels = ["linux"]
+jit = true
+ready_marker = "  "
+working_dir = "/tmp"
+command = { cmd = "true" }
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ready_marker"));
+
+        let err = WebhookConfig::from_toml_str(
+            r#"
+[github]
+token_env = "TOK"
+
+[[pools]]
+name = "linux"
+labels = ["linux"]
+jit = true
+ready_timeout_seconds = 0
+working_dir = "/tmp"
+command = { cmd = "true" }
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ready_timeout_seconds"));
     }
 }

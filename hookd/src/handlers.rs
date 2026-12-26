@@ -2,16 +2,14 @@
 //! HTTP handlers for `fleet-hookd`.
 //!
 //! Endpoints:
-//! - `GET /health` — liveness summary (`status`, `host_id`, `active_builds`, `busy_slots`)
-//! - `GET /state`  — full host state (active deployments, pools, budgets) for Fleet
+//! - `GET /health` — read-only liveness summary (`status`, `host_id`, `active_builds`, `busy_slots`)
+//! - `GET /state`  — read-only full host state (active deployments, pools, budgets) for Fleet
 //! - `POST /webhook` and `POST /github/hooks` — HMAC-verified GitHub webhook receiver
 //!   handling `ping`, `push`, `delete`, `workflow_job`, and `workflow_run` events.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicI32;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path as AxumPath, State};
@@ -19,21 +17,36 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
-use crate::config::RunTrust;
-use crate::executor::{execute_deployment, execute_jit_launcher, execute_pool_command};
+use crate::config::{PoolMode, RunTrust, TrustPolicy};
+use crate::executor::{
+    execute_deployment, execute_jit_launcher, execute_pool_command, AbortReason, LauncherOutcome,
+};
 use crate::github::RateLimitSnapshot;
-use crate::pool::{ClaimedJob, EnqueueOutcome, HostBudgetSnapshot, PoolStateSnapshot, QueuedJob};
+use crate::pool::{
+    ClaimedJob, EnqueueOutcome, HostBudgetSnapshot, PauseCause, PoolStateSnapshot, ReleaseReason,
+    UnverifiedJob, VerifiedJob,
+};
 use crate::signature::verify_signature;
-use crate::state::{now_epoch_s, AppState, DeploymentState};
+use crate::spool::SpoolWriteResult;
+use crate::state::{
+    now_epoch_s, AppState, ChildProcessState, DeploymentOutcome, DeploymentState, Tick,
+    TrackedJobHandle,
+};
+
+/// Explicit host health status (serializes as `"ok"` or `"degraded"` for wire compatibility).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HealthStatus {
+    Ok,
+    Degraded,
+}
 
 #[derive(Serialize)]
 pub struct HealthResponse {
-    pub status: &'static str,
+    pub status: HealthStatus,
     pub host_id: String,
     pub uptime_s: u64,
     pub active_builds: usize,
@@ -55,23 +68,27 @@ pub struct HostStateResponse {
     pub github_rate_limit: Option<RateLimitSnapshot>,
 }
 
+/// Strictly read-only liveness endpoint (never mutates warm slots or drains pending jobs).
 pub async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let tick = Tick::now();
     let active_builds = state.active.read().await.len();
-    let now = now_epoch_s();
     let (busy_slots, total_slots, paused_pools) = {
-        let mut mgr = state.pools.lock().await;
-        let paused = mgr.snapshot(now).iter().filter(|p| p.paused).count();
-        (mgr.busy_slots(), mgr.total_slots(), paused)
+        let mgr = state.pools.lock().await;
+        mgr.health_summary()
     };
     let github_rate_limit = match &state.github {
         Some(gh) => Some(gh.rate_limit_snapshot().await),
         None => None,
     };
-    let degraded = paused_pools > 0 || github_rate_limit.as_ref().is_some_and(|rl| rl.is_limited);
+    let status = if paused_pools > 0 || github_rate_limit.as_ref().is_some_and(|rl| rl.is_limited) {
+        HealthStatus::Degraded
+    } else {
+        HealthStatus::Ok
+    };
     Json(HealthResponse {
-        status: if degraded { "degraded" } else { "ok" },
+        status,
         host_id: state.config.runner.host_id.clone(),
-        uptime_s: now.saturating_sub(state.started_at_s),
+        uptime_s: state.uptime_s(tick.mono),
         active_builds,
         busy_slots,
         total_slots,
@@ -80,6 +97,7 @@ pub async fn health_handler(State(state): State<AppState>) -> impl IntoResponse 
     })
 }
 
+/// Strictly read-only host state endpoint protected by `AdminAuth`.
 pub async fn state_handler(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if !authorize_admin(&state, &headers) {
         return (
@@ -90,12 +108,12 @@ pub async fn state_handler(State(state): State<AppState>, headers: HeaderMap) ->
         )
             .into_response();
     }
+    let tick = Tick::now();
     let mut active_builds: Vec<String> = state.active.read().await.keys().cloned().collect();
     active_builds.sort();
-    let now = now_epoch_s();
     let (budget, pools) = {
-        let mut mgr = state.pools.lock().await;
-        (mgr.budget(), mgr.snapshot(now))
+        let mgr = state.pools.lock().await;
+        (mgr.budget(), mgr.snapshot(tick))
     };
     let github_rate_limit = match &state.github {
         Some(gh) => Some(gh.rate_limit_snapshot().await),
@@ -103,7 +121,7 @@ pub async fn state_handler(State(state): State<AppState>, headers: HeaderMap) ->
     };
     Json(HostStateResponse {
         host_id: state.config.runner.host_id.clone(),
-        uptime_s: now.saturating_sub(state.started_at_s),
+        uptime_s: state.uptime_s(tick.mono),
         active_builds,
         budget,
         pools,
@@ -112,17 +130,78 @@ pub async fn state_handler(State(state): State<AppState>, headers: HeaderMap) ->
     .into_response()
 }
 
+/// Explicit parsed Git ref (`refs/heads/*` vs `refs/tags/*`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitRef {
+    Branch(String),
+    Tag(String),
+}
+
+impl GitRef {
+    pub fn parse(raw: &str) -> Option<Self> {
+        if let Some(branch) = raw.strip_prefix("refs/heads/") {
+            Some(Self::Branch(branch.to_string()))
+        } else {
+            raw.strip_prefix("refs/tags/")
+                .map(|tag| Self::Tag(tag.to_string()))
+        }
+    }
+}
+
+/// Tagged webhook event parsed strictly according to `x-github-event`.
+enum WebhookEvent {
+    Ping(PingPayload),
+    Delete(DeletePayload),
+    Push(PushPayload),
+    WorkflowJob(WorkflowJobWebhookPayload),
+    WorkflowRun(WorkflowRunWebhookPayload),
+    Ignored(String),
+}
+
 #[derive(Debug, Deserialize)]
-struct WebhookPayload {
-    #[serde(rename = "ref")]
-    ref_name: Option<String>,
-    ref_type: Option<String>,
-    after: Option<String>,
-    action: Option<String>,
-    repository: Option<Repository>,
-    workflow_job: Option<WorkflowJobPayload>,
-    workflow_run: Option<WorkflowRunPayload>,
+struct PingPayload {
+    #[serde(default)]
     zen: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeletePayload {
+    #[serde(rename = "ref", default)]
+    ref_name: Option<String>,
+    #[serde(default)]
+    ref_type: Option<String>,
+    #[serde(default)]
+    repository: Option<Repository>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PushPayload {
+    #[serde(rename = "ref", default)]
+    ref_name: Option<String>,
+    #[serde(default)]
+    after: Option<String>,
+    #[serde(default)]
+    repository: Option<Repository>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkflowJobWebhookPayload {
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    repository: Option<Repository>,
+    #[serde(default)]
+    workflow_job: Option<WorkflowJobPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkflowRunWebhookPayload {
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    repository: Option<Repository>,
+    #[serde(default)]
+    workflow_run: Option<WorkflowRunPayload>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,6 +256,30 @@ fn msg(message: impl Into<String>, build_id: Option<String>) -> Json<WebhookResp
         message: message.into(),
         build_id,
     })
+}
+
+fn parse_webhook_event(
+    event_type: &str,
+    raw_json: &serde_json::Value,
+) -> Result<WebhookEvent, serde_json::Error> {
+    match event_type {
+        "ping" => Ok(WebhookEvent::Ping(serde_json::from_value(
+            raw_json.clone(),
+        )?)),
+        "delete" => Ok(WebhookEvent::Delete(serde_json::from_value(
+            raw_json.clone(),
+        )?)),
+        "push" => Ok(WebhookEvent::Push(serde_json::from_value(
+            raw_json.clone(),
+        )?)),
+        "workflow_job" => Ok(WebhookEvent::WorkflowJob(serde_json::from_value(
+            raw_json.clone(),
+        )?)),
+        "workflow_run" => Ok(WebhookEvent::WorkflowRun(serde_json::from_value(
+            raw_json.clone(),
+        )?)),
+        other => Ok(WebhookEvent::Ignored(other.to_string())),
+    }
 }
 
 pub async fn webhook_handler(
@@ -236,20 +339,11 @@ pub async fn webhook_handler(
         }
     };
 
-    // Optional append to Fleet's JSONL webhook spool before handling.
-    if let Some(spool) = &state.spool {
-        if let Err(e) = spool
-            .append(event_type, delivery_id, raw_json.clone())
-            .await
-        {
-            error!("failed to append webhook spool: {e}");
-        }
-    }
-
-    let payload: WebhookPayload = match serde_json::from_value(raw_json) {
-        Ok(p) => p,
+    // 2. Dispatch by `x-github-event` and validate payload shape BEFORE spooling.
+    let event = match parse_webhook_event(event_type, &raw_json) {
+        Ok(ev) => ev,
         Err(e) => {
-            error!("payload shape mismatch: {e}");
+            error!(event = %event_type, "payload shape mismatch: {e}");
             return (
                 StatusCode::BAD_REQUEST,
                 Json(ErrorResponse {
@@ -260,23 +354,43 @@ pub async fn webhook_handler(
         }
     };
 
-    match event_type {
-        "ping" => {
+    // 3. Spool only validated `workflow_job` / `workflow_run` deliveries.
+    if matches!(
+        event,
+        WebhookEvent::WorkflowJob(_) | WebhookEvent::WorkflowRun(_)
+    ) {
+        if let Some(spool) = &state.spool {
+            match spool.append(event_type, delivery_id, raw_json).await {
+                Ok(SpoolWriteResult::Written) => {}
+                Ok(SpoolWriteResult::Skipped(reason)) => {
+                    debug!(event = %event_type, reason, "skipped webhook spool write");
+                }
+                Err(e) => error!("failed to append webhook spool: {e}"),
+            }
+        }
+    }
+
+    match event {
+        WebhookEvent::Ping(payload) => {
             info!("ping: {:?}", payload.zen);
             msg("pong", None).into_response()
         }
-        "delete" => handle_delete(&state, payload).await.into_response(),
-        "push" => handle_push(&state, payload).await.into_response(),
-        "workflow_job" => handle_workflow_job(&state, payload).await.into_response(),
-        "workflow_run" => handle_workflow_run(&state, payload).await.into_response(),
-        other => {
+        WebhookEvent::Delete(payload) => handle_delete(&state, payload).await.into_response(),
+        WebhookEvent::Push(payload) => handle_push(&state, payload).await.into_response(),
+        WebhookEvent::WorkflowJob(payload) => {
+            handle_workflow_job(&state, payload).await.into_response()
+        }
+        WebhookEvent::WorkflowRun(payload) => {
+            handle_workflow_run(&state, payload).await.into_response()
+        }
+        WebhookEvent::Ignored(other) => {
             info!("ignoring event: {other}");
             msg(format!("ignored event: {other}"), None).into_response()
         }
     }
 }
 
-async fn handle_delete(state: &AppState, payload: WebhookPayload) -> Json<WebhookResponse> {
+async fn handle_delete(state: &AppState, payload: DeletePayload) -> Json<WebhookResponse> {
     let (Some(repo), Some(ref_name)) = (payload.repository.as_ref(), payload.ref_name.as_ref())
     else {
         return msg("delete: missing repo/ref", None);
@@ -285,17 +399,14 @@ async fn handle_delete(state: &AppState, payload: WebhookPayload) -> Json<Webhoo
         return msg("delete: not a tag", None);
     }
     let key = AppState::key(&repo.name, ref_name);
-    let cancelled = {
-        let mut active = state.active.write().await;
-        if let Some(existing) = active.remove(&key) {
-            warn!("tag deleted — cancelling in-flight build for {key}");
-            existing.cancel().await;
-            existing.kill_tree();
-            existing.handle.abort();
-            true
-        } else {
-            false
-        }
+    // Remove under lock, then drop lock before cancelling/killing.
+    let existing = state.active.write().await.remove(&key);
+    let cancelled = if let Some(existing) = existing {
+        warn!("tag deleted — cancelling in-flight build for {key}");
+        existing.cancel_and_kill();
+        true
+    } else {
+        false
     };
     msg(
         if cancelled {
@@ -307,7 +418,7 @@ async fn handle_delete(state: &AppState, payload: WebhookPayload) -> Json<Webhoo
     )
 }
 
-async fn handle_push(state: &AppState, payload: WebhookPayload) -> impl IntoResponse {
+async fn handle_push(state: &AppState, payload: PushPayload) -> impl IntoResponse {
     let Some(repo) = payload.repository else {
         return (
             StatusCode::BAD_REQUEST,
@@ -327,20 +438,20 @@ async fn handle_push(state: &AppState, payload: WebhookPayload) -> impl IntoResp
             .into_response();
     };
 
-    let (is_tag, short_ref) = if let Some(branch) = ref_name.strip_prefix("refs/heads/") {
-        (false, branch.to_string())
-    } else if let Some(tag) = ref_name.strip_prefix("refs/tags/") {
-        (true, tag.to_string())
-    } else {
+    let Some(git_ref) = GitRef::parse(&ref_name) else {
         warn!("unknown ref format: {ref_name}");
         return msg(format!("unknown ref: {ref_name}"), None).into_response();
+    };
+    let (is_tag, short_ref) = match &git_ref {
+        GitRef::Branch(b) => (false, b.as_str()),
+        GitRef::Tag(t) => (true, t.as_str()),
     };
     info!(repo = %repo.full_name, r = %short_ref, tag = is_tag, "push");
 
     let deployment_config =
         match state
             .config
-            .get_deployment(&repo.name, Some(&repo.full_name), &short_ref, is_tag)
+            .get_deployment(&repo.name, Some(&repo.full_name), short_ref, is_tag)
         {
             Some(config) => config.clone(),
             None => {
@@ -353,79 +464,80 @@ async fn handle_push(state: &AppState, payload: WebhookPayload) -> impl IntoResp
             }
         };
 
-    let key = AppState::key(&repo.name, &short_ref);
+    let key = AppState::key(&repo.name, short_ref);
 
-    // Cancel any superseded build for the same repo/ref key.
     let mut vars = HashMap::new();
     vars.insert("REPO_NAME".to_string(), repo.name.clone());
     vars.insert("REPO_FULL_NAME".to_string(), repo.full_name.clone());
-    vars.insert("BRANCH_NAME".to_string(), short_ref.clone());
+    vars.insert("BRANCH_NAME".to_string(), short_ref.to_string());
     if let Some(sha) = payload.after {
         vars.insert("COMMIT_SHA".to_string(), sha);
     }
-    if is_tag {
-        vars.insert("TAG_NAME".to_string(), short_ref.clone());
-        let version = short_ref.strip_prefix('v').unwrap_or(&short_ref);
+    if let GitRef::Tag(tag) = &git_ref {
+        vars.insert("TAG_NAME".to_string(), tag.clone());
+        let version = tag.strip_prefix('v').unwrap_or(tag);
         vars.insert("VERSION".to_string(), version.to_string());
     }
 
     let secret_envs = state.config.secret_env_vars();
-    let cancel = Arc::new(Mutex::new(false));
-    let pgid = Arc::new(AtomicI32::new(0));
-    let cancel_task = cancel.clone();
-    let pgid_task = pgid.clone();
+    let deploy_id = state.next_deploy_id();
+    let proc_state = Arc::new(StdMutex::new(ChildProcessState::SpawningOrIdle));
+    let proc_state_task = proc_state.clone();
     let state_task = state.clone();
     let key_task = key.clone();
 
-    {
+    // Swap entry under the write lock, then drop the lock BEFORE cancelling the superseded build.
+    let superseded = {
         let mut active = state.active.write().await;
-        if let Some(existing) = active.remove(&key) {
-            warn!("cancelling in-flight build for {key} (superseded)");
-            existing.cancel().await;
-            existing.kill_tree();
-            existing.handle.abort();
-        }
+        let prev = active.remove(&key);
         let handle = tokio::spawn(async move {
-            let result = execute_deployment(
-                deployment_config,
-                vars,
-                cancel_task.clone(),
-                pgid_task,
-                &secret_envs,
-            )
-            .await;
+            let outcome =
+                execute_deployment(deployment_config, vars, proc_state_task, &secret_envs).await;
             let mut active = state_task.active.write().await;
             if active
                 .get(&key_task)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.cancel, &cancel_task))
+                .is_some_and(|entry| entry.deploy_id == deploy_id)
             {
                 active.remove(&key_task);
             }
-            match result {
-                Ok(()) => info!("build finished for {key_task}"),
-                Err(e) => error!("build failed for {key_task}: {e}"),
+            drop(active);
+            match outcome {
+                DeploymentOutcome::Succeeded => info!("build finished for {key_task}"),
+                DeploymentOutcome::Cancelled => info!("build cancelled for {key_task}"),
+                DeploymentOutcome::Failed(e) => error!("build failed for {key_task}: {e}"),
             }
         });
-        active.insert(key.clone(), DeploymentState::new(handle, cancel, pgid));
+        active.insert(
+            key.clone(),
+            DeploymentState::new(deploy_id, handle, proc_state),
+        );
+        prev
+    };
+    if let Some(existing) = superseded {
+        warn!("cancelling in-flight build for {key} (superseded)");
+        existing.cancel_and_kill();
     }
 
     info!("build started for {key}");
     msg(format!("build started for {key}"), Some(key)).into_response()
 }
 
-async fn handle_workflow_job(state: &AppState, payload: WebhookPayload) -> Json<WebhookResponse> {
+async fn handle_workflow_job(
+    state: &AppState,
+    payload: WorkflowJobWebhookPayload,
+) -> Json<WebhookResponse> {
     let Some(job) = payload.workflow_job else {
         return msg("workflow_job: missing payload", None);
     };
     let action = payload.action.as_deref().unwrap_or("");
-    let now = now_epoch_s();
+    let tick = Tick::now();
 
     match action {
         "queued" => {
             let Some(repo) = payload.repository else {
                 return msg("workflow_job: missing repository", None);
             };
-            let queued = QueuedJob {
+            let queued = UnverifiedJob {
                 job_id: job.id,
                 run_id: job.run_id,
                 repo_name: repo.name,
@@ -434,10 +546,8 @@ async fn handle_workflow_job(state: &AppState, payload: WebhookPayload) -> Json<
                 head_sha: job.head_sha,
                 job_name: job.name,
                 labels: job.labels,
-                queued_at_s: now,
-                run_verified: false,
             };
-            let outcome = verify_and_enqueue_job(state, queued, now).await;
+            let outcome = verify_and_enqueue_job(state, queued, tick).await;
             match outcome {
                 EnqueueOutcome::Claimed(claimed) => {
                     let id = format!("{}/slot-{}", claimed.pool.name, claimed.slot);
@@ -456,7 +566,9 @@ async fn handle_workflow_job(state: &AppState, payload: WebhookPayload) -> Json<
                     info!(pool = %pool, depth, job_id = job.id, "queued workflow_job locally");
                     msg(format!("queued on {pool} (depth {depth})"), None)
                 }
-                EnqueueOutcome::Ignored(reason) => msg(format!("ignored: {reason}"), None),
+                EnqueueOutcome::Ignored(reason) | EnqueueOutcome::VerificationFailed(reason) => {
+                    msg(format!("ignored: {reason}"), None)
+                }
             }
         }
         "in_progress" => {
@@ -464,7 +576,8 @@ async fn handle_workflow_job(state: &AppState, payload: WebhookPayload) -> Json<
                 Some(r) => (r.name, r.full_name),
                 None => (String::new(), String::new()),
             };
-            let actual_job = QueuedJob {
+            // Never forge `VerifiedJob`: pass `UnverifiedJob` to `on_webhook_job_in_progress`.
+            let actual_job = UnverifiedJob {
                 job_id: job.id,
                 run_id: job.run_id,
                 repo_name,
@@ -473,13 +586,11 @@ async fn handle_workflow_job(state: &AppState, payload: WebhookPayload) -> Json<
                 head_sha: job.head_sha,
                 job_name: job.name,
                 labels: job.labels,
-                queued_at_s: now,
-                run_verified: true,
             };
             let (displaced, drained) = state.pools.lock().await.on_webhook_job_in_progress(
                 actual_job,
                 job.runner_name.as_deref(),
-                now,
+                tick,
             );
             if let Some(old_id) = displaced {
                 info!(
@@ -495,14 +606,21 @@ async fn handle_workflow_job(state: &AppState, payload: WebhookPayload) -> Json<
             msg(format!("in_progress job {}", job.id), None)
         }
         "completed" => {
-            state.pools.lock().await.on_webhook_job_completed(job.id);
+            state
+                .pools
+                .lock()
+                .await
+                .on_webhook_job_completed(job.id, tick);
             msg(format!("completed job {}", job.id), None)
         }
         other => msg(format!("workflow_job {other} noted"), None),
     }
 }
 
-async fn handle_workflow_run(state: &AppState, payload: WebhookPayload) -> Json<WebhookResponse> {
+async fn handle_workflow_run(
+    state: &AppState,
+    payload: WorkflowRunWebhookPayload,
+) -> Json<WebhookResponse> {
     let action = payload.action.as_deref().unwrap_or("");
     if let Some(run) = payload.workflow_run {
         // Seed run_trust_cache directly from the HMAC-verified workflow_run webhook so
@@ -528,8 +646,8 @@ async fn handle_workflow_run(state: &AppState, payload: WebhookPayload) -> Json<
             .await;
         }
         if action == "completed" {
-            let now = now_epoch_s();
-            let drained = state.pools.lock().await.on_run_completed(run.id, now);
+            let tick = Tick::now();
+            let drained = state.pools.lock().await.on_run_completed(run.id, tick);
             for next in drained {
                 spawn_claimed_job(state.clone(), next);
             }
@@ -546,19 +664,8 @@ pub struct PauseRequest {
 }
 
 fn authorize_admin(state: &AppState, headers: &HeaderMap) -> bool {
-    let Some(expected) = &state.admin_token else {
-        return false;
-    };
-    let Some(auth) = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    else {
-        return false;
-    };
-    let auth_digest = Sha256::digest(auth.as_bytes());
-    let expected_digest = Sha256::digest(expected.as_bytes());
-    auth_digest.ct_eq(&expected_digest).into()
+    let header = headers.get("authorization").and_then(|v| v.to_str().ok());
+    state.admin_auth.authorize_bearer(header)
 }
 
 pub async fn pause_pool_handler(
@@ -580,7 +687,12 @@ pub async fn pause_pool_handler(
         .and_then(|b| b.0.reason)
         .filter(|r| !r.trim().is_empty())
         .unwrap_or_else(|| "paused by operator".to_string());
-    if state.pools.lock().await.pause_pool(&pool_name, reason) {
+    if state
+        .pools
+        .lock()
+        .await
+        .pause_pool(&pool_name, reason, now_epoch_s())
+    {
         msg(format!("paused pool {pool_name}"), None).into_response()
     } else {
         (
@@ -607,13 +719,19 @@ pub async fn resume_pool_handler(
         )
             .into_response();
     }
-    let now = now_epoch_s();
-    let drained = state.pools.lock().await.resume_pool(&pool_name, now);
+    let tick = Tick::now();
+    let drained = state.pools.lock().await.resume_pool(&pool_name, tick);
     match drained {
         Some(jobs) => {
             for next in jobs {
                 spawn_claimed_job(state.clone(), next);
             }
+            // Clear cached ETags and immediately wake the reconciler so any queued jobs
+            // missed while the pool was paused are fetched right away (not hidden behind 304).
+            if let Some(gh) = &state.github {
+                gh.clear_etags().await;
+            }
+            state.reconcile_notify.notify_one();
             msg(format!("resumed pool {pool_name}"), None).into_response()
         }
         None => (
@@ -628,65 +746,240 @@ pub async fn resume_pool_handler(
 
 pub async fn verify_and_enqueue_job(
     state: &AppState,
-    mut queued: QueuedJob,
-    now: u64,
+    queued: UnverifiedJob,
+    tick: Tick,
 ) -> EnqueueOutcome {
-    if state.config.runner.verify_same_repo_run {
-        // Skip API calls for jobs that don't match any pool on this host.
-        let matches = state
-            .pools
-            .lock()
-            .await
-            .matches_any_pool(&queued.repo_full_name, &queued.labels);
-        if !matches {
-            return EnqueueOutcome::Ignored("no matching pool on this host");
+    let verified = match state.config.runner.trust_policy() {
+        TrustPolicy::RefAllowlist => {
+            match VerifiedJob::verify_ref_allowlist(queued, &state.config.runner) {
+                Ok(v) => v,
+                Err(reason) => return EnqueueOutcome::Ignored(reason),
+            }
         }
-        let Some(gh) = &state.github else {
-            warn!(
-                job_id = queued.job_id,
-                "verify_same_repo_run=true but [github] is not configured; rejecting fail-closed"
-            );
-            return EnqueueOutcome::Ignored("github client missing for run verification");
-        };
-        match gh
-            .get_run_trust(&queued.repo_full_name, queued.run_id)
-            .await
-        {
-            Ok(trust) => {
-                if !state.config.runner.allows_verified_run(
-                    &queued.repo_full_name,
-                    queued.head_branch.as_deref(),
-                    &trust,
-                ) {
+        TrustPolicy::SameRepoRun { .. } => {
+            // Skip API calls for jobs that don't match any pool on this host.
+            let matches = state
+                .pools
+                .lock()
+                .await
+                .matches_any_pool(&queued.repo_full_name, &queued.labels);
+            if !matches {
+                return EnqueueOutcome::Ignored("no matching pool on this host");
+            }
+            let Some(gh) = &state.github else {
+                warn!(
+                    job_id = queued.job_id,
+                    "verify_same_repo_run=true but [github] is not configured; rejecting fail-closed"
+                );
+                return EnqueueOutcome::VerificationFailed(
+                    "github client missing for run verification",
+                );
+            };
+            match gh
+                .get_run_trust(&queued.repo_full_name, queued.run_id)
+                .await
+            {
+                Ok(trust) => {
+                    match VerifiedJob::verify_same_repo_run(queued, &state.config.runner, &trust) {
+                        Ok(v) => v,
+                        Err(reason) => {
+                            warn!(
+                                event = %trust.event,
+                                same_repo = trust.same_repo,
+                                "rejected job by same-repo run verification"
+                            );
+                            return EnqueueOutcome::Ignored(reason);
+                        }
+                    }
+                }
+                Err(e) => {
                     warn!(
                         job_id = queued.job_id,
                         run_id = queued.run_id,
                         repo = %queued.repo_full_name,
-                        event = %trust.event,
-                        same_repo = trust.same_repo,
-                        branch = ?queued.head_branch,
-                        "rejected job by same-repo run verification"
+                        "failed to verify parent workflow_run (fail-closed): {e}"
                     );
-                    return EnqueueOutcome::Ignored("rejected by same-repo run verification");
+                    return EnqueueOutcome::VerificationFailed(
+                        "failed to verify parent workflow_run",
+                    );
                 }
-                queued.run_verified = true;
-            }
-            Err(e) => {
-                warn!(
-                    job_id = queued.job_id,
-                    run_id = queued.run_id,
-                    repo = %queued.repo_full_name,
-                    "failed to verify parent workflow_run (fail-closed): {e}"
-                );
-                return EnqueueOutcome::Ignored("failed to verify parent workflow_run");
             }
         }
+    };
+
+    state.pools.lock().await.on_job_queued(verified, tick)
+}
+
+/// Apply an explicit `LauncherOutcome` to pool state and return the exact `ReleaseReason`.
+pub(crate) async fn apply_jit_outcome(
+    state: &AppState,
+    pool_name: &str,
+    slot: usize,
+    job_id: u64,
+    res: anyhow::Result<LauncherOutcome>,
+) -> ReleaseReason {
+    let now_s = now_epoch_s();
+    match res {
+        Ok(LauncherOutcome::Clean { exit_code }) => {
+            state.pools.lock().await.record_preflight_ok(pool_name);
+            info!(
+                pool = %pool_name,
+                slot,
+                job_id,
+                exit = ?exit_code,
+                "jit launcher finished CLEAN"
+            );
+            ReleaseReason::CompletedClean
+        }
+        Ok(LauncherOutcome::NotClean { exit_code }) => {
+            let cause = PauseCause::SandboxNotClean { exit_code };
+            let reason = cause.display_reason();
+            error!(pool = %pool_name, "{reason}");
+            state
+                .pools
+                .lock()
+                .await
+                .pause_pool_with_cause(pool_name, cause, now_s);
+            ReleaseReason::Aborted
+        }
+        Ok(LauncherOutcome::RunnerOutdated { exit_code }) => {
+            let cause = PauseCause::RunnerOutdated { exit_code };
+            let reason = cause.display_reason();
+            error!(pool = %pool_name, "{reason}");
+            state
+                .pools
+                .lock()
+                .await
+                .pause_pool_with_cause(pool_name, cause, now_s);
+            ReleaseReason::Aborted
+        }
+        Ok(LauncherOutcome::SlotLockBusy { exit_code }) => {
+            warn!(
+                pool = %pool_name,
+                slot,
+                job_id,
+                exit = ?exit_code,
+                "jit launcher reported transient slot lock busy"
+            );
+            ReleaseReason::Aborted
+        }
+        Ok(LauncherOutcome::PreflightFailed { exit_code }) => {
+            warn!(
+                pool = %pool_name,
+                slot,
+                job_id,
+                exit = ?exit_code,
+                "jit launcher failed preflight before READY"
+            );
+            if let Some(reason) = state
+                .pools
+                .lock()
+                .await
+                .record_preflight_failure(pool_name, exit_code, now_s)
+            {
+                error!(pool = %pool_name, "{reason}");
+            }
+            ReleaseReason::PreflightFailed
+        }
+        Ok(LauncherOutcome::Aborted {
+            reason,
+            reached_ready,
+            exit_code,
+        }) => match reason {
+            AbortReason::JobCancelledDuringBoot => {
+                if reached_ready {
+                    state.pools.lock().await.record_preflight_ok(pool_name);
+                }
+                info!(
+                    pool = %pool_name,
+                    slot,
+                    job_id,
+                    exit = ?exit_code,
+                    reached_ready,
+                    "jit launcher aborted: job cancelled during boot"
+                );
+                ReleaseReason::Cancelled
+            }
+            AbortReason::BootTimedOut => {
+                warn!(
+                    pool = %pool_name,
+                    slot,
+                    job_id,
+                    exit = ?exit_code,
+                    "jit launcher aborted: timed out waiting for READY"
+                );
+                if let Some(pause_msg) = state
+                    .pools
+                    .lock()
+                    .await
+                    .record_preflight_failure(pool_name, exit_code, now_s)
+                {
+                    error!(pool = %pool_name, "{pause_msg}");
+                }
+                ReleaseReason::PreflightFailed
+            }
+            AbortReason::JitMintFailed => {
+                // Do NOT reset preflight failure streak and do NOT log CLEAN.
+                warn!(
+                    pool = %pool_name,
+                    slot,
+                    job_id,
+                    exit = ?exit_code,
+                    "jit launcher aborted after READY: JIT mint failed"
+                );
+                ReleaseReason::Aborted
+            }
+            AbortReason::StdinWriteFailed | AbortReason::StdoutReadFailed => {
+                error!(
+                    pool = %pool_name,
+                    slot,
+                    job_id,
+                    exit = ?exit_code,
+                    ?reason,
+                    "jit launcher aborted due to launcher I/O error"
+                );
+                if let Some(pause_msg) = state
+                    .pools
+                    .lock()
+                    .await
+                    .record_preflight_failure(pool_name, exit_code, now_s)
+                {
+                    error!(pool = %pool_name, "{pause_msg}");
+                }
+                ReleaseReason::PreflightFailed
+            }
+        },
+        Err(e) => {
+            error!(
+                pool = %pool_name,
+                slot,
+                job_id,
+                "jit launcher spawn/execution error: {e}"
+            );
+            if let Some(pause_msg) = state
+                .pools
+                .lock()
+                .await
+                .record_preflight_failure(pool_name, None, now_s)
+            {
+                error!(pool = %pool_name, "{pause_msg}");
+            }
+            ReleaseReason::PreflightFailed
+        }
     }
-    state.pools.lock().await.on_job_queued(queued, now)
 }
 
 pub fn spawn_claimed_job(state: AppState, claimed: ClaimedJob) {
-    tokio::spawn(async move {
+    let task_id = state.next_job_task_id();
+    let proc_state = Arc::new(StdMutex::new(ChildProcessState::SpawningOrIdle));
+    let minted_runner = Arc::new(Mutex::new(None::<(String, u64)>));
+
+    let proc_state_task = proc_state.clone();
+    let minted_runner_task = minted_runner.clone();
+    let state_task = state.clone();
+    let state_reg = state.clone();
+
+    let handle = tokio::spawn(async move {
         let mut vars = HashMap::new();
         vars.insert("POOL_NAME".to_string(), claimed.pool.name.clone());
         vars.insert("SLOT".to_string(), claimed.slot.to_string());
@@ -699,7 +992,7 @@ pub fn spawn_claimed_job(state: AppState, claimed: ClaimedJob) {
             .next()
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .or_else(|| state.config.runner.org.clone())
+            .or_else(|| state_task.config.runner.org.clone())
             .unwrap_or_default();
         vars.insert("REPO_ORG".to_string(), repo_org.clone());
         vars.insert("REPO_NAME".to_string(), claimed.job.repo_name.clone());
@@ -717,186 +1010,160 @@ pub fn spawn_claimed_job(state: AppState, claimed: ClaimedJob) {
         );
         vars.insert("LABELS".to_string(), claimed.job.labels.join(","));
 
-        if claimed.pool.jit {
-            let Some(gh) = state.github.clone() else {
-                error!(
-                    pool = %claimed.pool.name,
-                    "pool has jit=true but [github] is not configured"
-                );
-                let now = now_epoch_s();
-                let drained = state
-                    .pools
-                    .lock()
-                    .await
-                    .on_job_finished(claimed.job.job_id, now);
-                for next in drained {
-                    spawn_claimed_job(state.clone(), next);
-                }
-                return;
-            };
-            let org = repo_org.clone();
-            let minted_id = Arc::new(Mutex::new(None::<u64>));
-            let minted_id_for_cb = minted_id.clone();
-            let state_for_cb = state.clone();
-            let gh_for_cb = gh.clone();
-            let org_for_cb = org.clone();
-            let pool_for_cb = claimed.pool.clone();
-            let slot_for_cb = claimed.slot;
-            let job_id_for_cb = claimed.job.job_id;
-
-            let secret_envs = state.config.secret_env_vars();
-            let res = execute_jit_launcher(
-                &claimed.pool.working_dir,
-                &claimed.pool.command,
-                &vars,
-                &secret_envs,
-                &claimed.pool.ready_marker,
-                Duration::from_secs(claimed.pool.ready_timeout_seconds),
-                move || async move {
-                    // Verify the job was not already completed/cancelled while the sandbox booted.
-                    if !state_for_cb
-                        .pools
-                        .lock()
-                        .await
-                        .is_job_active_for_jit(job_id_for_cb)
-                    {
-                        info!(
-                            job_id = job_id_for_cb,
-                            "job finished during sandbox boot; aborting"
-                        );
-                        return Ok(None);
-                    }
-                    let name =
-                        gh_for_cb.runner_name_for(&pool_for_cb.name, slot_for_cb, now_epoch_s());
-                    let labels = pool_for_cb.jit_labels();
-                    let reg = gh_for_cb
-                        .generate_jit_config(&org_for_cb, &name, &labels, &pool_for_cb.work_folder)
-                        .await?;
-                    info!(
-                        pool = %pool_for_cb.name,
-                        slot = slot_for_cb,
-                        org = %org_for_cb,
-                        runner = %reg.runner_name,
-                        runner_id = reg.runner_id,
-                        "minted ephemeral JIT runner"
-                    );
-                    state_for_cb
-                        .pools
-                        .lock()
-                        .await
-                        .bind_runner_name(job_id_for_cb, reg.runner_name.clone());
-                    *minted_id_for_cb.lock().await = Some(reg.runner_id);
-                    Ok(Some(reg.encoded_jit_config))
-                },
-            )
-            .await;
-
-            match res {
-                Ok(verdict) => {
-                    if !verdict.clean {
-                        let reason = format!(
-                            "sandbox NOT CLEAN (exit {:?}); paused fail-closed until resumed",
-                            verdict.exit_code
-                        );
-                        error!(pool = %claimed.pool.name, "{reason}");
-                        state
-                            .pools
-                            .lock()
-                            .await
-                            .pause_pool(&claimed.pool.name, reason);
-                    } else if verdict.runner_outdated {
-                        let reason =
-                            "runner binary outdated (exit 7); paused until image/runner updated"
-                                .to_string();
-                        error!(pool = %claimed.pool.name, "{reason}");
-                        state
-                            .pools
-                            .lock()
-                            .await
-                            .pause_pool(&claimed.pool.name, reason);
-                    } else if !verdict.reached_ready && !verdict.aborted {
-                        warn!(
-                            pool = %claimed.pool.name,
-                            slot = claimed.slot,
-                            job_id = claimed.job.job_id,
-                            exit = ?verdict.exit_code,
-                            "jit launcher failed preflight before READY"
-                        );
-                        if let Some(reason) = state
-                            .pools
-                            .lock()
-                            .await
-                            .record_preflight_failure(&claimed.pool.name, verdict.exit_code)
-                        {
-                            error!(pool = %claimed.pool.name, "{reason}");
-                        }
-                    } else {
-                        if verdict.reached_ready {
-                            state
-                                .pools
-                                .lock()
-                                .await
-                                .record_preflight_ok(&claimed.pool.name);
-                        }
-                        info!(
-                            pool = %claimed.pool.name,
-                            slot = claimed.slot,
-                            job_id = claimed.job.job_id,
-                            exit = ?verdict.exit_code,
-                            reached_ready = verdict.reached_ready,
-                            aborted = verdict.aborted,
-                            "jit launcher finished CLEAN"
-                        );
-                    }
-                }
-                Err(e) => {
+        let release_reason = match claimed.pool.mode() {
+            PoolMode::JitSandbox {
+                ready_marker,
+                ready_timeout,
+                work_folder,
+            } => {
+                let Some(gh) = state_task.github.clone() else {
                     error!(
                         pool = %claimed.pool.name,
-                        slot = claimed.slot,
-                        job_id = claimed.job.job_id,
-                        "jit launcher error: {e}"
+                        "pool has jit=true but [github] is not configured"
                     );
+                    let drained = state_task.pools.lock().await.on_slot_finished(
+                        claimed.lease,
+                        ReleaseReason::ConfigError,
+                        Tick::now(),
+                    );
+                    state_task.job_tasks.lock().await.remove(&task_id);
+                    for next in drained {
+                        spawn_claimed_job(state_task.clone(), next);
+                    }
+                    return;
+                };
+                let org = repo_org.clone();
+                let minted_for_cb = minted_runner_task.clone();
+                let state_for_cb = state_task.clone();
+                let gh_for_cb = gh.clone();
+                let org_for_cb = org.clone();
+                let pool_for_cb = claimed.pool.clone();
+                let slot_for_cb = claimed.slot;
+                let lease_for_cb = claimed.lease;
+
+                let secret_envs = state_task.config.secret_env_vars();
+                let res = execute_jit_launcher(
+                    &claimed.pool.working_dir,
+                    &claimed.pool.command,
+                    &vars,
+                    &secret_envs,
+                    &ready_marker,
+                    ready_timeout,
+                    Some(proc_state_task.clone()),
+                    move || async move {
+                        // Keyed by `SlotLeaseId` (never `job_id`) so mutual swaps never corrupt READY gate.
+                        if !state_for_cb
+                            .pools
+                            .lock()
+                            .await
+                            .is_lease_active_for_jit(lease_for_cb)
+                        {
+                            info!(
+                                pool = %pool_for_cb.name,
+                                slot = slot_for_cb,
+                                "slot lease cancelled during sandbox boot; aborting"
+                            );
+                            return Ok(None);
+                        }
+                        let name = gh_for_cb.runner_name_for(
+                            &pool_for_cb.name,
+                            slot_for_cb,
+                            now_epoch_s(),
+                        );
+                        let labels = pool_for_cb.jit_labels();
+                        let reg = gh_for_cb
+                            .generate_jit_config(&org_for_cb, &name, &labels, &work_folder)
+                            .await?;
+                        info!(
+                            pool = %pool_for_cb.name,
+                            slot = slot_for_cb,
+                            org = %org_for_cb,
+                            runner = %reg.runner_name,
+                            runner_id = reg.runner_id,
+                            "minted ephemeral JIT runner"
+                        );
+                        state_for_cb
+                            .pools
+                            .lock()
+                            .await
+                            .bind_runner_name(lease_for_cb, reg.runner_name.clone());
+                        *minted_for_cb.lock().await = Some((org_for_cb, reg.runner_id));
+                        Ok(Some(reg.encoded_jit_config))
+                    },
+                )
+                .await;
+
+                let reason = apply_jit_outcome(
+                    &state_task,
+                    &claimed.pool.name,
+                    claimed.slot,
+                    claimed.job.job_id,
+                    res,
+                )
+                .await;
+
+                if let Some((minted_org, rid)) = minted_runner_task.lock().await.take() {
+                    let _ = gh.delete_runner_if_offline(&minted_org, rid).await;
+                }
+                reason
+            }
+            PoolMode::Direct => {
+                let secret_envs = state_task.config.secret_env_vars();
+                let res = execute_pool_command(
+                    &claimed.pool.working_dir,
+                    &claimed.pool.command,
+                    &vars,
+                    &secret_envs,
+                    Some(proc_state_task.clone()),
+                )
+                .await;
+                match res {
+                    Ok(()) => {
+                        info!(
+                            pool = %claimed.pool.name,
+                            slot = claimed.slot,
+                            job_id = claimed.job.job_id,
+                            "pool launcher finished"
+                        );
+                        ReleaseReason::CompletedClean
+                    }
+                    Err(e) => {
+                        error!(
+                            pool = %claimed.pool.name,
+                            slot = claimed.slot,
+                            job_id = claimed.job.job_id,
+                            "pool launcher failed: {e}"
+                        );
+                        ReleaseReason::Aborted
+                    }
                 }
             }
-            let rid = *minted_id.lock().await;
-            if let Some(rid) = rid {
-                let _ = gh.delete_runner_if_offline(&org, rid).await;
-            }
-        } else {
-            let secret_envs = state.config.secret_env_vars();
-            let res = execute_pool_command(
-                &claimed.pool.working_dir,
-                &claimed.pool.command,
-                &vars,
-                &secret_envs,
-            )
-            .await;
-            match res {
-                Ok(()) => info!(
-                    pool = %claimed.pool.name,
-                    slot = claimed.slot,
-                    job_id = claimed.job.job_id,
-                    "pool launcher finished"
-                ),
-                Err(e) => error!(
-                    pool = %claimed.pool.name,
-                    slot = claimed.slot,
-                    job_id = claimed.job.job_id,
-                    "pool launcher failed: {e}"
-                ),
-            }
-        }
+        };
 
-        // Ensure slot is released even if the `workflow_job` completed webhook was missed.
-        let now = now_epoch_s();
-        let drained = state.pools.lock().await.on_slot_finished(
-            &claimed.pool.name,
-            claimed.slot,
-            claimed.job.job_id,
-            now,
+        // Release slot using its exact `SlotLeaseId` and `ReleaseReason`.
+        let drained = state_task.pools.lock().await.on_slot_finished(
+            claimed.lease,
+            release_reason,
+            Tick::now(),
         );
+        state_task.job_tasks.lock().await.remove(&task_id);
         for next in drained {
-            spawn_claimed_job(state.clone(), next);
+            spawn_claimed_job(state_task.clone(), next);
+        }
+    });
+
+    // Register spawned task handle for graceful shutdown cleanup.
+    tokio::spawn(async move {
+        let mut tasks = state_reg.job_tasks.lock().await;
+        if !handle.is_finished() {
+            tasks.insert(
+                task_id,
+                TrackedJobHandle {
+                    handle,
+                    proc_state,
+                    minted_runner,
+                },
+            );
         }
     });
 }
@@ -904,13 +1171,22 @@ pub fn spawn_claimed_job(state: AppState, claimed: ClaimedJob) {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::{Json, Router};
     use hmac::{Hmac, Mac};
+    use reqwest::header::{ETAG, IF_NONE_MATCH};
     use sha2::Sha256;
     use tokio::net::TcpListener;
 
+    use super::*;
     use crate::config::WebhookConfig;
+    use crate::github::test_client;
     use crate::routes::create_router;
     use crate::state::AppState;
 
@@ -920,6 +1196,20 @@ mod tests {
         let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
         mac.update(body);
         format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+    }
+
+    async fn spawn_test_server_with_state(state: AppState) -> String {
+        let app = create_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+        format!("http://{addr}")
     }
 
     async fn spawn_test_server(
@@ -933,17 +1223,7 @@ mod tests {
             None,
             admin_token.map(str::to_string),
         );
-        let app = create_router(state);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await;
-        });
-        format!("http://{addr}")
+        spawn_test_server_with_state(state).await
     }
 
     fn sample_config(spool_file: Option<PathBuf>) -> WebhookConfig {
@@ -967,35 +1247,43 @@ working_dir = "/tmp"
 command = {{ cmd = "true", args = [] }}
 "#
         );
-        toml::from_str(&raw).unwrap()
+        WebhookConfig::from_toml_str(&raw).unwrap()
     }
 
     #[tokio::test]
-    async fn admin_endpoints_fail_closed_when_token_unset() {
-        let base = spawn_test_server(sample_config(None), "webhook-secret-1234567890", None).await;
-        let client = reqwest::Client::new();
+    async fn admin_endpoints_fail_closed_when_token_unset_or_empty() {
+        for tok in [None, Some(""), Some("   ")] {
+            let base =
+                spawn_test_server(sample_config(None), "webhook-secret-1234567890", tok).await;
+            let client = reqwest::Client::new();
 
-        // /health remains reachable as liveness probe
-        let health = client.get(format!("{base}/health")).send().await.unwrap();
-        assert_eq!(health.status(), reqwest::StatusCode::OK);
+            let health = client.get(format!("{base}/health")).send().await.unwrap();
+            assert_eq!(health.status(), reqwest::StatusCode::OK);
 
-        // /state and /pools/*/pause|resume must fail closed (401)
-        let st = client.get(format!("{base}/state")).send().await.unwrap();
-        assert_eq!(st.status(), reqwest::StatusCode::UNAUTHORIZED);
+            let st = client
+                .get(format!("{base}/state"))
+                .header("authorization", "Bearer ")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(st.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-        let pause = client
-            .post(format!("{base}/pools/linux/pause"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(pause.status(), reqwest::StatusCode::UNAUTHORIZED);
+            let pause = client
+                .post(format!("{base}/pools/linux/pause"))
+                .header("authorization", "Bearer ")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(pause.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-        let resume = client
-            .post(format!("{base}/pools/linux/resume"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resume.status(), reqwest::StatusCode::UNAUTHORIZED);
+            let resume = client
+                .post(format!("{base}/pools/linux/resume"))
+                .header("authorization", "Bearer ")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resume.status(), reqwest::StatusCode::UNAUTHORIZED);
+        }
     }
 
     #[tokio::test]
@@ -1048,7 +1336,271 @@ command = {{ cmd = "true", args = [] }}
     }
 
     #[tokio::test]
-    async fn webhook_enforces_hmac_and_writes_v1_spool() {
+    async fn resume_pool_clears_github_etags_and_wakes_reconciler() {
+        let runs_hits = Arc::new(AtomicUsize::new(0));
+        let runs_hits_c = runs_hits.clone();
+        let gh_app = Router::new()
+            .route(
+                "/repos/acme/app/actions/runs",
+                get(move |headers: HeaderMap| {
+                    let runs_hits_c = runs_hits_c.clone();
+                    async move {
+                        runs_hits_c.fetch_add(1, Ordering::SeqCst);
+                        if headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+                            == Some("\"etag-1\"")
+                        {
+                            return reqwest::StatusCode::NOT_MODIFIED.into_response();
+                        }
+                        let mut h = HeaderMap::new();
+                        h.insert(ETAG, "\"etag-1\"".parse().unwrap());
+                        (
+                            reqwest::StatusCode::OK,
+                            h,
+                            Json(serde_json::json!({
+                                "workflow_runs": [
+                                    { "id": 10, "head_branch": "main", "head_sha": "abc" }
+                                ]
+                            })),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/app/actions/runs/10/jobs",
+                get(|headers: HeaderMap| async move {
+                    if headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+                        == Some("\"etag-j1\"")
+                    {
+                        return reqwest::StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    let mut h = HeaderMap::new();
+                    h.insert(ETAG, "\"etag-j1\"".parse().unwrap());
+                    (
+                        reqwest::StatusCode::OK,
+                        h,
+                        Json(serde_json::json!({
+                            "jobs": [
+                                { "id": 55, "run_id": 10, "name": "build", "status": "queued", "labels": ["self-hosted", "linux"] }
+                            ]
+                        })),
+                    )
+                        .into_response()
+                }),
+            );
+        let gh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gh_addr = gh_listener.local_addr().unwrap();
+        let gh_srv = tokio::spawn(async move {
+            let _ = axum::serve(gh_listener, gh_app).await;
+        });
+
+        let gh = test_client(format!("http://{gh_addr}"), "tok", vec![]);
+        // Prime ETag cache so a second reconcile returns empty (304).
+        let first = gh
+            .reconcile_queued_jobs(&["acme/app".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(gh
+            .reconcile_queued_jobs(&["acme/app".to_string()])
+            .await
+            .unwrap()
+            .is_empty());
+
+        let state = AppState::new(
+            sample_config(None),
+            "secret".to_string(),
+            Some(gh.clone()),
+            Some("admin-tok".to_string()),
+        );
+        state
+            .pools
+            .lock()
+            .await
+            .pause_pool("linux", "paused", now_epoch_s());
+
+        let notify = state.reconcile_notify.clone();
+        let notified = tokio::spawn(async move {
+            notify.notified().await;
+        });
+        // Yield briefly so the waiter registers on `Notify`.
+        tokio::task::yield_now().await;
+
+        let base = spawn_test_server_with_state(state).await;
+        let http = reqwest::Client::new();
+        let resp = http
+            .post(format!("{base}/pools/linux/resume"))
+            .header("authorization", "Bearer admin-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        // 1. Reconciler was woken immediately!
+        tokio::time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("reconcile_notify should be signalled on pool resume")
+            .unwrap();
+
+        // 2. GitHub ETags were cleared, so reconciling immediately rediscovers job 55!
+        let after_resume = gh
+            .reconcile_queued_jobs(&["acme/app".to_string()])
+            .await
+            .unwrap();
+        assert!(after_resume.iter().any(|j| j.job_id == 55));
+
+        gh_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn boot_timeout_trips_three_strike_breaker_and_mint_failure_does_not_reset_streak() {
+        let state = AppState::new(sample_config(None), "secret".to_string(), None, None);
+
+        // Two boot timeouts accumulate 2 strikes.
+        for _ in 0..2 {
+            let reason = apply_jit_outcome(
+                &state,
+                "linux",
+                1,
+                100,
+                Ok(LauncherOutcome::Aborted {
+                    reason: AbortReason::BootTimedOut,
+                    reached_ready: false,
+                    exit_code: None,
+                }),
+            )
+            .await;
+            assert_eq!(reason, ReleaseReason::PreflightFailed);
+        }
+        assert!(!state.pools.lock().await.snapshot(Tick::now())[0].paused);
+
+        // A post-READY JIT mint failure must NOT reset the preflight failure streak!
+        let mint_reason = apply_jit_outcome(
+            &state,
+            "linux",
+            1,
+            101,
+            Ok(LauncherOutcome::Aborted {
+                reason: AbortReason::JitMintFailed,
+                reached_ready: true,
+                exit_code: Some(0),
+            }),
+        )
+        .await;
+        assert_eq!(mint_reason, ReleaseReason::Aborted);
+        assert!(!state.pools.lock().await.snapshot(Tick::now())[0].paused);
+
+        // Third boot timeout trips the 3-strike breaker and pauses the pool fail-closed!
+        let reason3 = apply_jit_outcome(
+            &state,
+            "linux",
+            1,
+            102,
+            Ok(LauncherOutcome::Aborted {
+                reason: AbortReason::BootTimedOut,
+                reached_ready: false,
+                exit_code: None,
+            }),
+        )
+        .await;
+        assert_eq!(reason3, ReleaseReason::PreflightFailed);
+        let snap = state.pools.lock().await.snapshot(Tick::now());
+        assert!(snap[0].paused);
+        assert!(snap[0]
+            .pause_reason
+            .as_deref()
+            .unwrap()
+            .contains("3 times in a row"));
+    }
+
+    #[tokio::test]
+    async fn get_health_is_strictly_read_only_and_does_not_mutate_warm_slots() {
+        let raw = r#"
+[server]
+bind = "127.0.0.1"
+port = 0
+
+[runner]
+host_id = "ro-host"
+warm_hold_seconds = 1
+
+[[pools]]
+name = "linux"
+slots = 1
+labels = ["self-hosted", "linux"]
+working_dir = "/tmp"
+command = { cmd = "true", args = [] }
+"#;
+        let cfg = WebhookConfig::from_toml_str(raw).unwrap();
+        let state = AppState::new(cfg, "secret".to_string(), None, None);
+
+        // Put slot 1 into Warm hold and queue job 2 behind it.
+        {
+            let mut mgr = state.pools.lock().await;
+            let tick = Tick::now();
+            let j1 = VerifiedJob::verify_ref_allowlist(
+                UnverifiedJob {
+                    job_id: 1,
+                    run_id: 10,
+                    repo_name: "app".into(),
+                    repo_full_name: "acme/app".into(),
+                    head_branch: Some("main".into()),
+                    head_sha: None,
+                    job_name: "j1".into(),
+                    labels: vec!["self-hosted".into(), "linux".into()],
+                },
+                &state.config.runner,
+            )
+            .unwrap();
+            let EnqueueOutcome::Claimed(c1) = mgr.on_job_queued(j1, tick) else {
+                panic!("expected claim");
+            };
+            let j2 = VerifiedJob::verify_ref_allowlist(
+                UnverifiedJob {
+                    job_id: 2,
+                    run_id: 20,
+                    repo_name: "app".into(),
+                    repo_full_name: "acme/app".into(),
+                    head_branch: Some("main".into()),
+                    head_sha: None,
+                    job_name: "j2".into(),
+                    labels: vec!["self-hosted".into(), "linux".into()],
+                },
+                &state.config.runner,
+            )
+            .unwrap();
+            assert!(matches!(
+                mgr.on_job_queued(j2, tick),
+                EnqueueOutcome::Queued { .. }
+            ));
+            assert!(mgr
+                .on_slot_finished(c1.lease, ReleaseReason::CompletedClean, tick)
+                .is_empty());
+        }
+
+        let base = spawn_test_server_with_state(state.clone()).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        // Calling GET /health after warm hold expiry must NOT mutate internal slots.
+        let health: serde_json::Value = reqwest::Client::new()
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["busy_slots"], 0);
+
+        // The sweeper/drain_pending still finds and drains job 2 cleanly.
+        let drained = state.pools.lock().await.drain_pending(Tick::now());
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].job.job_id, 2);
+    }
+
+    #[tokio::test]
+    async fn webhook_enforces_hmac_validates_by_event_before_spooling_and_ignores_unrelated() {
         let dir = std::env::temp_dir().join(format!(
             "fleet-hookd-http-test-{}-{}",
             std::process::id(),
@@ -1086,6 +1638,34 @@ command = {{ cmd = "true", args = [] }}
             .await
             .unwrap();
         assert_eq!(bad_sig.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Unrelated event with non-standard field types (e.g. ref as integer) -> 200 ignored, NOT 400!
+        let unrelated = br#"{"ref":12345,"repository":"not-an-object"}"#;
+        let ignored = client
+            .post(format!("{base}/webhook"))
+            .header("x-github-event", "issues")
+            .header("x-github-delivery", "deliv-issues")
+            .header("x-hub-signature-256", sign_sha256(secret, unrelated))
+            .body(unrelated.as_slice())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ignored.status(), reqwest::StatusCode::OK);
+        assert!(!spool_path.exists());
+
+        // Malformed workflow_job payload -> 400 and NOT written to spool!
+        let bad_shape = br#"{"action":"queued","workflow_job":"not-an-object"}"#;
+        let rejected = client
+            .post(format!("{base}/webhook"))
+            .header("x-github-event", "workflow_job")
+            .header("x-github-delivery", "deliv-bad")
+            .header("x-hub-signature-256", sign_sha256(secret, bad_shape))
+            .body(bad_shape.as_slice())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert!(!spool_path.exists());
 
         // Valid signature -> 200 and v1 spool written
         let good = client
