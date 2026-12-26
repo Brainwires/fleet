@@ -24,15 +24,18 @@ import { createWindowsProber } from "./probes/windows.ts";
 import { runAgent } from "./run.ts";
 import { applyPlan, describePlan, installPlan, uninstallPlan } from "./service.ts";
 import {
-  type AgentState,
+  commitPendingState,
   defaultStateDir,
+  type EnrolledAgentState,
+  type PendingAgentState,
   readState,
   readStatus,
+  removePendingState,
   sanitizeName,
   statusText,
   systemStateDir,
   userStateDir,
-  writeState,
+  writePendingState,
   writeStatus,
 } from "./state.ts";
 import * as machine from "./machine.ts";
@@ -153,7 +156,11 @@ async function doJoin(
     r = await join({
       fetch: timedFetch,
       now: Date.now,
-      saveState: (s: AgentState) => writeState(machine.stateFs, Deno.build.os, dir, s),
+      stagePending: (s: PendingAgentState) =>
+        writePendingState(machine.stateFs, Deno.build.os, dir, s),
+      saveState: (s: EnrolledAgentState) =>
+        commitPendingState(machine.stateFs, Deno.build.os, dir, s),
+      discardPending: () => removePendingState(machine.stateFs, Deno.build.os, dir),
     }, { hub, token, name, info, allowHttp });
   } catch (e) {
     console.error(`fleet-agent: join failed: ${(e as Error).message}`);

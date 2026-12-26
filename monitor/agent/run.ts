@@ -11,7 +11,7 @@
 import { SAMPLE_INTERVAL_S } from "../shared/protocol.ts";
 import { Pusher } from "./client.ts";
 import type { Prober } from "./probes/common.ts";
-import type { AgentState, AgentStatus } from "./state.ts";
+import type { AgentState, AgentStatus, EnrolledAgentState } from "./state.ts";
 
 export interface RunDeps {
   prober: Prober;
@@ -31,6 +31,13 @@ export const TICK_MS = 1_000;
 export const INFO_EVERY_MS = 600_000;
 export const STATE_RECHECK_MS = 60_000;
 
+function stateChanged(a: EnrolledAgentState, b: EnrolledAgentState): boolean {
+  return a.privateKey !== b.privateKey ||
+    a.hub !== b.hub ||
+    a.allowHttp !== b.allowHttp ||
+    a.agentId !== b.agentId;
+}
+
 /** Runs until `signal` aborts; the reason it ended (an error message, or "stopped"). */
 export async function runAgent(d: RunDeps): Promise<string> {
   const first = await d.loadState();
@@ -38,7 +45,7 @@ export async function runAgent(d: RunDeps): Promise<string> {
   if (typeof first === "string") return first;
   if (!first.enrolled) return "the last join didn't finish: run `fleet-agent join` again";
 
-  let state = first;
+  let state: EnrolledAgentState = first;
   let pusher: Pusher;
   const status = (): AgentStatus => ({
     agentId: state.agentId,
@@ -50,7 +57,7 @@ export async function runAgent(d: RunDeps): Promise<string> {
   });
   const save = () =>
     d.saveStatus(status()).catch((e) => d.log(`can't write the status file: ${e.message}`));
-  const newPusher = (s: AgentState) =>
+  const newPusher = (s: EnrolledAgentState) =>
     new Pusher(s, {
       fetch: d.fetch,
       now: d.now,
@@ -64,24 +71,24 @@ export async function runAgent(d: RunDeps): Promise<string> {
 
   let nextSampleAt = d.now();
   let nextInfoAt = d.now();
-  let nextStateCheck = 0;
+  let nextStateCheck = d.now() + STATE_RECHECK_MS;
   let sampling: Promise<void> | null = null;
 
   while (!d.signal.aborted) {
     const now = d.now();
-    if (pusher.stopped) {
-      if (now >= nextStateCheck) {
-        nextStateCheck = now + STATE_RECHECK_MS;
-        const s = await d.loadState();
-        if (s && typeof s !== "string" && s.enrolled && s.privateKey !== state.privateKey) {
-          state = s;
-          pusher = newPusher(state);
-          nextInfoAt = now;
-          d.log(`joined again as ${state.agentId}: pushing to ${state.hub}`);
-          await save();
-        }
+    if (now >= nextStateCheck) {
+      nextStateCheck = now + STATE_RECHECK_MS;
+      const s = await d.loadState();
+      if (s && typeof s !== "string" && s.enrolled && stateChanged(state, s)) {
+        state = s;
+        pusher = newPusher(state);
+        nextInfoAt = now;
+        nextSampleAt = now;
+        d.log(`joined again as ${state.agentId}: pushing to ${state.hub}`);
+        await save();
       }
-    } else {
+    }
+    if (!pusher.stopped) {
       if (now >= nextInfoAt) {
         nextInfoAt = now + INFO_EVERY_MS;
         pusher.setInfo(await d.prober.info());
@@ -91,9 +98,9 @@ export async function runAgent(d: RunDeps): Promise<string> {
         nextSampleAt += SAMPLE_INTERVAL_S * 1000;
         if (nextSampleAt <= now) nextSampleAt = now + SAMPLE_INTERVAL_S * 1000;
         const p = pusher;
-        sampling = d.prober.sample().then((s) => p.add(s)).catch((e) =>
-          d.log(`sample failed: ${e.message}`)
-        ).finally(() => {
+        sampling = d.prober.sample().then((s) => {
+          if (p === pusher && !p.stopped) p.add(s);
+        }).catch((e) => d.log(`sample failed: ${e.message}`)).finally(() => {
           sampling = null;
         });
       }

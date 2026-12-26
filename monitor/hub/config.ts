@@ -94,19 +94,26 @@ export interface AbsenceRule extends RuleBase {
 
 export type Rule = ThresholdRule | AbsenceRule;
 
-export interface HubConfig {
+/** Boot-time settings bound once at startup; never overwritten by live reloads. */
+export interface ImmutableBootConfig {
   readonly listen: ListenConfig;
-  /** The hub as agents reach it: what the join lines name. */
-  readonly publicUrl: string;
   readonly dataDir: string;
   /** Created 0600 with a random token when missing. */
   readonly adminTokenFile: string;
+}
+
+/** Settings that hot-reload cleanly when `fleet-hub.json` changes. */
+export interface ReloadableHubConfig {
+  /** The hub as agents reach it: what the join lines name. */
+  readonly publicUrl: string;
   readonly retention: Retention;
   /** A machine whose last push is older than this is offline (and `online: false` to Fleet). */
   readonly offlineAfterS: number;
   readonly channels: Readonly<Record<string, Channel>>;
   readonly rules: readonly Rule[];
 }
+
+export interface HubConfig extends ImmutableBootConfig, ReloadableHubConfig {}
 
 export const RULE_ID = /^[A-Za-z0-9][\w.-]{0,63}$/;
 export const CHANNEL_NAME = /^[A-Za-z0-9][\w.-]{0,63}$/;
@@ -535,18 +542,43 @@ export interface ConfigFileDeps {
   log(line: string): void;
 }
 
+function bootOf(c: HubConfig): ImmutableBootConfig {
+  return { listen: c.listen, dataDir: c.dataDir, adminTokenFile: c.adminTokenFile };
+}
+
+function reloadableOf(c: HubConfig): ReloadableHubConfig {
+  return {
+    publicUrl: c.publicUrl,
+    retention: c.retention,
+    offlineAfterS: c.offlineAfterS,
+    channels: c.channels,
+    rules: c.rules,
+  };
+}
+
 /**
  * The hub's configuration as it is now. `check()` re-reads the file when its mtime changed and
- * swaps the config in when the sha differs and the new text validates; a bad file is logged and the
- * last good copy stays. A missing or bad file at start is an error (there is no last good copy).
+ * swaps the reloadable settings in when the sha differs and the new text validates; a bad file is
+ * logged and the last good copy stays. Boot-bound fields (`listen`, `dataDir`, `adminTokenFile`)
+ * never drift from startup — differences are logged and tracked via `restartPending()`. A missing
+ * or bad file at start is an error (there is no last good copy).
  */
 export class LiveConfig {
+  private readonly boot: ImmutableBootConfig;
+  private reloadable: ReloadableHubConfig;
+  private config: HubConfig;
+  private pendingRestart: readonly string[] = [];
+
   private constructor(
     private readonly deps: ConfigFileDeps,
-    private config: HubConfig,
+    initial: HubConfig,
     private mtimeSeen: number | null,
     private shaSeen: string,
-  ) {}
+  ) {
+    this.boot = bootOf(initial);
+    this.reloadable = reloadableOf(initial);
+    this.config = initial;
+  }
 
   static async open(deps: ConfigFileDeps, now: () => number): Promise<LiveConfig> {
     if (deps.path === null) return new LiveConfig(deps, DEFAULT_CONFIG, null, "");
@@ -559,8 +591,18 @@ export class LiveConfig {
     return live;
   }
 
-  /** The newest validation (of a load, a reload or a `validateFile`). */
+  /** The newest validation of a load or reload (`validateFile` never mutates this). */
   lastCheck: ConfigCheck = { ok: true, path: null, errors: [], at: 0 };
+
+  /** The immutable boot settings bound when the hub started. */
+  bootConfig(): ImmutableBootConfig {
+    return this.boot;
+  }
+
+  /** Boot-bound keys whose on-disk values differ from the live process and need a restart. */
+  restartPending(): readonly string[] {
+    return this.pendingRestart;
+  }
 
   current(): HubConfig {
     return this.config;
@@ -587,8 +629,10 @@ export class LiveConfig {
       return false;
     }
     this.lastCheck = { ok: true, path, errors: [], at: now };
-    const restart = restartNeeded(this.config, r.config);
-    this.config = r.config;
+    const restart = restartNeeded(this.boot, r.config);
+    this.pendingRestart = restart;
+    this.reloadable = reloadableOf(r.config);
+    this.config = { ...this.boot, ...this.reloadable };
     this.deps.log(
       `config: reloaded ${path}` +
         (restart.length ? ` (a restart applies: ${restart.join(", ")})` : ""),
@@ -596,7 +640,7 @@ export class LiveConfig {
     return true;
   }
 
-  /** Validate the file as it is now, without changing anything. */
+  /** Validate the file as it is now, side-effect-free (changes neither live config nor `lastCheck`). */
   async validateFile(now: number): Promise<ConfigCheck> {
     const path = this.deps.path;
     if (path === null) return { ok: true, path: null, errors: [], at: now };
@@ -604,14 +648,12 @@ export class LiveConfig {
     const r = text === null
       ? { ok: false as const, errors: ["can't read the file"] }
       : parseConfigText(text);
-    const check: ConfigCheck = { ok: r.ok, path, errors: r.ok ? [] : r.errors, at: now };
-    this.lastCheck = check;
-    return check;
+    return { ok: r.ok, path, errors: r.ok ? [] : r.errors, at: now };
   }
 }
 
 /** The keys a reload can't apply (bound at start): named so the log says so. */
-export function restartNeeded(before: HubConfig, after: HubConfig): string[] {
+export function restartNeeded(before: ImmutableBootConfig, after: ImmutableBootConfig): string[] {
   const out: string[] = [];
   if (JSON.stringify(before.listen) !== JSON.stringify(after.listen)) out.push("listen");
   if (before.dataDir !== after.dataDir) out.push("dataDir");

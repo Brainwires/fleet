@@ -15,9 +15,10 @@
 import { AGENT_ID } from "../shared/protocol.ts";
 
 export const STATE_FILE = "agent.json";
+export const PENDING_STATE_FILE = "agent.json.pending";
 export const STATUS_FILE = "status.json";
 
-export interface AgentState {
+interface AgentStateBase {
   v: 1;
   agentId: string;
   hub: string;
@@ -26,19 +27,35 @@ export interface AgentState {
   /** The raw public key, base64url (what enroll sent). */
   publicKey: string;
   allowHttp: boolean;
-  /** False between the first write and a successful enroll. */
-  enrolled: boolean;
   joinedAt: number;
 }
 
-export interface PushResult {
-  at: number;
-  ok: boolean;
-  /** HTTP status, or null when the hub couldn't be reached. */
-  status: number | null;
-  accepted?: number;
-  error?: string;
+export interface PendingAgentState extends AgentStateBase {
+  status?: "pending-enroll";
+  enrolled: false;
 }
+
+export interface EnrolledAgentState extends AgentStateBase {
+  status?: "enrolled";
+  enrolled: true;
+}
+
+export type AgentState = PendingAgentState | EnrolledAgentState;
+
+export type PushResult =
+  | {
+    readonly ok: true;
+    readonly at: number;
+    readonly status: number;
+    readonly accepted: number;
+  }
+  | {
+    readonly ok: false;
+    readonly at: number;
+    /** HTTP status, or null when the hub couldn't be reached. */
+    readonly status: number | null;
+    readonly error: string;
+  };
 
 export interface AgentStatus {
   agentId: string;
@@ -104,6 +121,8 @@ export interface StateFs {
   chmod(path: string, mode: number): Promise<void>;
   rename(from: string, to: string): Promise<void>;
   mkdir(path: string, mode: number): Promise<void>;
+  /** Best-effort file removal (optional for fakes that don't track pending cleanup). */
+  remove?(path: string): Promise<void>;
 }
 
 /** Writes `text` through a temporary file and a rename, with `mode` (skipped on Windows). */
@@ -118,6 +137,42 @@ async function writeAtomic(
   await fs.writeTextFile(tmp, text, mode);
   if (os !== "windows") await fs.chmod(tmp, mode);
   await fs.rename(tmp, path);
+}
+
+/**
+ * Stages a pending identity to the sibling `agent.json.pending` file (0600) before contacting the
+ * hub, proving the state folder is writable without clobbering an existing enrolled `agent.json`.
+ */
+export async function writePendingState(
+  fs: StateFs,
+  os: string,
+  dir: string,
+  s: PendingAgentState,
+): Promise<void> {
+  await fs.mkdir(dir, 0o755);
+  const pending = joinPath(os, dir, PENDING_STATE_FILE);
+  await fs.writeTextFile(pending, `${JSON.stringify(s, null, 2)}\n`, 0o600);
+  if (os !== "windows") await fs.chmod(pending, 0o600);
+}
+
+/** Best-effort removal of a staged `agent.json.pending` file after a failed join. */
+export async function removePendingState(fs: StateFs, os: string, dir: string): Promise<void> {
+  await fs.remove?.(joinPath(os, dir, PENDING_STATE_FILE));
+}
+
+/** Atomically writes the enrolled state to `agent.json.pending` (0600) and renames it to `agent.json`. */
+export async function commitPendingState(
+  fs: StateFs,
+  os: string,
+  dir: string,
+  s: EnrolledAgentState,
+): Promise<void> {
+  await fs.mkdir(dir, 0o755);
+  const pending = joinPath(os, dir, PENDING_STATE_FILE);
+  const target = joinPath(os, dir, STATE_FILE);
+  await fs.writeTextFile(pending, `${JSON.stringify(s, null, 2)}\n`, 0o600);
+  if (os !== "windows") await fs.chmod(pending, 0o600);
+  await fs.rename(pending, target);
 }
 
 export async function writeState(fs: StateFs, os: string, dir: string, s: AgentState) {
@@ -146,16 +201,21 @@ export function parseState(text: string): AgentState | string {
   ) {
     return "the state file isn't a fleet-agent state";
   }
-  return {
+  const base: AgentStateBase = {
     v: 1,
     agentId: v.agentId,
     hub: v.hub,
     privateKey: v.privateKey,
     publicKey: v.publicKey,
     allowHttp: v.allowHttp === true,
-    enrolled: v.enrolled === true,
     joinedAt: typeof v.joinedAt === "number" ? v.joinedAt : 0,
   };
+  const enrolled = v.status === "enrolled" ||
+    (v.status !== "pending-enroll" && v.enrolled === true);
+  if (enrolled) {
+    return { ...base, status: "enrolled", enrolled: true };
+  }
+  return { ...base, status: "pending-enroll", enrolled: false };
 }
 
 export async function readState(

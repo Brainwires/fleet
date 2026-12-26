@@ -282,6 +282,47 @@ Deno.test("alerts and silences through the API", async () => {
     assertEquals(rules.rules.map((r: { id: string }) => r.id), ["cpu"]);
     const check = await (await hub.admin("GET", "/api/monitor/v1/config/check")).json();
     assertEquals(check.ok, true);
+    // Resolving an alert forbids subsequent ack (409).
+    hub.now = T0 + 10_000;
+    await push(hub, a, [sample(hub.now, { cpu: { pct: 10, cores: [10], load: null } })]);
+    hub.now = T0 + 70_000;
+    await push(hub, a, [sample(hub.now, { cpu: { pct: 10, cores: [10], load: null } })]);
+    const ackResolved = await hub.admin("POST", `/api/monitor/v1/alerts/${id}/ack`, { by: "jo" });
+    assertEquals(ackResolved.status, 409);
+    assertEquals((await ackResolved.json()).error, "invalid");
+  } finally {
+    hub.close();
+  }
+});
+
+Deno.test("B-5: DELETE /agents/:id immediately resolves alerts so same-ID re-enroll never inherits them", async () => {
+  const hub = makeHub({}, [
+    {
+      id: "cpu",
+      kind: "threshold",
+      metric: "cpu.pct",
+      op: ">",
+      value: 50,
+      forS: 0,
+      hosts: ["*"],
+      severity: "warning",
+      channels: [],
+      renotifyS: null,
+    },
+  ]);
+  try {
+    const a1 = await enroll(hub, "web-1");
+    await push(hub, a1, [sample(T0, { cpu: { pct: 95, cores: [95], load: null } })]);
+    assertEquals(hub.store.firingAlerts().length, 1);
+
+    // Revoke and immediately re-enroll with the same ID before any 10s tick runs.
+    const rev = await hub.admin("DELETE", "/api/monitor/v1/agents/web-1");
+    assertEquals(rev.status, 200);
+    assertEquals(hub.store.firingAlerts(), [], "revoke resolves open alerts immediately");
+
+    const a2 = await enroll(hub, "web-1");
+    await push(hub, a2, [sample(T0 + 1000, { cpu: { pct: 10, cores: [10], load: null } })]);
+    assertEquals(hub.store.firingAlerts(), [], "re-enrolled agent inherits no stale alerts");
   } finally {
     hub.close();
   }

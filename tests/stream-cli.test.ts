@@ -412,6 +412,22 @@ Deno.test("args: --once, --count, --run-id, --until, --timeout validation", () =
     parseCliArgs(["--data-dir", "/d", "--timeout", "nope"], null) as string,
     "--timeout must be",
   );
+  assertStringIncludes(
+    parseCliArgs(
+      ["--data-dir", "/d", "--run-id", "1", "--until", "any_failure", "--once"],
+      null,
+    ) as string,
+    "--until cannot be combined",
+  );
+  assertStringIncludes(
+    parseCliArgs(
+      ["--data-dir", "/d", "--run-id", "1", "--until", "completed", "--count", "2"],
+      null,
+    ) as string,
+    "--until cannot be combined",
+  );
+  assertEquals(once.stop, { kind: "count", limit: 1 });
+  assertEquals(until.stop, { kind: "until", until: "any_failure", runIds: [10, 20] });
 });
 
 Deno.test("cli: --once / --count exits 0 after N matching events, ignoring status heartbeats", async () => {
@@ -577,6 +593,59 @@ Deno.test("cli: --timeout exits with code 8 when no matching event arrives", asy
     assertEquals(await runStreamCli(o, t.io), TIMEOUT_EXIT_CODE);
     assertEquals(t.out.length, 0);
     assert(t.err.some((e) => e.includes("timed out")));
+  } finally {
+    await l.stop();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("B-18: live --until any_failure aligns with snapshot on action_required and single-job cancellation", async () => {
+  const s = createStream({
+    token: TOKEN,
+    replay: () => Promise.resolve([]),
+    lastSeq: () => 0,
+    status: () => STATUS,
+    heartbeatMs: 60_000,
+    maxClients: 4,
+  });
+  const l = listenStream(s, 0)!;
+  const dir = await dataDir();
+  await writeStreamState(dir, { port: l.port, pid: 1, started_at: "x" });
+  try {
+    // 1. action_required arrives with sev="warn", kind="finished".
+    {
+      const t = io();
+      const o = parseCliArgs(
+        ["--data-dir", dir, "--run-id", "700", "--until", "any_failure"],
+        null,
+      );
+      assert(typeof o !== "string");
+      const run = runStreamCli(o, t.io);
+      await t.until(() => t.err.some((e) => e.includes("connected")), "connected");
+      s.publish([
+        ev(1, { run_id: 700, sev: "warn", kind: "finished", text: "finished: action_required" }),
+      ]);
+      assertEquals(await run, 0);
+      assertEquals(t.out.length, 1);
+      assertStringIncludes(t.out[0], "action_required");
+    }
+    // 2. Single-job cancellation arrives with sev="muted", kind="finished", text="finished: cancelled".
+    {
+      const t = io();
+      const o = parseCliArgs(
+        ["--data-dir", dir, "--run-id", "701", "--until", "any_failure"],
+        null,
+      );
+      assert(typeof o !== "string");
+      const run = runStreamCli(o, t.io);
+      await t.until(() => t.err.some((e) => e.includes("connected")), "connected");
+      s.publish([
+        ev(2, { run_id: 701, sev: "muted", kind: "finished", text: "finished: cancelled" }),
+      ]);
+      assertEquals(await run, 0);
+      assertEquals(t.out.length, 1);
+      assertStringIncludes(t.out[0], "cancelled");
+    }
   } finally {
     await l.stop();
     await Deno.remove(dir, { recursive: true });

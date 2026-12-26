@@ -495,9 +495,11 @@ Deno.test("contracts: what fleet-hub answers conforms to its schemas and to Flee
       await (await hub.admin("DELETE", "/api/monitor/v1/agents/web-1")).json(),
       "revokeResponse",
     );
-    // The webhook channel's payload.
-    assertEquals(hub.notifications.length, 1);
-    check(adminApi, JSON.parse(webhookBody(hub.notifications[0])), "webhookPayload");
+    // The webhook channel's payloads (initial firing + immediate resolved on revoke).
+    assertEquals(hub.notifications.map((n) => n.kind), ["firing", "resolved"]);
+    for (const n of hub.notifications) {
+      check(adminApi, JSON.parse(webhookBody(n)), "webhookPayload");
+    }
   } finally {
     hub.close();
   }

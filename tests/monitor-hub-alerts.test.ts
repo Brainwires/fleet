@@ -8,7 +8,7 @@
 import { assert, assertEquals } from "@std/assert";
 import { AlertEngine, hostMatches, metricValue, type Notification } from "../monitor/hub/alerts.ts";
 import type { Rule } from "../monitor/hub/config.ts";
-import { type AgentRow, Store } from "../monitor/hub/store.ts";
+import { type ActiveAgentRow, Store } from "../monitor/hub/store.ts";
 import { sample, T0 } from "./monitor-hub-helpers.ts";
 
 const S = 1000;
@@ -50,7 +50,7 @@ const absenceRule = (over: Partial<Rule> = {}): Rule => ({
   ...over,
 } as Rule);
 
-const agent = (id: string, lastAt: number): AgentRow => ({
+const agent = (id: string, lastAt: number): ActiveAgentRow => ({
   id,
   publicKey: "k",
   name: id,
@@ -189,7 +189,15 @@ Deno.test("absence: fires after forS without a push, resolves on the next push",
     engine.tick([agent("web-1", T0), agent("db-1", state.now)]);
     assertEquals(store.firingAlerts().map((a) => [a.host, a.value]), [["web-1", 130]]);
     // A revoked agent's alert resolves and no absence fires for it.
-    engine.tick([{ ...agent("web-1", T0), revokedAt: state.now }, agent("db-1", state.now)]);
+    engine.tick([
+      {
+        ...agent("web-1", T0),
+        publicKey: "",
+        revokedAt: state.now,
+        auth: { status: "revoked", revokedAt: state.now },
+      },
+      agent("db-1", state.now),
+    ]);
     assertEquals(store.firingAlerts(), []);
     assertEquals(state.notifications.at(-1)?.alert.message, "web-1: agent revoked");
   } finally {
@@ -359,6 +367,127 @@ Deno.test("rules change live: a removed rule's alert resolves quietly; a restart
     second.engine.ingest("web-1", cpu(second.state.now + 60 * S, 10));
     assertEquals(store.firingAlerts(), []);
     assertEquals(second.state.notifications.map((n) => n.kind), ["resolved"]);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("B-5: RuleTrack transitions, ack disallowed on resolved, and delivery cache sync", () => {
+  const store = Store.open(":memory:");
+  try {
+    const { engine, state } = engineOver(store, [cpuRule({ forS: 30, renotifyS: 600 })]);
+    assertEquals(engine.trackState("cpu-high", "web-1"), { state: "ok" });
+    engine.ingest("web-1", cpu(T0, 90));
+    assertEquals(engine.trackState("cpu-high", "web-1"), { state: "pending-fire", since: T0 });
+    engine.ingest("web-1", cpu(T0 + 10 * S, 50));
+    assertEquals(engine.trackState("cpu-high", "web-1"), { state: "ok" });
+    engine.ingest("web-1", cpu(T0 + 20 * S, 90));
+    engine.ingest("web-1", cpu(T0 + 50 * S, 92));
+    assertEquals(engine.trackState("cpu-high", "web-1"), { state: "firing" });
+
+    const id = store.firingAlerts()[0].id;
+    engine.recordDelivery(id, { channel: "ops", ok: true, at: T0 + 51 * S });
+    // Trigger a renotify and verify the delivery recorded earlier is still present on the alert.
+    state.now = T0 + 700 * S;
+    engine.tick([agent("web-1", state.now)]);
+    assertEquals(state.notifications.at(-1)?.kind, "renotify");
+    assertEquals(state.notifications.at(-1)?.alert.deliveries.length, 1);
+
+    // Move to pending-resolve, then resolve.
+    engine.ingest("web-1", cpu(T0 + 710 * S, 10));
+    assertEquals(engine.trackState("cpu-high", "web-1"), {
+      state: "pending-resolve",
+      since: T0 + 710 * S,
+    });
+    engine.ingest("web-1", cpu(T0 + 770 * S, 10));
+    assertEquals(engine.trackState("cpu-high", "web-1"), { state: "ok" });
+    assertEquals(store.alert(id)?.state, "resolved");
+
+    // Resolved alerts cannot be acknowledged (engine and store both refuse).
+    assertEquals(engine.ack(id, "jo"), null);
+    assertEquals(store.ackAlert(id, "jo", state.now), null);
+    assertEquals(store.alert(id)?.ackedBy, null);
+    assertEquals(store.alert(id)?.ackedAt, null);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("B-5: flapping clears in SQLite once settled and resumes re-notifications (including across restart)", () => {
+  const store = Store.open(":memory:");
+  try {
+    const rule = cpuRule({ forS: 0, renotifyS: 600 });
+    const { engine, state } = engineOver(store, [rule]);
+    let t = T0;
+    const cycle = () => {
+      engine.ingest("web-1", cpu(t, 90));
+      t += 10 * S;
+      engine.ingest("web-1", cpu(t, 10));
+      t += 60 * S;
+      engine.ingest("web-1", cpu(t, 10));
+      t += 10 * S;
+    };
+    cycle();
+    cycle();
+    engine.ingest("web-1", cpu(t, 90)); // 5th change -> flapping = true, held
+    const held = store.firingAlerts()[0];
+    assertEquals([held.flapping, held.notifiedAt], [true, null]);
+    const beforeCount = state.notifications.length;
+
+    // Advance past FLAP_WINDOW_MS (30 min) without resolving: tick clears flapping and resumes renotify.
+    state.now = t + 31 * 60 * S;
+    engine.tick([agent("web-1", state.now)]);
+    assertEquals(store.alert(held.id)?.flapping, false);
+    assertEquals(state.notifications.length, beforeCount + 1);
+    assertEquals(state.notifications.at(-1)?.kind, "renotify");
+
+    // Simulate a hub restart with stale flapping=1 left in SQLite.
+    store.setAlertFlapping(held.id, true);
+    const restarted = new AlertEngine({
+      store,
+      rules: () => [rule],
+      now: () => state.now,
+      notify: (n) => state.notifications.push(n),
+      onChange: () => state.changes++,
+    });
+    assertEquals(store.alert(held.id)?.flapping, false, "stale DB flapping cleared on startup");
+    assertEquals(restarted.list("firing", 10)[0].flapping, false);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("B-5: revokeHost and re-enroll same-ID generation prevent inheriting stale alerts", () => {
+  const store = Store.open(":memory:");
+  try {
+    const { engine, state } = engineOver(store, [cpuRule({ forS: 30 })]);
+    // Prime a firing alert and a pending-fire track on web-1.
+    engine.ingest("web-1", cpu(T0, 95));
+    engine.ingest("web-1", cpu(T0 + 30 * S, 95));
+    assertEquals(store.firingAlerts().length, 1);
+
+    // Immediate revocation resolves open alerts and clears tracks without waiting for tick().
+    state.now = T0 + 35 * S;
+    engine.revokeHost("web-1");
+    assertEquals(store.firingAlerts(), []);
+    assertEquals(engine.trackState("cpu-high", "web-1"), { state: "ok" });
+    assertEquals(state.notifications.at(-1)?.alert.message, "web-1: agent revoked");
+
+    // Also test out-of-band revoke + re-enroll same ID detected on tick() via enrolledAt/key generation.
+    engine.ingest("web-1", cpu(T0 + 40 * S, 95));
+    engine.ingest("web-1", cpu(T0 + 70 * S, 95));
+    assertEquals(store.firingAlerts().length, 1);
+    state.now = T0 + 75 * S;
+    engine.tick([agent("web-1", state.now)]);
+    assertEquals(store.firingAlerts().length, 1);
+    // Re-enrolled with a new key & newer enrolledAt (even without a revoked tick in between).
+    state.now = T0 + 76 * S;
+    engine.tick([{
+      ...agent("web-1", state.now),
+      publicKey: "new-key",
+      enrolledAt: state.now,
+    }]);
+    assertEquals(store.firingAlerts(), []);
   } finally {
     store.close();
   }

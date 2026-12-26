@@ -254,15 +254,19 @@ Deno.test("live config: a changed file is reloaded; a bad one is logged and the 
   const check = await live.validateFile(T0 + 9000);
   assertEquals([check.ok, check.at, check.path], [true, T0 + 9000, deps.path]);
   assertEquals(live.current().offlineAfterS, 120, "a check doesn't apply");
-  // A change that needs a restart is named in the log.
-  fs.text = JSON.stringify({ listen: { port: 9999 } });
+  // A change that needs a restart is named in the log, without overwriting live boot settings.
+  fs.text = JSON.stringify({ listen: { port: 9999 }, offlineAfterS: 150 });
   fs.mtime = T0 + 4000;
   assertEquals(await live.check(T0 + 10_000), true);
   assertStringIncludes(fs.logs.at(-1)!, "a restart applies: listen");
+  assertEquals(live.current().listen.port, 8790, "live boot port stays bound at startup value");
+  assertEquals(live.current().offlineAfterS, 150, "reloadable field applies immediately");
+  assertEquals(live.restartPending(), ["listen"]);
   // The file vanishes: nothing changes.
   fs.text = null;
   assertEquals(await live.check(T0 + 11_000), false);
-  assertEquals(live.current().listen.port, 9999);
+  assertEquals(live.current().listen.port, 8790);
+  assertEquals(live.current().offlineAfterS, 150);
 });
 
 Deno.test("live config: no file is the defaults and never reloads; a bad file at start is fatal", async () => {
@@ -294,4 +298,45 @@ Deno.test("live config: no file is the defaults and never reloads; a bad file at
     restartNeeded(DEFAULT_CONFIG, { ...DEFAULT_CONFIG, dataDir: "/x", adminTokenFile: "/y" }),
     ["dataDir", "adminTokenFile"],
   );
+});
+
+Deno.test("B-17: validateFile is side-effect-free on lastCheck, and boot fields never drift on reload", async () => {
+  const { fs, deps } = fakeFs(
+    JSON.stringify({ listen: { port: 8790 }, dataDir: "/srv/a", offlineAfterS: 60 }),
+    T0,
+  );
+  const live = await LiveConfig.open(deps, () => T0);
+  const initialLastCheck = live.lastCheck;
+
+  // validateFile on broken disk text reports failure without mutating lastCheck or live config.
+  fs.text = "{ broken json";
+  const badCheck = await live.validateFile(T0 + 1000);
+  assertEquals(badCheck.ok, false);
+  assertEquals(live.lastCheck, initialLastCheck, "validateFile must not mutate lastCheck");
+
+  // Reloading with changed boot fields keeps live boot fields intact and tracks restartPending.
+  fs.text = JSON.stringify({
+    listen: { port: 9999 },
+    dataDir: "/srv/b",
+    adminTokenFile: "/srv/b/token",
+    offlineAfterS: 180,
+  });
+  fs.mtime = T0 + 2000;
+  assertEquals(await live.check(T0 + 2000), true);
+  assertEquals(live.current().listen.port, 8790);
+  assertEquals(live.current().dataDir, "/srv/a");
+  assertEquals(live.current().adminTokenFile, "/srv/a/admin-token");
+  assertEquals(live.current().offlineAfterS, 180);
+  assertEquals(live.restartPending(), ["listen", "dataDir", "adminTokenFile"]);
+
+  // Reverting boot fields on disk clears restartPending.
+  fs.text = JSON.stringify({
+    listen: { port: 8790 },
+    dataDir: "/srv/a",
+    offlineAfterS: 90,
+  });
+  fs.mtime = T0 + 3000;
+  assertEquals(await live.check(T0 + 3000), true);
+  assertEquals(live.restartPending(), []);
+  assertEquals(live.current().offlineAfterS, 90);
 });

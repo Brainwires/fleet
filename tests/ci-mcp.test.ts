@@ -1159,6 +1159,155 @@ Deno.test("ci-github: the dispatch POST carries the token and returns the run de
   assertEquals(msg, "HTTP 422: nope");
 });
 
+Deno.test("B-12: ci-mcp close() aborts in-flight pass() and prevents post-shutdown notices", async () => {
+  const e = env();
+  let releaseGet!: () => void;
+  const slowGh: CiGitHub = {
+    ...e.gh,
+    get: <R>(_path: string, signal?: AbortSignal) =>
+      new Promise<R>((resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new GitHubError("aborted", 0, "network")));
+        releaseGet = () =>
+          resolve(ghRun(950, { status: "completed", conclusion: "failure" }) as unknown as R);
+      }),
+  };
+  const server = createCiMcp(new CiTools({ ...e.tools.deps, github: slowGh }), {
+    tickMs: 60_000,
+    ghEveryMs: 0,
+  });
+  const sent: unknown[] = [];
+  await server.handle(
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "ci_watch", arguments: { run_ids: [950], repo: REPO, owner: "agent-1" } },
+    },
+    (m) => sent.push(m),
+  );
+  // Let microtask start pass() and block inside slowGh.get().
+  await new Promise((r) => setTimeout(r, 10));
+  server.close();
+  releaseGet?.();
+  await new Promise((r) => setTimeout(r, 20));
+  assertEquals(sent.length, 0, "no notifications after close()");
+  assertEquals(e.notices().length, 0, "no ci-notices.jsonl writes after close()");
+});
+
+Deno.test("B-12: ciGitHub CiAuthCache recovers from unauthenticated on TTL/404 and post() respects rate-limit backoff", async () => {
+  let now = 1_000_000;
+  let currentToken: string | null = null;
+  let tokenLookups = 0;
+  let fetchCount = 0;
+  let mode: "404" | "200" | "429" = "404";
+
+  const gh = ciGitHub({
+    now: () => now,
+    unauthTtlMs: 30_000,
+    token: () => {
+      tokenLookups++;
+      return Promise.resolve(currentToken);
+    },
+    fetch: (_input, init) => {
+      fetchCount++;
+      const auth = new Headers(init?.headers).get("authorization");
+      if (mode === "429") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ message: "API rate limit exceeded" }), {
+            status: 429,
+            headers: {
+              "retry-after": "10",
+              "x-ratelimit-remaining": "0",
+              "x-ratelimit-limit": "5000",
+              "x-ratelimit-reset": String(Math.floor((now + 10_000) / 1000)),
+            },
+          }),
+        );
+      }
+      if (mode === "404" && !auth) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ message: "Not Found" }), { status: 404 }),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ ok: true, auth }), {
+          status: 200,
+          headers: {
+            "x-ratelimit-remaining": "4999",
+            "x-ratelimit-limit": "5000",
+            "x-ratelimit-reset": String(Math.floor((now + 3_600_000) / 1000)),
+          },
+        }),
+      );
+    },
+  });
+
+  // 1. Unauthenticated 404 resets auth cache so next call re-probes token immediately (no wedge).
+  let failed404 = false;
+  await gh.get(`/repos/${REPO}`).catch(() => (failed404 = true));
+  assert(failed404);
+  assertEquals(tokenLookups, 1);
+
+  currentToken = "gho_" + "t".repeat(36);
+  const okAfterLogin = await gh.get<{ ok: boolean; auth: string }>(`/repos/${REPO}`);
+  assertEquals(tokenLookups, 2, "re-probed token after unauthenticated 404");
+  assertEquals(okAfterLogin.auth, `Bearer ${currentToken}`);
+
+  // 2. Also test unauthenticated TTL expiry without 404.
+  let ttlLookups = 0;
+  let ttlToken: string | null = null;
+  const ghTtl = ciGitHub({
+    now: () => now,
+    unauthTtlMs: 30_000,
+    token: () => {
+      ttlLookups++;
+      return Promise.resolve(ttlToken);
+    },
+    fetch: (_input, init) =>
+      Promise.resolve(
+        new Response(JSON.stringify({ auth: new Headers(init?.headers).get("authorization") }), {
+          status: 200,
+        }),
+      ),
+  });
+  assertEquals((await ghTtl.get<{ auth: string | null }>(`/repos/${REPO}`)).auth, null);
+  assertEquals(ttlLookups, 1);
+  // Within TTL: cached.
+  now += 10_000;
+  await ghTtl.get(`/repos/${REPO}`);
+  assertEquals(ttlLookups, 1);
+  // Past TTL: re-acquires token.
+  ttlToken = "gho_" + "z".repeat(36);
+  now += 25_000;
+  assertEquals(
+    (await ghTtl.get<{ auth: string | null }>(`/repos/${REPO}`)).auth,
+    `Bearer ${ttlToken}`,
+  );
+  assertEquals(ttlLookups, 2);
+
+  // 3. post() 429 updates rate() and engages backoff for subsequent post() and get().
+  mode = "429";
+  let backoffErr: GitHubError | null = null;
+  await gh.post(`/repos/${REPO}/actions/runs/1/cancel`).catch((err) => (backoffErr = err));
+  assert(backoffErr !== null && (backoffErr as GitHubError).kind === "backoff");
+  assertEquals(gh.rate()?.remaining, 0);
+
+  const countBeforeBackoff = fetchCount;
+  let blockedPost = false;
+  await gh.post(`/repos/${REPO}/actions/runs/1/cancel`).catch((err) => {
+    blockedPost = err instanceof GitHubError && err.kind === "backoff";
+  });
+  assert(blockedPost, "post() respects active backoff without hitting fetch");
+  assertEquals(fetchCount, countBeforeBackoff);
+
+  // After backoff expires, post() succeeds and clears backoff.
+  now += 11_000;
+  mode = "200";
+  const res = await gh.post(`/repos/${REPO}/actions/runs/1/cancel`);
+  assertEquals(res.status, 200);
+  assertEquals(gh.rate()?.remaining, 4999);
+});
+
 // ---- the ledger and Fleet ----
 
 Deno.test("ledger: lines parse, garbage doesn't, events read well", () => {

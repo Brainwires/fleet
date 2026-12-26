@@ -291,6 +291,23 @@ export function parseNvidiaSmi(text: string): Sample["gpu"] {
 
 export const NVIDIA_ARGS = ["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"];
 export const NVIDIA_TIMEOUT_MS = 2_000;
+export const GPU_BACKOFF_BASE_MS = 30_000;
+export const GPU_BACKOFF_MAX_MS = 300_000;
+
+/** Explicit GPU probe state: only `ENOENT` / `NotFound` transitions to permanent `absent`. */
+export type GpuProbeState =
+  | { readonly status: "available" }
+  | { readonly status: "backoff"; readonly retryAfter: number; readonly failures: number }
+  | { readonly status: "absent" };
+
+function gpuBackoffMs(failures: number): number {
+  return Math.min(GPU_BACKOFF_MAX_MS, GPU_BACKOFF_BASE_MS * 2 ** Math.max(0, failures - 1));
+}
+
+function isNotFoundError(err: unknown): boolean {
+  return err instanceof Deno.errors.NotFound ||
+    (typeof err === "object" && err !== null && (err as { code?: unknown }).code === "ENOENT");
+}
 
 // ---- processes ----
 
@@ -431,7 +448,7 @@ export function createLinuxProber(d: ProbeDeps, root = "", version = ""): Prober
   let prevTicks: Map<number, number> | null = null;
   let prevProcAt = 0;
   let pageSize: number | null = null;
-  let gpuAbsent = false;
+  let gpuState: GpuProbeState = { status: "available" };
 
   const cpu = () =>
     guarded(plog, "cpu", { pct: null, cores: [] as number[] }, async () => {
@@ -464,26 +481,46 @@ export function createLinuxProber(d: ProbeDeps, root = "", version = ""): Prober
   const disk = () =>
     guarded(plog, "disk", [] as Sample["disk"], async () => {
       const r = await d.run("df", DF_ARGS, 5_000);
-      if (!r || !r.stdout.trim()) throw new Error("df didn't run");
+      if (!r || r.error || !r.stdout.trim()) throw new Error("df didn't run");
       return dfDisks(await linuxDfRows(parseDfKP(r.stdout), root, d.isDir));
     });
   const temps = () =>
     guarded(plog, "temps", [] as Sample["temps"], async () => parseTemps(await readTemps(d, root)));
   const gpu = () =>
     guarded(plog, "gpu", null as Sample["gpu"], async () => {
-      if (gpuAbsent) return null;
-      const r = await d.run("nvidia-smi", NVIDIA_ARGS, NVIDIA_TIMEOUT_MS);
-      if (!r || r.code !== 0) {
-        gpuAbsent = true; // cached: not asked again while this agent runs
+      if (gpuState.status === "absent") return null;
+      const at = d.now();
+      if (gpuState.status === "backoff" && at < gpuState.retryAfter) return null;
+      const enterBackoff = () => {
+        const failures = (gpuState.status === "backoff" ? gpuState.failures : 0) + 1;
+        gpuState = { status: "backoff", failures, retryAfter: at + gpuBackoffMs(failures) };
+        return null;
+      };
+      let r: Awaited<ReturnType<typeof d.run>>;
+      try {
+        r = await d.run("nvidia-smi", NVIDIA_ARGS, NVIDIA_TIMEOUT_MS);
+      } catch (e) {
+        if (isNotFoundError(e)) {
+          gpuState = { status: "absent" };
+          return null;
+        }
+        return enterBackoff();
+      }
+      if (!r || r.error === "not_found") {
+        gpuState = { status: "absent" };
         return null;
       }
+      if (r.error !== undefined || r.code !== 0) {
+        return enterBackoff();
+      }
+      gpuState = { status: "available" };
       return parseNvidiaSmi(r.stdout);
     });
   const procs = () =>
     guarded(plog, "procs", undefined as Sample["procs"], async () => {
       if (pageSize === null) {
         const r = await d.run("getconf", ["PAGESIZE"], 2_000);
-        pageSize = Number(r?.stdout.trim()) || 4096;
+        pageSize = Number(r && !r.error ? r.stdout.trim() : "") || 4096;
       }
       const names = await d.readDir(p("/proc"));
       if (!names) throw new Error("can't list /proc");

@@ -529,6 +529,32 @@ Deno.test("AX-5: ci_gate_check verifies exact-SHA readiness and fleet-stream acc
   server.close();
 });
 
+Deno.test("B-21: evaluateGate surfaces passed-with-active-rerun in in_progress and verdicts", () => {
+  const passedRun = makeGhRun(401, {
+    name: "denext tests",
+    status: "completed",
+    conclusion: "success",
+    created_at: ISO(NOW - 600_000),
+  });
+  const activeRerun = makeGhRun(402, {
+    name: "denext tests",
+    status: "in_progress",
+    conclusion: null,
+    created_at: ISO(NOW - 60_000),
+  });
+  const res = evaluateGate(REPO, TIP, ["denext tests"], [passedRun, activeRerun], new Map());
+  assertEquals(res.ready, false);
+  assertEquals(res.passed.length, 1);
+  assertEquals(res.passed[0].run_id, 401);
+  assertEquals(res.passed[0].active_rerun_id, 402);
+  assertEquals(res.in_progress.length, 1);
+  assertEquals(res.in_progress[0].run_id, 402);
+  assertEquals(res.in_progress[0].prior_passed_run_id, 401);
+  assertEquals(res.verdicts.length, 1);
+  assertEquals(res.verdicts[0].state, "passed-with-active-rerun");
+  assertStringIncludes(res.blocking_reasons[0], "402");
+});
+
 Deno.test("AX-7: fleet_version reports running server identity and uptime", async () => {
   const dir = await Deno.makeTempDir({ prefix: "fleet_ver_" });
   try {

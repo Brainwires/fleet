@@ -420,3 +420,25 @@ Deno.test("server: an `idle` event when every self-hosted pool is idle 2 min, an
     await t.close();
   }
 });
+
+Deno.test("B-11: IdleTracker surfaces explicit IdlePhase discriminated union (busy | holding | triggered)", () => {
+  const tr = new IdleTracker(idleArgs({ idle_for_s: 60 }));
+  const busy = tr.step(busyLinux(NOW), [], NOW);
+  assertEquals(busy.status, "busy");
+  assertEquals(busy.phase, { status: "busy" });
+  const holding = tr.step(allIdle(NOW + 10 * S), [], NOW + 10 * S);
+  assertEquals(holding.status, "holding");
+  assertEquals(holding.phase, {
+    status: "holding",
+    idleSince: NOW + 10 * S,
+    dueAt: NOW + 70 * S,
+  });
+  const triggered = tr.step(allIdle(NOW + 70 * S), [], NOW + 70 * S);
+  assertEquals(triggered.status, "triggered");
+  assertEquals(triggered.phase, {
+    status: "triggered",
+    idlePools: ["linux-x64", "mac-arm"],
+    idleSince: NOW + 10 * S,
+    dueAt: null,
+  });
+});
