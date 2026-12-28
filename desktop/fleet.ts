@@ -3,7 +3,12 @@
 // bridge (`desktopExtension("fleet")`, wrapped by app/fleet-client.ts). The page only ever gets the
 // Snapshot (lib/model.ts): no token, no headers. desktop.ts drives the tray from the same instance.
 
-import { defineDesktopExtension, DesktopCapError, type DesktopExtensionHost } from "denext/desktop";
+import {
+  defineDesktopExtension,
+  type DesktopCapabilityMethod,
+  DesktopCapError,
+  type DesktopExtensionHost,
+} from "denext/desktop";
 import pkg from "../deno.json" with { type: "json" };
 import {
   createEmbedServer,
@@ -1077,7 +1082,7 @@ const extensionMethods = {
       return null;
     },
   },
-};
+} satisfies Readonly<Record<string, DesktopCapabilityMethod>>;
 
 export default defineDesktopExtension({
   name: "fleet",
