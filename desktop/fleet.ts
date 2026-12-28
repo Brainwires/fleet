@@ -3,7 +3,20 @@
 // bridge (`desktopExtension("fleet")`, wrapped by app/fleet-client.ts). The page only ever gets the
 // Snapshot (lib/model.ts): no token, no headers. desktop.ts drives the tray from the same instance.
 
-import { defineDesktopExtension, DesktopCapError, type DesktopExtensionHost } from "denext/desktop";
+import {
+  defineDesktopExtension,
+  type DesktopCapabilityMethod,
+  DesktopCapError,
+  type DesktopExtensionHost,
+} from "denext/desktop";
+import pkg from "../deno.json" with { type: "json" };
+import {
+  createEmbedServer,
+  EMBED_RPC_METHODS,
+  type EmbedRpcHandler,
+  type EmbedServer,
+  resolveOutDir,
+} from "../lib/embed-server.ts";
 import {
   appendJournal,
   ghToken,
@@ -194,6 +207,7 @@ function start(host: DesktopExtensionHost): void {
   service = createFleetService(demo ? demoServiceDeps(demo) : hostDeps(host, dir));
   jobLogs = createJobLogs({ github: () => service?.github() ?? null });
   service.onChange(() => {
+    embedServer?.notify("changed");
     try {
       host.emit(CHANGED_EVENT, null);
     } catch {
@@ -222,6 +236,8 @@ function start(host: DesktopExtensionHost): void {
     const sl = streamListener;
     streamListener = null;
     stream = null;
+    embedServer?.stop();
+    embedServer = null;
     await Promise.all([r?.stop(), service?.flushHistory(), sl?.stop()]);
   });
 }
@@ -351,6 +367,7 @@ function startLive(service: FleetService, host: DesktopExtensionHost, dir: strin
         signal.addEventListener("abort", done, { once: true });
       }),
     onChange: (view) => {
+      embedServer?.notify("machines");
       try {
         host.emit(MACHINES_EVENT, null);
       } catch {
@@ -498,6 +515,7 @@ async function syncHooks(s: FleetService, dataDir: string): Promise<void> {
 }
 
 let stream: FleetStream | null = null;
+let embedServer: EmbedServer | null = null;
 let streamListener: StreamListener | null = null;
 let streamUnsub: (() => void) | undefined;
 let streamGen = 0;
@@ -516,6 +534,8 @@ async function stopStreamRuntime(): Promise<void> {
   streamUnsub?.();
   streamUnsub = undefined;
   stream = null;
+  embedServer?.stop();
+  embedServer = null;
   const sl = streamListener;
   streamListener = null;
   if (sl) await sl.stop().catch(() => {});
@@ -552,16 +572,30 @@ async function syncStream(s: FleetService, dataDir: string): Promise<void> {
     heartbeatMs: cfg.heartbeatSeconds * 1000,
     maxClients: cfg.maxClients,
   });
-  const listener = listenStream(st, cfg.port);
+  const rpc: Record<string, EmbedRpcHandler> = {};
+  for (const name of EMBED_RPC_METHODS) {
+    const entry = (extensionMethods as Record<string, { handler: EmbedRpcHandler }>)[name];
+    if (entry) rpc[name] = entry.handler;
+  }
+  const embed = createEmbedServer({
+    token,
+    version: pkg.version,
+    outDir: resolveOutDir(import.meta.url),
+    rpc,
+  });
+  const listener = listenStream(st, cfg.port, embed.handler);
   if (!listener) {
+    embed.stop();
     console.warn(`fleet: stream: 127.0.0.1:${cfg.port} is taken; no event stream`);
     return;
   }
   if (appQuitting || gen !== streamGen) {
+    embed.stop();
     await listener.stop().catch(() => {});
     return;
   }
   stream = st;
+  embedServer = embed;
   streamListener = listener;
   await writeStreamState(dataDir, {
     port: listener.port,
@@ -714,345 +748,345 @@ function poolArg(raw: unknown): string {
 const optNum = (v: unknown): number | undefined =>
   typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
 
+const extensionMethods = {
+  /** The snapshot; `visible` says whether the calling page is on screen (poll rate). */
+  snapshot: {
+    handler: (raw: unknown): Snapshot => {
+      const s = svc();
+      const v = obj(raw).visible;
+      if (typeof v === "boolean") s.visibility(v);
+      return pageSnapshot(s);
+    },
+  },
+  /** The event log after `after` (the page keeps its own copy and asks for what's new). */
+  events: {
+    handler: (raw: unknown) => {
+      const after = Number(obj(raw).after);
+      return svc().events(Number.isFinite(after) && after >= 0 ? after : 0);
+    },
+  },
+  visibility: {
+    handler: (raw: unknown) => {
+      svc().visibility(obj(raw).visible === true);
+      return null;
+    },
+  },
+  refresh: {
+    timeoutMs: 120_000,
+    handler: async () => {
+      await svc().refresh();
+      return pageSnapshot(svc());
+    },
+  },
+  /** A pasted token: checked against GitHub, then kept in the extension's own secure store. */
+  setToken: {
+    handler: (raw: unknown) => svc().setToken(String(obj(raw).token ?? "")),
+  },
+  retryGh: { handler: () => svc().retryGh() },
+  /** What the page may offer: GitHub controls (always; a token is checked on confirm), pools here. */
+  capabilities: {
+    handler: () => {
+      // The runners API, when configured, offers pause / resume, settings and routing (no
+      // scheduler restart or watchdog pass).
+      const api = settings().integrations.runners ?? null;
+      const p = api ? null : pools();
+      return {
+        pools: api !== null || p !== null,
+        restart: !!p?.launchdLabel,
+        watchdog: !!p?.watchdog,
+        // Drain host / Resume host: the API, else the scheduler's drain helper.
+        drain: api !== null || !!p?.drainHost,
+        config: api !== null ||
+          localConfigHelper(settings().integrations.runnerScheduler) !== null,
+        routing: api !== null ||
+          localRoutingHelper(settings().integrations.runnerScheduler) !== null,
+        machines: MODE.demo || (settings().integrations.machines ?? null) !== null,
+        // Demo mode's first screen (FLEET_DEMO_SCREEN), for the screenshots.
+        ...(MODE.demo && MODE.screen !== "main" ? { screen: MODE.screen } : {}),
+      };
+    },
+  },
+  /** The settings, and what the Settings view shows about this machine. */
+  settings: {
+    handler: () => {
+      const s = svc().settings();
+      const dir = extHost?.appSupportDir ?? "";
+      const sched = s.integrations.runnerScheduler;
+      const healthFile = sched?.localHealthFile ? expandHome(sched.localHealthFile, home()) : null;
+      return {
+        settings: s,
+        machine: {
+          dataDir: dir,
+          spoolDir: s.webhooks.enabled ? spoolDirOf(s.webhooks, dir) : null,
+          healthFile,
+          logsDir: logsDir(),
+          os: Deno.build.os,
+        },
+      };
+    },
+  },
+  /** New settings: validated, saved (0600) and applied; the problems when they don't validate. */
+  saveSettings: {
+    timeoutMs: 60_000,
+    handler: (raw: unknown) => {
+      const s = svc();
+      return s.saveSettings(preserveServerOnlySettings(obj(raw).settings, s.settings()));
+    },
+  },
+  /** The token's account, scopes and organizations (the wizard's sign-in step). */
+  tokenInfo: { timeoutMs: 60_000, handler: () => svc().tokenInfo() },
+  /** An owner's repos with their default branches (the wizard's repo step). */
+  ownerRepos: {
+    timeoutMs: 120_000,
+    handler: (raw: unknown) => {
+      const r = obj(raw);
+      const owner = typeof r.owner === "string" ? r.owner : "";
+      return svc().ownerRepos(owner, r.kind === "user" ? "user" : "org");
+    },
+  },
+  /** The page showed the Settings view the tray asked for. */
+  settingsShown: {
+    handler: () => {
+      svc().settingsShown();
+      return null;
+    },
+  },
+  /** The watched repos, for the dispatch form. */
+  repos: { handler: () => svc().github()?.poller.repoNames() ?? [] },
+  /** A repo's dispatchable workflows and their inputs (from the workflow YAML). */
+  workflows: {
+    timeoutMs: 60_000,
+    handler: (raw: unknown) => listWorkflows(controlDeps(), obj(raw).repo),
+  },
+  /** A GitHub control: guardrails, the OS confirm dialog, then the request. */
+  control: { timeoutMs: false, handler: (raw: unknown) => runControl(controlDeps(), raw) },
+  /** A pool control (the runner scheduler integration): guardrails, the OS dialog, the script. */
+  poolControl: {
+    timeoutMs: false,
+    handler: (raw: unknown) => runPoolControl(controlDeps(), raw),
+  },
+  /** A host control (drain / resume): guardrails, the OS dialog, the runners API or the helper. */
+  hostControl: {
+    timeoutMs: false,
+    handler: (raw: unknown) => runHostControl(controlDeps(), raw),
+  },
+  /** Runner settings: the helper's schema, the live values and the newest changes. */
+  configLoad: {
+    timeoutMs: 90_000,
+    handler: async () => {
+      const d = configDeps();
+      if (!d) return { ok: false, message: NO_CONFIG };
+      const [schema, show, history] = await Promise.all([
+        configSchema(d),
+        configShow(d),
+        configHistory(d),
+      ]);
+      if (!schema.ok) return { ok: false, message: schema.message };
+      if (!show.ok) return { ok: false, message: show.message };
+      return { ok: true, schema: schema.schema, show: show.show, history };
+    },
+  },
+  /** Runner settings: the helper's check of a change (nothing written). */
+  configCheck: {
+    timeoutMs: 90_000,
+    handler: (raw: unknown) => {
+      const d = configDeps();
+      return d ? configCheck(d, raw) : { ok: false, errors: [NO_CONFIG], warnings: [] };
+    },
+  },
+  /** Runner settings: apply a change (guardrails, the OS dialog, the helper). */
+  configApply: {
+    timeoutMs: false,
+    handler: (raw: unknown) => {
+      const d = configDeps();
+      return d ? runConfigApply(d, raw) : { ok: false, message: NO_CONFIG };
+    },
+  },
+  /** Runner settings: revert the newest change (the OS dialog, the helper). */
+  configRevert: {
+    timeoutMs: false,
+    handler: (raw: unknown) => {
+      const d = configDeps();
+      return d ? runConfigRevert(d, raw) : { ok: false, message: NO_CONFIG };
+    },
+  },
+  /** Runner settings: one change's status while the helper verifies it. */
+  configStatus: {
+    timeoutMs: 30_000,
+    handler: (raw: unknown) => {
+      const d = configDeps();
+      return d ? configStatus(d, raw) : null;
+    },
+  },
+  /** A pool's detail (or `github`): its usage history over a range, recent jobs and events. */
+  poolDetail: {
+    handler: (raw: unknown) => svc().poolDetail(poolArg(raw), asRange(obj(raw).range)),
+  },
+  /** A pool's launcher logs (newest first), when the runner scheduler's logs are configured. */
+  runnerLogList: {
+    timeoutMs: 30_000,
+    handler: async (raw: unknown) => {
+      const pool = poolArg(raw);
+      const api = runnersClient();
+      if (api && pool) {
+        return { configured: true, logs: (await fetchLauncherLogs(api, pool)) ?? [] };
+      }
+      const dir = logsDir();
+      if (!dir || !pool) return { configured: false, logs: [] };
+      return { configured: true, logs: await listLauncherLogs(dir, pool) };
+    },
+  },
+  /** The scheduler's and the watchdog's lines about a pool (their files' tails), redacted. */
+  poolLogLines: {
+    handler: async (raw: unknown) => {
+      const dir = logsDir();
+      const pool = poolArg(raw);
+      if (!dir || !pool) return { configured: false, scheduler: [], alerts: [] };
+      const [sched, alerts] = await Promise.all([
+        poolLogLines(dir, pool, "scheduler"),
+        poolLogLines(dir, pool, "alerts"),
+      ]);
+      return { configured: true, scheduler: sched.lines, alerts: alerts.lines };
+    },
+  },
+  /** One launcher log: its tail, or the lines after / before an offset; redacted. */
+  runnerLog: {
+    handler: async (raw: unknown) => {
+      const dir = logsDir();
+      const r = obj(raw);
+      const file = typeof r.file === "string" ? r.file : "";
+      const api = runnersClient();
+      if (api) {
+        const v = await fetchRunnerLog(api, poolArg(raw), file, {
+          after: optNum(r.after),
+          before: optNum(r.before),
+        });
+        return v ?? { error: "That log isn't one of this pool's launcher logs." };
+      }
+      const view = dir
+        ? await runnerLogView(dir, poolArg(raw), file, {
+          after: optNum(r.after),
+          before: optNum(r.before),
+        })
+        : null;
+      return view ?? { error: "That log isn't one of this pool's launcher logs." };
+    },
+  },
+  /** The launcher log that took a job (the scheduler's records say which), as above. */
+  runnerLogForJob: {
+    handler: async (raw: unknown) => {
+      const dir = logsDir();
+      const jobId = optNum(obj(raw).jobId);
+      if (!dir || !jobId) return { error: "No runner logs are configured here." };
+      const found = await launcherForJob(dir, jobId);
+      const view = found ? await runnerLogView(dir, found.pool, found.file) : null;
+      return view ?? { error: "The scheduler's logs don't name a launcher log for that job." };
+    },
+  },
+  /** A job's GitHub log, fetched on demand (budgeted, cached), redacted. */
+  jobLog: {
+    timeoutMs: 120_000,
+    handler: (raw: unknown) => {
+      const r = obj(raw);
+      const jobId = optNum(r.jobId) ?? 0;
+      const rec = svc().history().job(jobId);
+      const repo = typeof r.repo === "string" ? r.repo : rec?.repo ?? "";
+      const title = rec ? `${rec.workflow} · ${rec.name}` : `job ${jobId}`;
+      return jobLogs!.get(repo, jobId, title, rec !== undefined);
+    },
+  },
+  /** Machines: the live view (each machine's newest reading, its pools and jobs, the trails). */
+  machines: {
+    handler: () => {
+      if (!machines) throw new DesktopCapError("unavailable", "Fleet's backend is starting");
+      return machines.view();
+    },
+  },
+  /** A machine's history over a range (1h, 24h, 7d), from the machines service. */
+  machineHistory: {
+    timeoutMs: 30_000,
+    handler: (raw: unknown) => {
+      if (!machines) throw new DesktopCapError("unavailable", "Fleet's backend is starting");
+      const r = obj(raw);
+      return machines.history(String(r.host ?? ""), r.range);
+    },
+  },
+  /** Fleet Monitor: acknowledge an alert, or silence its rule on its host for 1 h (the OS dialog). */
+  alertControl: {
+    timeoutMs: false,
+    handler: (raw: unknown) => runAlertControl(alertDeps(), raw),
+  },
+  /** Fleet Monitor: "Add a server", a join token for an hour and its three join lines. */
+  joinToken: {
+    timeoutMs: 30_000,
+    handler: (raw: unknown) => runJoinToken(alertDeps(), raw),
+  },
+  /** Routing rules: the helper's schema, the rules in force, their preview and history. */
+  routingLoad: {
+    timeoutMs: 90_000,
+    handler: async () => {
+      const d = routingDeps();
+      return d ? await routingLoad(d) : { ok: false, message: NO_ROUTING };
+    },
+  },
+  /** A draft checked by the helper, with where each class's next job would go. */
+  routingCheck: {
+    timeoutMs: 60_000,
+    handler: async (raw: unknown) => {
+      const d = routingDeps();
+      if (!d) return { ok: false, errors: [NO_ROUTING], warnings: [], classes: [] };
+      return await routingCheck(d, raw);
+    },
+  },
+  /** Save a draft: the helper's check, the OS dialog, then the helper (audited). */
+  routingApply: {
+    timeoutMs: false,
+    handler: async (raw: unknown) => {
+      const d = routingDeps();
+      return d ? await runRoutingApply(d, raw) : { ok: false, message: NO_ROUTING };
+    },
+  },
+  /** Revert the newest routing change: the OS dialog, then the helper. */
+  routingRevert: {
+    timeoutMs: false,
+    handler: async (raw: unknown) => {
+      const d = routingDeps();
+      return d ? await runRoutingRevert(d, raw) : { ok: false, message: NO_ROUTING };
+    },
+  },
+  /** The window zoom (percent) every page shows. */
+  zoom: {
+    handler: async () => {
+      if (!zoom) throw new DesktopCapError("unavailable", "Fleet's backend is starting");
+      await zoom.ready();
+      return zoom.level();
+    },
+  },
+  /** A new window zoom: clamped, saved, pushed to every page; answers the level kept. */
+  setZoom: {
+    handler: (raw: unknown) => {
+      if (!zoom) throw new DesktopCapError("unavailable", "Fleet's backend is starting");
+      return zoom.set(obj(raw).zoom);
+    },
+  },
+  clearToken: {
+    handler: async () => {
+      await svc().clearToken();
+      return null;
+    },
+  },
+  usePublic: {
+    timeoutMs: 120_000,
+    handler: async () => {
+      await svc().usePublic();
+      return null;
+    },
+  },
+} satisfies Readonly<Record<string, DesktopCapabilityMethod>>;
+
 export default defineDesktopExtension({
   name: "fleet",
   events: [CHANGED_EVENT, ZOOM_EVENT, MACHINES_EVENT],
   setup: start,
-  methods: {
-    /** The snapshot; `visible` says whether the calling page is on screen (poll rate). */
-    snapshot: {
-      handler: (raw: unknown): Snapshot => {
-        const s = svc();
-        const v = obj(raw).visible;
-        if (typeof v === "boolean") s.visibility(v);
-        return pageSnapshot(s);
-      },
-    },
-    /** The event log after `after` (the page keeps its own copy and asks for what's new). */
-    events: {
-      handler: (raw: unknown) => {
-        const after = Number(obj(raw).after);
-        return svc().events(Number.isFinite(after) && after >= 0 ? after : 0);
-      },
-    },
-    visibility: {
-      handler: (raw: unknown) => {
-        svc().visibility(obj(raw).visible === true);
-        return null;
-      },
-    },
-    refresh: {
-      timeoutMs: 120_000,
-      handler: async () => {
-        await svc().refresh();
-        return pageSnapshot(svc());
-      },
-    },
-    /** A pasted token: checked against GitHub, then kept in the extension's own secure store. */
-    setToken: {
-      handler: (raw: unknown) => svc().setToken(String(obj(raw).token ?? "")),
-    },
-    retryGh: { handler: () => svc().retryGh() },
-    /** What the page may offer: GitHub controls (always; a token is checked on confirm), pools here. */
-    capabilities: {
-      handler: () => {
-        // The runners API, when configured, offers pause / resume, settings and routing (no
-        // scheduler restart or watchdog pass).
-        const api = settings().integrations.runners ?? null;
-        const p = api ? null : pools();
-        return {
-          pools: api !== null || p !== null,
-          restart: !!p?.launchdLabel,
-          watchdog: !!p?.watchdog,
-          // Drain host / Resume host: the API, else the scheduler's drain helper.
-          drain: api !== null || !!p?.drainHost,
-          config: api !== null ||
-            localConfigHelper(settings().integrations.runnerScheduler) !== null,
-          routing: api !== null ||
-            localRoutingHelper(settings().integrations.runnerScheduler) !== null,
-          machines: MODE.demo || (settings().integrations.machines ?? null) !== null,
-          // Demo mode's first screen (FLEET_DEMO_SCREEN), for the screenshots.
-          ...(MODE.demo && MODE.screen !== "main" ? { screen: MODE.screen } : {}),
-        };
-      },
-    },
-    /** The settings, and what the Settings view shows about this machine. */
-    settings: {
-      handler: () => {
-        const s = svc().settings();
-        const dir = extHost?.appSupportDir ?? "";
-        const sched = s.integrations.runnerScheduler;
-        const healthFile = sched?.localHealthFile
-          ? expandHome(sched.localHealthFile, home())
-          : null;
-        return {
-          settings: s,
-          machine: {
-            dataDir: dir,
-            spoolDir: s.webhooks.enabled ? spoolDirOf(s.webhooks, dir) : null,
-            healthFile,
-            logsDir: logsDir(),
-            os: Deno.build.os,
-          },
-        };
-      },
-    },
-    /** New settings: validated, saved (0600) and applied; the problems when they don't validate. */
-    saveSettings: {
-      timeoutMs: 60_000,
-      handler: (raw: unknown) => {
-        const s = svc();
-        return s.saveSettings(preserveServerOnlySettings(obj(raw).settings, s.settings()));
-      },
-    },
-    /** The token's account, scopes and organizations (the wizard's sign-in step). */
-    tokenInfo: { timeoutMs: 60_000, handler: () => svc().tokenInfo() },
-    /** An owner's repos with their default branches (the wizard's repo step). */
-    ownerRepos: {
-      timeoutMs: 120_000,
-      handler: (raw: unknown) => {
-        const r = obj(raw);
-        const owner = typeof r.owner === "string" ? r.owner : "";
-        return svc().ownerRepos(owner, r.kind === "user" ? "user" : "org");
-      },
-    },
-    /** The page showed the Settings view the tray asked for. */
-    settingsShown: {
-      handler: () => {
-        svc().settingsShown();
-        return null;
-      },
-    },
-    /** The watched repos, for the dispatch form. */
-    repos: { handler: () => svc().github()?.poller.repoNames() ?? [] },
-    /** A repo's dispatchable workflows and their inputs (from the workflow YAML). */
-    workflows: {
-      timeoutMs: 60_000,
-      handler: (raw: unknown) => listWorkflows(controlDeps(), obj(raw).repo),
-    },
-    /** A GitHub control: guardrails, the OS confirm dialog, then the request. */
-    control: { timeoutMs: false, handler: (raw: unknown) => runControl(controlDeps(), raw) },
-    /** A pool control (the runner scheduler integration): guardrails, the OS dialog, the script. */
-    poolControl: {
-      timeoutMs: false,
-      handler: (raw: unknown) => runPoolControl(controlDeps(), raw),
-    },
-    /** A host control (drain / resume): guardrails, the OS dialog, the runners API or the helper. */
-    hostControl: {
-      timeoutMs: false,
-      handler: (raw: unknown) => runHostControl(controlDeps(), raw),
-    },
-    /** Runner settings: the helper's schema, the live values and the newest changes. */
-    configLoad: {
-      timeoutMs: 90_000,
-      handler: async () => {
-        const d = configDeps();
-        if (!d) return { ok: false, message: NO_CONFIG };
-        const [schema, show, history] = await Promise.all([
-          configSchema(d),
-          configShow(d),
-          configHistory(d),
-        ]);
-        if (!schema.ok) return { ok: false, message: schema.message };
-        if (!show.ok) return { ok: false, message: show.message };
-        return { ok: true, schema: schema.schema, show: show.show, history };
-      },
-    },
-    /** Runner settings: the helper's check of a change (nothing written). */
-    configCheck: {
-      timeoutMs: 90_000,
-      handler: (raw: unknown) => {
-        const d = configDeps();
-        return d ? configCheck(d, raw) : { ok: false, errors: [NO_CONFIG], warnings: [] };
-      },
-    },
-    /** Runner settings: apply a change (guardrails, the OS dialog, the helper). */
-    configApply: {
-      timeoutMs: false,
-      handler: (raw: unknown) => {
-        const d = configDeps();
-        return d ? runConfigApply(d, raw) : { ok: false, message: NO_CONFIG };
-      },
-    },
-    /** Runner settings: revert the newest change (the OS dialog, the helper). */
-    configRevert: {
-      timeoutMs: false,
-      handler: (raw: unknown) => {
-        const d = configDeps();
-        return d ? runConfigRevert(d, raw) : { ok: false, message: NO_CONFIG };
-      },
-    },
-    /** Runner settings: one change's status while the helper verifies it. */
-    configStatus: {
-      timeoutMs: 30_000,
-      handler: (raw: unknown) => {
-        const d = configDeps();
-        return d ? configStatus(d, raw) : null;
-      },
-    },
-    /** A pool's detail (or `github`): its usage history over a range, recent jobs and events. */
-    poolDetail: {
-      handler: (raw: unknown) => svc().poolDetail(poolArg(raw), asRange(obj(raw).range)),
-    },
-    /** A pool's launcher logs (newest first), when the runner scheduler's logs are configured. */
-    runnerLogList: {
-      timeoutMs: 30_000,
-      handler: async (raw: unknown) => {
-        const pool = poolArg(raw);
-        const api = runnersClient();
-        if (api && pool) {
-          return { configured: true, logs: (await fetchLauncherLogs(api, pool)) ?? [] };
-        }
-        const dir = logsDir();
-        if (!dir || !pool) return { configured: false, logs: [] };
-        return { configured: true, logs: await listLauncherLogs(dir, pool) };
-      },
-    },
-    /** The scheduler's and the watchdog's lines about a pool (their files' tails), redacted. */
-    poolLogLines: {
-      handler: async (raw: unknown) => {
-        const dir = logsDir();
-        const pool = poolArg(raw);
-        if (!dir || !pool) return { configured: false, scheduler: [], alerts: [] };
-        const [sched, alerts] = await Promise.all([
-          poolLogLines(dir, pool, "scheduler"),
-          poolLogLines(dir, pool, "alerts"),
-        ]);
-        return { configured: true, scheduler: sched.lines, alerts: alerts.lines };
-      },
-    },
-    /** One launcher log: its tail, or the lines after / before an offset; redacted. */
-    runnerLog: {
-      handler: async (raw: unknown) => {
-        const dir = logsDir();
-        const r = obj(raw);
-        const file = typeof r.file === "string" ? r.file : "";
-        const api = runnersClient();
-        if (api) {
-          const v = await fetchRunnerLog(api, poolArg(raw), file, {
-            after: optNum(r.after),
-            before: optNum(r.before),
-          });
-          return v ?? { error: "That log isn't one of this pool's launcher logs." };
-        }
-        const view = dir
-          ? await runnerLogView(dir, poolArg(raw), file, {
-            after: optNum(r.after),
-            before: optNum(r.before),
-          })
-          : null;
-        return view ?? { error: "That log isn't one of this pool's launcher logs." };
-      },
-    },
-    /** The launcher log that took a job (the scheduler's records say which), as above. */
-    runnerLogForJob: {
-      handler: async (raw: unknown) => {
-        const dir = logsDir();
-        const jobId = optNum(obj(raw).jobId);
-        if (!dir || !jobId) return { error: "No runner logs are configured here." };
-        const found = await launcherForJob(dir, jobId);
-        const view = found ? await runnerLogView(dir, found.pool, found.file) : null;
-        return view ?? { error: "The scheduler's logs don't name a launcher log for that job." };
-      },
-    },
-    /** A job's GitHub log, fetched on demand (budgeted, cached), redacted. */
-    jobLog: {
-      timeoutMs: 120_000,
-      handler: (raw: unknown) => {
-        const r = obj(raw);
-        const jobId = optNum(r.jobId) ?? 0;
-        const rec = svc().history().job(jobId);
-        const repo = typeof r.repo === "string" ? r.repo : rec?.repo ?? "";
-        const title = rec ? `${rec.workflow} · ${rec.name}` : `job ${jobId}`;
-        return jobLogs!.get(repo, jobId, title, rec !== undefined);
-      },
-    },
-    /** Machines: the live view (each machine's newest reading, its pools and jobs, the trails). */
-    machines: {
-      handler: () => {
-        if (!machines) throw new DesktopCapError("unavailable", "Fleet's backend is starting");
-        return machines.view();
-      },
-    },
-    /** A machine's history over a range (1h, 24h, 7d), from the machines service. */
-    machineHistory: {
-      timeoutMs: 30_000,
-      handler: (raw: unknown) => {
-        if (!machines) throw new DesktopCapError("unavailable", "Fleet's backend is starting");
-        const r = obj(raw);
-        return machines.history(String(r.host ?? ""), r.range);
-      },
-    },
-    /** Fleet Monitor: acknowledge an alert, or silence its rule on its host for 1 h (the OS dialog). */
-    alertControl: {
-      timeoutMs: false,
-      handler: (raw: unknown) => runAlertControl(alertDeps(), raw),
-    },
-    /** Fleet Monitor: "Add a server", a join token for an hour and its three join lines. */
-    joinToken: {
-      timeoutMs: 30_000,
-      handler: (raw: unknown) => runJoinToken(alertDeps(), raw),
-    },
-    /** Routing rules: the helper's schema, the rules in force, their preview and history. */
-    routingLoad: {
-      timeoutMs: 90_000,
-      handler: async () => {
-        const d = routingDeps();
-        return d ? await routingLoad(d) : { ok: false, message: NO_ROUTING };
-      },
-    },
-    /** A draft checked by the helper, with where each class's next job would go. */
-    routingCheck: {
-      timeoutMs: 60_000,
-      handler: async (raw: unknown) => {
-        const d = routingDeps();
-        if (!d) return { ok: false, errors: [NO_ROUTING], warnings: [], classes: [] };
-        return await routingCheck(d, raw);
-      },
-    },
-    /** Save a draft: the helper's check, the OS dialog, then the helper (audited). */
-    routingApply: {
-      timeoutMs: false,
-      handler: async (raw: unknown) => {
-        const d = routingDeps();
-        return d ? await runRoutingApply(d, raw) : { ok: false, message: NO_ROUTING };
-      },
-    },
-    /** Revert the newest routing change: the OS dialog, then the helper. */
-    routingRevert: {
-      timeoutMs: false,
-      handler: async (raw: unknown) => {
-        const d = routingDeps();
-        return d ? await runRoutingRevert(d, raw) : { ok: false, message: NO_ROUTING };
-      },
-    },
-    /** The window zoom (percent) every page shows. */
-    zoom: {
-      handler: async () => {
-        if (!zoom) throw new DesktopCapError("unavailable", "Fleet's backend is starting");
-        await zoom.ready();
-        return zoom.level();
-      },
-    },
-    /** A new window zoom: clamped, saved, pushed to every page; answers the level kept. */
-    setZoom: {
-      handler: (raw: unknown) => {
-        if (!zoom) throw new DesktopCapError("unavailable", "Fleet's backend is starting");
-        return zoom.set(obj(raw).zoom);
-      },
-    },
-    clearToken: {
-      handler: async () => {
-        await svc().clearToken();
-        return null;
-      },
-    },
-    usePublic: {
-      timeoutMs: 120_000,
-      handler: async () => {
-        await svc().usePublic();
-        return null;
-      },
-    },
-  },
+  methods: extensionMethods,
 });

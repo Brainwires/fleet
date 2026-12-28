@@ -65,7 +65,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     color-scheme: dark;
     --bg: #0c0f14;
     --surface: #141920;
@@ -94,6 +94,50 @@
     --cat-5: #d55181;
     --grid: #1f2630;
   }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0c0f14;
+  --surface: #141920;
+  --surface-2: #1a2029;
+  --line: #242b36;
+  --line-strong: #343d4b;
+  --text: #e6e9ef;
+  --text-2: #a2abb9;
+  --text-3: #8a94a4;
+  --run: #6ea2ff;
+  --run-soft: #17243b;
+  --ok: #3ccf8e;
+  --ok-soft: #12291f;
+  --warn: #f2b33d;
+  --warn-soft: #2e2512;
+  --bad: #ff5d65;
+  --bad-soft: #351619;
+  --default: #b292ff;
+  --default-soft: #251d3a;
+  --focus: #6ea2ff;
+  --cat-1: #3987e5;
+  --cat-2: #d95926;
+  --cat-3: #199e70;
+  --cat-4: #9085e9;
+  --cat-5: #d55181;
+  --grid: #1f2630;
+}
+
+/* Embedded tile mode (`?mode=tile`): compact chrome tuned for hosting inside a Qutty tile. */
+:root[data-embed="tile"] .top {
+  gap: 6px 14px;
+  padding: 6px 12px;
+}
+:root[data-embed="tile"] .brand .wordmark {
+  display: none;
+}
+:root[data-embed="tile"] .count .num {
+  font-size: 17px;
+}
+:root[data-embed="tile"] .stripe {
+  height: 2px;
 }
 
 * {
