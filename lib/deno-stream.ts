@@ -76,12 +76,27 @@ export interface StreamListener {
 /**
  * Listen on 127.0.0.1:`port` (0: any free port, for tests). `null` when the port is taken (or
  * listening isn't allowed): Fleet runs on without the stream.
+ *
+ * When `extraHandler` is provided, `/events` and `/events/ws` stay routed to `stream` and all
+ * other paths (such as the embedded tile UI & RPC bridge) fall through to `extraHandler`.
  */
-export function listenStream(stream: FleetStream, port: number): StreamListener | null {
+export function listenStream(
+  stream: FleetStream,
+  port: number,
+  extraHandler?: (req: Request) => Response | Promise<Response>,
+): StreamListener | null {
   try {
     const server = Deno.serve(
       { hostname: STREAM_HOST, port, onListen: () => {} },
-      (req) => stream.handler(req),
+      (req) => {
+        if (extraHandler) {
+          const p = new URL(req.url).pathname;
+          if (p !== "/events" && p !== "/events/ws") {
+            return extraHandler(req);
+          }
+        }
+        return stream.handler(req);
+      },
     );
     const addr = server.addr as Deno.NetAddr;
     return {

@@ -145,7 +145,10 @@ if (late.pendingOpen) {
 onNotificationClick(openWindow);
 // A click on a Fleet Notifier notification (lib/notifier.ts) runs `open -b <Fleet's id> --args
 // --show-window`: a running Fleet gets a reopen (onDockReopen), a stopped one starts with the flag.
-if (Deno.args.includes("--show-window")) openWindow();
+// `--headless` / `--background` keeps Fleet strictly in background/tray mode (used when a host
+// app like Qutty launches Fleet's background service for tile embedding).
+const headlessLaunch = Deno.args.includes("--headless") || Deno.args.includes("--background");
+if (!headlessLaunch && Deno.args.includes("--show-window")) openWindow();
 
 const fleet = await fleetService();
 late.service = fleet;
@@ -185,7 +188,7 @@ if (app.tray) {
   }, (err) => console.error("fleet: tray:", err instanceof Error ? err.name : "error"));
   fleet.onChange((snap) => tray!.update(snap));
   tray.update(fleet.snapshot());
-} else {
+} else if (!headlessLaunch) {
   // No tray host (stock GNOME without the AppIndicator extension): the window is the only way in.
   openWindow();
 }

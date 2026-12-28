@@ -1,7 +1,8 @@
 // The page's typed handle on the `fleet` desktop extension (desktop/fleet.ts). Outside a Deno
 // Desktop window (`denext task dev` in a browser) every call rejects with code `unavailable`.
 
-import { desktopExtension } from "denext/desktop/client";
+import { desktopExtension, onDesktopEvent } from "denext/desktop/client";
+import { callEmbedRpc, isTileEmbed, subscribeEmbedEvent } from "./embed-bridge.ts";
 import type { FleetEvent } from "../lib/events.ts";
 import type { ControlResult, DispatchWorkflow } from "../lib/control-runner.ts";
 import type { ControlRequest, HostRequest, PoolRequest } from "./controls.tsx";
@@ -101,12 +102,41 @@ export interface FleetClient {
   setZoom(args: { zoom: number }): Promise<number>;
 }
 
-/** The backend. */
-export const fleet = desktopExtension("fleet") as unknown as FleetClient;
+const nativeFleet = desktopExtension("fleet") as unknown as FleetClient;
+
+const embedFleet = new Proxy({} as FleetClient, {
+  get(_target, prop) {
+    if (typeof prop !== "string") return undefined;
+    return (args?: unknown) => callEmbedRpc(prop, args);
+  },
+});
+
+/** The backend (Denext desktop bridge in standalone Fleet; loopback RPC in `?mode=tile`). */
+export const fleet: FleetClient = new Proxy({} as FleetClient, {
+  get(_target, prop) {
+    const impl = isTileEmbed() ? embedFleet : nativeFleet;
+    return (impl as unknown as Record<PropertyKey, unknown>)[prop];
+  },
+});
+
+/** Subscribe to a live push event from Fleet (desktop event or tile SSE). */
+export function subscribeFleetEvent<T = unknown>(
+  event: string,
+  cb: (data?: T) => void,
+): () => void {
+  if (isTileEmbed()) {
+    return subscribeEmbedEvent(event, () => cb(undefined));
+  }
+  return onDesktopEvent<T>("fleet", event, cb);
+}
 
 /** A bridge error's message, for the page. */
 export function errorText(err: unknown): string {
   const e = err as { code?: unknown; message?: unknown } | null;
-  if (e?.code === "unavailable") return "Fleet's backend runs only in the desktop app.";
+  if (e?.code === "unavailable") {
+    return isTileEmbed()
+      ? "Waiting for Fleet background service…"
+      : "Fleet's backend runs only in the desktop app.";
+  }
   return typeof e?.message === "string" ? e.message : String(err);
 }

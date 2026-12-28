@@ -14,7 +14,14 @@ import { openExternal } from "denext/mobile";
 import { type FleetEvent, LOG_LIMIT, mergeEvents } from "../lib/events.ts";
 import type { Snapshot } from "../lib/model.ts";
 import { linkStatus } from "../lib/link-status.ts";
-import { CHANGED_EVENT, errorText, fleet, MACHINES_EVENT } from "./fleet-client.ts";
+import {
+  CHANGED_EVENT,
+  errorText,
+  fleet,
+  MACHINES_EVENT,
+  subscribeFleetEvent,
+} from "./fleet-client.ts";
+import { ensureEmbedBridge, isTileEmbed, notifyHostStatus, openUrlInHost } from "./embed-bridge.ts";
 import { type MachinesApi, MachinesView } from "./machines-view.tsx";
 import type { RoutingApi } from "./routing-form.tsx";
 import type { MachinesView as MachinesViewData } from "../lib/machines.ts";
@@ -83,9 +90,13 @@ const LOGS: LogsApi = {
 /** How often the page reads the (in-process) snapshot while visible. */
 const READ_MS = 5000;
 
-/** Open a github.com URL in the system browser (the screens the GitHub panel can't show over). */
-function openInBrowser(url: string): void {
+/** Open a github.com URL in the system browser (or hand off to the host app in tile mode). */
+function openInBrowser(url: string, background = false): void {
   if (!isGitHubUrl(url)) return;
+  if (isTileEmbed()) {
+    openUrlInHost(url, background);
+    return;
+  }
   void openExternal(url).catch((err) => console.error("fleet: open:", errorText(err)));
 }
 
@@ -162,6 +173,7 @@ export function panelCovered(
 }
 
 export function FleetApp() {
+  const embedded = isTileEmbed();
   const [boot, setBoot] = useState<BootState>({ phase: "booting" });
   const [route, setRoute] = useState<AppRoute>({ kind: "dashboard" });
   const [preferredRange, setPreferredRange] = useState<HistoryRange>("24h");
@@ -253,6 +265,32 @@ export function FleetApp() {
     })
   );
   useEffect(() => {
+    if (embedded) {
+      ensureEmbedBridge();
+      // Intercept any modified or middle-click on external/GitHub anchors so navigation opens as a
+      // tab in the host app (e.g. Qutty) rather than navigating the iframe.
+      const onAnchorClick = (e: MouseEvent) => {
+        const target = e.target as Element | null;
+        const a = target?.closest?.("a[href]") as HTMLAnchorElement | null;
+        if (!a) return;
+        const href = a.href;
+        if (!/^https?:\/\//i.test(href)) return;
+        const isAux = e.type === "auxclick";
+        if (isAux && e.button !== 1) return;
+        const bg = isAux || e.metaKey || e.ctrlKey;
+        if (bg) {
+          e.preventDefault();
+          e.stopPropagation();
+          openUrlInHost(href, true);
+        }
+      };
+      document.addEventListener("click", onAnchorClick, true);
+      document.addEventListener("auxclick", onAnchorClick, true);
+      return () => {
+        document.removeEventListener("click", onAnchorClick, true);
+        document.removeEventListener("auxclick", onAnchorClick, true);
+      };
+    }
     let live = true;
     let sawEvent = false;
     const view = watchZoom(() => zoom.level);
@@ -274,9 +312,10 @@ export function FleetApp() {
       view.stop();
       zoomView.current = null;
     };
-  }, [zoom]);
+  }, [embedded, zoom]);
 
   useEffect(() => {
+    if (embedded) return;
     const stop = browser.subscribe(setWeb);
     const stopMenu = connectBrowserMenu(browser, { setAppMenu, onAppMenuItem }, isMac(), zoom);
     return () => {
@@ -286,16 +325,19 @@ export function FleetApp() {
       stopMenu();
       browser.dispose();
     };
-  }, [browser, zoom]);
+  }, [browser, embedded, zoom]);
 
   /** The screen showing now: a link's origin. */
   const routeRef = useRef(route);
   routeRef.current = route;
   const preferredRangeRef = useRef(preferredRange);
-  preferredRangeRef.current = preferredRange;
-  /** A GitHub link from the main view: the panel, or the system browser without web views. */
+  /** A GitHub link from the main view: host tab in tile mode, else Fleet's in-app panel. */
   const openUrl = useCallback(
     (url: string) => {
+      if (embedded) {
+        openUrlInHost(url, false);
+        return;
+      }
       const r = routeRef.current;
       const origin: PanelOrigin = r.kind === "pool"
         ? {
@@ -312,7 +354,7 @@ export function FleetApp() {
         };
       void browser.open(url, origin);
     },
-    [browser],
+    [browser, embedded],
   );
 
   // U-2: Coalescing incremental event log pull with unmount guard.
@@ -354,8 +396,9 @@ export function FleetApp() {
     if (!mounted.current || reqId <= appliedSnapSeq.current) return;
     appliedSnapSeq.current = reqId;
     setBoot({ phase: "ready", snap: s, refreshError: null });
+    if (embedded) notifyHostStatus(s);
     if (s.eventSeq !== lastSeq.current) void pullEvents();
-  }, [pullEvents]);
+  }, [embedded, pullEvents]);
 
   const read = useCallback(async () => {
     const reqId = ++snapSeq.current;
@@ -468,8 +511,9 @@ export function FleetApp() {
   }, []);
 
   // The wizard (not set up yet) and the Settings view read fresh settings when they open.
-  const needsSetup = snap?.setupComplete === false;
-  const needsConfig = needsSetup || route.kind === "settings" || route.kind === "wizard";
+  const needsSetup = !embedded && snap?.setupComplete === false;
+  const needsConfig = !embedded &&
+    (needsSetup || route.kind === "settings" || route.kind === "wizard");
   useEffect(() => {
     if (needsConfig) {
       void loadConfig();
@@ -481,10 +525,10 @@ export function FleetApp() {
 
   // The tray's Settings…: switch route cleanly to `settings` (even from a pool detail screen).
   useEffect(() => {
-    if (!snap?.settingsRequested) return;
+    if (embedded || !snap?.settingsRequested) return;
     if (!needsSetup) navigate({ kind: "settings" });
     void fleet.settingsShown().catch(() => {});
-  }, [snap?.settingsRequested, needsSetup, navigate]);
+  }, [embedded, snap?.settingsRequested, needsSetup, navigate]);
 
   // Cmd+W and Cmd+Q close the window (macOS): an accessory app has no menu bar to own them, and a
   // quit Fleet didn't ask for closes to the tray anyway (lib/quit-guard.ts). While the GitHub panel
@@ -492,6 +536,7 @@ export function FleetApp() {
   // reach the page only while the keyboard is in Fleet's HTML (the app menu carries back / forward
   // while the web view has it: app/web-panel/browser-menu.ts).
   useEffect(() => {
+    if (embedded) return;
     const mac = /Mac/.test(navigator.userAgent);
     const onKey = (e: KeyboardEvent) => {
       // Zoom first, and handled here (preventDefault) so the View menu's accelerator for the same
@@ -515,12 +560,14 @@ export function FleetApp() {
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [browser, zoom]);
+  }, [browser, embedded, zoom]);
 
   // The native web view draws above all HTML: hidden while a screen the panel doesn't show over
   // (loading, the wizard, the token screen, Settings, Machines) replaces dashboard / pool screens.
   const covered = panelCovered(snap, route);
-  useEffect(() => browser.setCovered(covered), [browser, covered]);
+  useEffect(() => {
+    if (!embedded) browser.setCovered(covered);
+  }, [browser, covered, embedded]);
 
   useEffect(() => {
     void read();
@@ -543,7 +590,7 @@ export function FleetApp() {
     };
     globalThis.addEventListener?.("focus", onShow);
     globalThis.addEventListener?.("pageshow", onShow);
-    const stop = onDesktopEvent("fleet", CHANGED_EVENT, () => void read());
+    const stop = subscribeFleetEvent(CHANGED_EVENT, () => void read());
     return () => {
       clearInterval(poll);
       clock.stop();
@@ -576,7 +623,7 @@ export function FleetApp() {
   useEffect(() => {
     if (route.kind !== "machines") return;
     loadMachines();
-    const stop = onDesktopEvent("fleet", MACHINES_EVENT, loadMachines);
+    const stop = subscribeFleetEvent(MACHINES_EVENT, loadMachines);
     return () => {
       machinesSeq.current++;
       stop();
@@ -671,14 +718,15 @@ export function FleetApp() {
     return <TokenScreen auth={activeSnap.auth} {...signIn} onOpen={openInBrowser} />;
   }
 
-  // The GitHub panel shows over the dashboard and the pool screens (their links open in it), which
-  // stay mounted underneath with their state.
-  const withPanel = (content: ReactNode) => (
-    <>
-      {web.open ? <GitHubPanel browser={browser} state={web} mac={isMac()} /> : null}
-      <div class="main-host" hidden={web.open}>{content}</div>
-    </>
-  );
+  // The GitHub panel shows over the dashboard and the pool screens in standalone Fleet.
+  // In embedded tile mode, links open directly as tabs in the host app (no nested panel).
+  const withPanel = (content: ReactNode) =>
+    embedded ? <div class="main-host">{content}</div> : (
+      <>
+        {web.open ? <GitHubPanel browser={browser} state={web} mac={isMac()} /> : null}
+        <div class="main-host" hidden={web.open}>{content}</div>
+      </>
+    );
 
   if (route.kind === "pool") {
     const activeDetail = detailState.status === "ready" && detailState.data.pool === route.pool
@@ -784,7 +832,7 @@ export function FleetApp() {
       refreshing={refreshing}
       refreshError={boot.refreshError}
       events={events}
-      onSettings={() => navigate({ kind: "settings" })}
+      onSettings={embedded ? undefined : () => navigate({ kind: "settings" })}
       onMachines={pools.machines || pools.routing
         ? () => navigate({ kind: "machines" })
         : undefined}
