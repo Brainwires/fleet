@@ -928,6 +928,7 @@ export class Poller {
       usual: this.usual,
       repos: [...repos],
       owners: ownerLogins(),
+      hooksLive: this.#hooksLive,
     });
   }
 

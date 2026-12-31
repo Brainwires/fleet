@@ -157,6 +157,51 @@ Deno.test("pools: two pools on one label → two cards with their own slots, bus
   assertEquals([pc.label, pc.queued], [WIN_LABEL, 0]);
 });
 
+Deno.test("pools: live running jobs override stale variable busy counts (hooksLive and poll-only)", () => {
+  const h = variable({
+    "linux-x64": {
+      ok: true,
+      reason: "",
+      since: 10,
+      slots: 3,
+      busy: 1,
+      paused: false,
+      label: "denext-linux-x64",
+      runner_prefix: "denext-linux-x64-",
+    },
+    "mac-arm": {
+      ok: true,
+      reason: "",
+      since: 10,
+      slots: 2,
+      busy: 0,
+      paused: false,
+      label: "denext-macos-arm64",
+      runner_prefix: "denext-mac-arm-",
+    },
+  });
+  const liveJobs = [
+    row("linux-x64", "running", "denext-linux-x64-1-1"),
+    row("linux-x64", "running", "denext-linux-x64-2-2"),
+    row("linux-x64", "running", "denext-linux-x64-3-3"),
+    row("mac-arm", "running", "denext-mac-arm-1-1"),
+  ];
+  // With webhooks live: tiles follow live `run` immediately on both starts and completions.
+  const hooksCards = withPools(
+    h,
+    null,
+    () => poolCards(liveJobs, [], h, null, { hooksLive: true }),
+  );
+  assertEquals(hooksCards.find((c) => c.id === "linux-x64")!.busy, 3);
+  assertEquals(hooksCards.find((c) => c.id === "mac-arm")!.busy, 1);
+  const afterDone = withPools(h, null, () => poolCards([], [], h, null, { hooksLive: true }));
+  assertEquals(afterDone.find((c) => c.id === "linux-x64")!.busy, 0);
+  // Poll-only mode: never under-report below live running jobs when the variable lags.
+  const pollCards = withPools(h, null, () => poolCards(liveJobs, [], h, null));
+  assertEquals(pollCards.find((c) => c.id === "linux-x64")!.busy, 3);
+  assertEquals(pollCards.find((c) => c.id === "mac-arm")!.busy, 1);
+});
+
 Deno.test("pools: a shared label without per-host data never shows the merged numbers", () => {
   // An older watchdog: only the label-merged entry (slots 2, busy 1); the pc's runner is busy.
   const h = variable();

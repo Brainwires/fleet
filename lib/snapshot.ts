@@ -53,6 +53,8 @@ export interface SnapshotInput {
   readonly repos: readonly string[];
   /** The watched owners' logins. */
   readonly owners?: readonly string[];
+  /** Whether live webhooks are driving job state (safety poll is every 15 min). */
+  readonly hooksLive?: boolean;
 }
 
 /** Every job row of a lane. */
@@ -88,6 +90,7 @@ export function poolCards(
   queued: readonly JobRow[],
   health: HealthState,
   runners: readonly GhRunner[] | null,
+  opts?: { readonly hooksLive?: boolean },
 ): PoolCard[] {
   const fresh = health.state === "ok" ? health.doc : null;
   const stale = health.state === "stale" ? health.doc : null;
@@ -137,12 +140,20 @@ export function poolCards(
     }
     const ownBusy = Math.max(run, busyRunners.get(id) ?? 0);
     const perHost = host !== null || !shared;
+    const liveStartBusy = host?.start?.busy ?? null;
+    const busy = liveStartBusy !== null
+      ? Math.max(liveStartBusy, run)
+      : opts?.hooksLive
+      ? run
+      : perHost
+      ? Math.max(ownBusy, h?.busy ?? 0)
+      : ownBusy;
     return {
       id,
       title: id,
       label,
       slots: perHost ? h?.slots ?? sh?.slots ?? def?.slots ?? null : def?.slots ?? null,
-      busy: perHost ? h?.busy ?? ownBusy : ownBusy,
+      busy,
       running: run,
       queued: q.length,
       state,
@@ -294,7 +305,9 @@ export function buildSnapshot(input: SnapshotInput): Snapshot {
     ghNow,
   );
   const runRows = rowsOf(running);
-  const pools = poolCards(runRows, rowsOf(queuedRaw), input.health, input.runners);
+  const pools = poolCards(runRows, rowsOf(queuedRaw), input.health, input.runners, {
+    hooksLive: input.hooksLive,
+  });
   const queued = markCapacityWaits(queuedRaw, pools);
   const qRows = rowsOf(queued);
   const h = input.health;
